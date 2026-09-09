@@ -49,6 +49,35 @@ func TestHelpAliasesReturnNoError(t *testing.T) {
 	}
 }
 
+// TestDevFlagIsOnlyRecognizedBeforeTheSubcommand locks in that --dev is only
+// stripped when it leads the whole argument list. A `--dev` that shows up
+// after the subcommand belongs to that subcommand's own arguments, not to
+// the global dispatcher — sweeping it from anywhere would silently eat a
+// token the subcommand was supposed to see.
+//
+// The coordinator's original sketch of this test called
+// dispatch([]string{"logs", "--dev"}) and expected the resulting error to
+// mention an unknown flag. Traced against the actual runLogs: with only one
+// token after "logs", that token fills the *service name* slot (args[0]),
+// never reaches the flag-parsing loop (args[1:]), and so never triggers
+// "flag desconhecida" — it would instead fail while trying to reach the
+// (absent, in a test environment) unix socket. To exercise the flag-parsing
+// path this test actually claims to cover, it passes a service name ahead of
+// --dev, landing --dev in args[1:] where logsURL's unknown-flag rejection
+// (added in the same correction round) fires.
+func TestDevFlagIsOnlyRecognizedBeforeTheSubcommand(t *testing.T) {
+	err := dispatch([]string{"logs", "servico-exemplo", "--dev"})
+	if err == nil {
+		t.Fatal("esperava erro do subcomando logs, nao silencio")
+	}
+	if strings.Contains(err.Error(), "informe o servico") {
+		t.Error("o --dev foi engolido pelo dispatch: logs recebeu zero argumentos")
+	}
+	if !strings.Contains(err.Error(), "flag desconhecida") {
+		t.Errorf("erro = %v, quer reclamar de flag desconhecida (prova de que --dev chegou ate o parsing de flags do logs)", err)
+	}
+}
+
 // TestKnownSubcommandsAreRoutedNotRejected confirms every subcommand named in
 // dispatch's switch actually reaches its own handler instead of falling
 // through to the default "subcomando desconhecido" branch — the failure mode

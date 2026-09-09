@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 
@@ -75,18 +76,36 @@ func runStatus() error {
 	return nil
 }
 
+// logsURL builds the /logs request URL for a service, honoring --follow/-f.
+// Building it through net/url instead of string concatenation matters: a
+// repeated flag (`--follow -f`) must not produce a second "?", which would
+// leave the query string as "follow?follow" and make the server's
+// r.URL.Query().Has("follow") miss it silently. url.Values.Set is idempotent,
+// so the repeated-flag case stops being a hazard by construction.
+func logsURL(name string, flags []string) (string, error) {
+	u := url.URL{Scheme: "http", Host: "homelabd", Path: "/services/" + name + "/logs"}
+	q := url.Values{}
+	for _, a := range flags {
+		switch a {
+		case "--follow", "-f":
+			q.Set("follow", "")
+		default:
+			return "", fmt.Errorf("flag desconhecida %q em `homelab logs`", a)
+		}
+	}
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
 func runLogs(args []string) error {
 	if len(args) == 0 {
 		return fmt.Errorf("informe o servico: homelab logs <servico> [--follow]")
 	}
-	name := args[0]
-	url := "http://homelabd/services/" + name + "/logs"
-	for _, a := range args[1:] {
-		if a == "--follow" || a == "-f" {
-			url += "?follow"
-		}
+	target, err := logsURL(args[0], args[1:])
+	if err != nil {
+		return err
 	}
-	resp, err := socketClient().Get(url)
+	resp, err := socketClient().Get(target)
 	if err != nil {
 		return err
 	}
@@ -99,6 +118,33 @@ func runLogs(args []string) error {
 	return err
 }
 
+// parseImageFlags reads --as/--sha256 in any order, out of the tokens that
+// follow the source argument. Anything else — including a flag missing its
+// value — is a named error instead of being silently ignored, which is what
+// the previous loop (bounded to len(args)-1 precisely to avoid indexing past
+// the end) did with a trailing, unrecognized, or value-less token.
+func parseImageFlags(args []string) (ref, sum string, err error) {
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--as":
+			if i+1 >= len(args) {
+				return "", "", fmt.Errorf("--as precisa de um valor")
+			}
+			ref = args[i+1]
+			i++
+		case "--sha256":
+			if i+1 >= len(args) {
+				return "", "", fmt.Errorf("--sha256 precisa de um valor")
+			}
+			sum = args[i+1]
+			i++
+		default:
+			return "", "", fmt.Errorf("flag desconhecida %q em `homelab image import`", args[i])
+		}
+	}
+	return ref, sum, nil
+}
+
 func runImage(args []string) error {
 	if len(args) < 2 || args[0] != "import" {
 		return fmt.Errorf("uso: homelab image import <url|file> --as <ref> [--sha256 <digest>]")
@@ -107,14 +153,9 @@ func runImage(args []string) error {
 	if err != nil {
 		return err
 	}
-	var ref, sum string
-	for i := 2; i < len(args)-1; i++ {
-		switch args[i] {
-		case "--as":
-			ref = args[i+1]
-		case "--sha256":
-			sum = args[i+1]
-		}
+	ref, sum, err := parseImageFlags(args[2:])
+	if err != nil {
+		return err
 	}
 	return image.Import(context.Background(), src, ref, sum)
 }

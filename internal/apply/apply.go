@@ -8,6 +8,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sync"
+	"syscall"
 
 	"homelab/internal/caddy"
 	"homelab/internal/compose"
@@ -52,6 +54,20 @@ type Applier struct {
 	// /run/homelab/secrets would destroy live secrets.
 	SecretsDir string
 
+	// LockFile is the advisory lock Apply takes against a concurrent
+	// `homelab apply` run over SSH as a separate process - mu below only
+	// serializes goroutines inside this process, it cannot see another one.
+	// It is a field, not the paths constant, for the same reason SecretsDir
+	// is: a test pointed at the real /run/homelab/apply.lock would collide
+	// with a real daemon holding it.
+	LockFile string
+
+	// mu serializes Apply against itself. The daemon calls it from two
+	// independent goroutines: the debounce timer and the API's Redeploy
+	// handler. Waiting is the right behavior here - the second caller then
+	// applies the latest state of the files.
+	mu sync.Mutex
+
 	// seams for testing
 	resolve  func(context.Context, []string) (*compose.Config, error)
 	identity func(string) (*config.Identity, error)
@@ -69,6 +85,7 @@ func New(files []string, devMode, includeForwardAuth bool, runner Runner) *Appli
 		ValidateCaddy:      ValidateCaddyfile,
 		Rename:             os.Rename,
 		SecretsDir:         paths.SecretsDir,
+		LockFile:           paths.ApplyLock,
 		resolve:            compose.Resolve,
 		identity:           config.LoadIdentity,
 		secrets:            config.LoadSecrets,
@@ -109,7 +126,40 @@ func (a *Applier) Validate(ctx context.Context) (*Result, error) {
 	return a.validateResolved(id, cfg)
 }
 
+// lockApply takes an exclusive, non-blocking advisory lock. paths.CaddyFile's
+// temp file and the Compose project are single-writer resources, and a manual
+// `homelab apply` over SSH is a separate process from the daemon - a mutex
+// cannot see it. Failing fast beats blocking: whoever typed the command wants
+// to know the daemon is mid-apply, not hang.
+func lockApply(path string) (func(), error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("abrindo o lock de apply %s: %w", path, err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("ja existe um apply em andamento (lock em %s): %w", path, err)
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
+}
+
 func (a *Applier) Apply(ctx context.Context) (*Result, error) {
+	// mu serializes Apply against other goroutines in this process (the
+	// debounce timer and the API's Redeploy handler); the file lock below
+	// serializes it against a concurrent `homelab apply` in a different
+	// process entirely, which mu cannot see.
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	unlock, err := lockApply(a.LockFile)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
 	id, err := a.identity(paths.IdentityFile)
 	if err != nil {
 		return nil, err

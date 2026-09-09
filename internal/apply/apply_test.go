@@ -6,7 +6,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type fakeRunner struct {
@@ -23,6 +26,7 @@ func TestApplyDoesNotWriteOrRunWhenValidationFails(t *testing.T) {
 	a := &Applier{
 		Runner:     r,
 		SecretsDir: t.TempDir(),
+		LockFile:   filepath.Join(t.TempDir(), "apply.lock"),
 		WriteFile:  func(string, []byte, os.FileMode) error { wrote = true; return nil },
 		resolve:    stubResolveInvalid,
 		identity:   stubIdentity,
@@ -51,6 +55,7 @@ func TestApplyDoesNotTouchSecretsWhenValidationFails(t *testing.T) {
 	a := &Applier{
 		Runner:        &fakeRunner{},
 		SecretsDir:    dir,
+		LockFile:      filepath.Join(t.TempDir(), "apply.lock"),
 		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
 		ValidateCaddy: func(context.Context, string) error { return nil },
 		Rename:        func(string, string) error { return nil },
@@ -83,6 +88,7 @@ func TestApplyWritesCaddyfileBeforeComposeUp(t *testing.T) {
 	a := &Applier{
 		Runner:     r,
 		SecretsDir: t.TempDir(),
+		LockFile:   filepath.Join(t.TempDir(), "apply.lock"),
 		WriteFile: func(string, []byte, os.FileMode) error {
 			order = append(order, "write")
 			return nil
@@ -134,6 +140,7 @@ func TestApplyPropagatesComposeFailure(t *testing.T) {
 	a := &Applier{
 		Runner:        r,
 		SecretsDir:    t.TempDir(),
+		LockFile:      filepath.Join(t.TempDir(), "apply.lock"),
 		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
 		ValidateCaddy: func(context.Context, string) error { return nil },
 		Rename:        func(string, string) error { return nil },
@@ -176,6 +183,7 @@ func TestApplyOrdersWriteThenUpThenRenameThenReload(t *testing.T) {
 	a := &Applier{
 		Runner:     r,
 		SecretsDir: t.TempDir(),
+		LockFile:   filepath.Join(t.TempDir(), "apply.lock"),
 		WriteFile: func(string, []byte, os.FileMode) error {
 			order = append(order, "write")
 			return nil
@@ -215,6 +223,7 @@ func TestApplyMaterializesIntoTheConfiguredDirectory(t *testing.T) {
 	a := &Applier{
 		Runner:        r,
 		SecretsDir:    dir,
+		LockFile:      filepath.Join(t.TempDir(), "apply.lock"),
 		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
 		ValidateCaddy: func(context.Context, string) error { return nil },
 		Rename:        func(string, string) error { return nil },
@@ -240,6 +249,7 @@ func TestApplyWritesTheResolvedSecretToDisk(t *testing.T) {
 	a := &Applier{
 		Runner:        &fakeRunner{},
 		SecretsDir:    dir,
+		LockFile:      filepath.Join(t.TempDir(), "apply.lock"),
 		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
 		ValidateCaddy: func(context.Context, string) error { return nil },
 		Rename:        func(string, string) error { return nil },
@@ -271,6 +281,7 @@ func TestInvalidGeneratedCaddyfileIsNotInstalled(t *testing.T) {
 	a := &Applier{
 		Runner:        r,
 		SecretsDir:    t.TempDir(),
+		LockFile:      filepath.Join(t.TempDir(), "apply.lock"),
 		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
 		ValidateCaddy: func(context.Context, string) error { return errors.New("caddy: sintaxe invalida") },
 		Rename:        func(string, string) error { renamed = true; return nil },
@@ -300,6 +311,7 @@ func TestFailedComposeUpLeavesTheActiveCaddyfileUntouched(t *testing.T) {
 	a := &Applier{
 		Runner:        &fakeRunner{upErr: errors.New("healthcheck nunca passou")},
 		SecretsDir:    t.TempDir(),
+		LockFile:      filepath.Join(t.TempDir(), "apply.lock"),
 		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
 		ValidateCaddy: func(context.Context, string) error { return nil },
 		Rename:        func(string, string) error { renamed = true; return nil },
@@ -312,5 +324,80 @@ func TestFailedComposeUpLeavesTheActiveCaddyfileUntouched(t *testing.T) {
 	}
 	if renamed {
 		t.Error("o Caddyfile ativo foi substituido apesar de o compose up ter falhado")
+	}
+}
+
+func TestApplyIsSerializedAgainstItself(t *testing.T) {
+	// O daemon chama Apply de duas goroutines independentes: o timer de
+	// debounce e o handler de Redeploy da API. O mutex faz a segunda ESPERAR e
+	// depois aplicar o estado mais recente. Sem ele o flock, que e nao
+	// bloqueante, faria a segunda FALHAR - e o pico continuaria 1, entao
+	// afirmar so o pico nao distingue as duas camadas.
+	dir := t.TempDir()
+	var ativos, pico int32
+	a := &Applier{
+		Runner:     &fakeRunner{},
+		SecretsDir: t.TempDir(),
+		LockFile:   filepath.Join(dir, "apply.lock"),
+		WriteFile: func(string, []byte, os.FileMode) error {
+			n := atomic.AddInt32(&ativos, 1)
+			if n > atomic.LoadInt32(&pico) {
+				atomic.StoreInt32(&pico, n)
+			}
+			time.Sleep(20 * time.Millisecond)
+			atomic.AddInt32(&ativos, -1)
+			return nil
+		},
+		ValidateCaddy: func(context.Context, string) error { return nil },
+		Rename:        func(string, string) error { return nil },
+		resolve:       stubResolveValid,
+		identity:      stubIdentity,
+		secrets:       stubSecrets,
+	}
+
+	const n = 4
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) { defer wg.Done(); _, errs[i] = a.Apply(context.Background()) }(i)
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Errorf("Apply %d falhou em vez de esperar sua vez: %v", i, err)
+		}
+	}
+	if p := atomic.LoadInt32(&pico); p != 1 {
+		t.Errorf("pico de Apply concorrentes = %d, quer 1", p)
+	}
+}
+
+func TestApplyRefusesWhenAnotherProcessHoldsTheLock(t *testing.T) {
+	// Um `homelab apply` por SSH e outro processo: o mutex nao o enxerga.
+	// Falhar rapido com mensagem clara e melhor que travar.
+	dir := t.TempDir()
+	lock := filepath.Join(dir, "apply.lock")
+	unlock, err := lockApply(lock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+
+	a := &Applier{
+		Runner:        &fakeRunner{},
+		SecretsDir:    t.TempDir(),
+		LockFile:      lock,
+		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
+		ValidateCaddy: func(context.Context, string) error { return nil },
+		Rename:        func(string, string) error { return nil },
+		resolve:       stubResolveValid,
+		identity:      stubIdentity,
+		secrets:       stubSecrets,
+	}
+	_, err = a.Apply(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "apply em andamento") {
+		t.Fatalf("erro = %v, quer recusar por lock de outro processo", err)
 	}
 }

@@ -15,6 +15,7 @@ const (
 	SecretsDir = RunDir + "/secrets"
 	PortalView = RunDir + "/portal.json"
 	Socket     = RunDir + "/homelabd.sock"
+	ApplyLock  = RunDir + "/apply.lock"
 
 	ComposeProject = "homelab"
 )

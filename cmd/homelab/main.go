@@ -51,15 +51,15 @@ func dispatch(args []string) error {
 		fmt.Print(usage())
 		return nil
 	}
+	// A flag global so vale antes do subcomando. Varrer args inteiro engoliria
+	// um `--dev` que fosse argumento legitimo de um subcomando, e o erro
+	// resultante nao teria relacao com a causa.
 	dev := false
-	var rest []string
-	for _, a := range args {
-		if a == "--dev" {
-			dev = true
-			continue
-		}
-		rest = append(rest, a)
+	for len(args) > 0 && args[0] == "--dev" {
+		dev = true
+		args = args[1:]
 	}
+	rest := args
 	if len(rest) == 0 {
 		fmt.Print(usage())
 		return nil
