@@ -83,3 +83,47 @@ func TestLimiterEvictsExpiredWindowsWhenTheMapGrows(t *testing.T) {
 		t.Errorf("len(l.windows) = %d depois da varredura, quer menor que %d (antes) — a limpeza deveria ter removido as janelas ja expiradas", depois, antes)
 	}
 }
+
+// TestLimiterSweepsAtMostOncePerWindow fecha uma falha que a varredura por
+// si so nao cobre: sem um limite de frequencia, o gatilho "len(l.windows) >
+// evictionThreshold" volta a disparar em toda chamada a Allow depois que o
+// mapa cruza o limiar — e numa enchente sustentada de chaves distintas
+// todas ainda ativas (nada expirado ainda), evictExpired nao remove nada em
+// nenhuma dessas passadas. Isso transforma cada tentativa de login numa
+// varredura O(n) inteira com l.mu preso, exatamente a carga que a varredura
+// deveria proteger o Pi de sofrer. O teste conta varreduras de verdade
+// (l.sweepCount), nao infere pelo tamanho do mapa, porque so pelo tamanho
+// nao da pra distinguir "varreu e nao achou nada pra remover" de "nem
+// varreu".
+func TestLimiterSweepsAtMostOncePerWindow(t *testing.T) {
+	l := NewLimiter(1, time.Minute)
+	agora := time.Now()
+	l.Now = func() time.Time { return agora }
+
+	for i := 0; i <= evictionThreshold; i++ {
+		l.Allow(fmt.Sprintf("10.1.%d.%d", i/256, i%256))
+	}
+	varridas := l.sweepCount
+	if varridas == 0 {
+		t.Fatalf("sweepCount = 0 ao cruzar o limiar, quer pelo menos 1 varredura para o teste ter sentido")
+	}
+
+	// Relogio ainda parado na mesma janela: uma enchente de chamadas
+	// adicionais, todas com o mapa acima do limiar, nao pode disparar
+	// varredura nova nenhuma.
+	for i := 0; i < 500; i++ {
+		l.Allow(fmt.Sprintf("enchente-%d", i))
+	}
+	if l.sweepCount != varridas {
+		t.Errorf("sweepCount = %d depois da enchente, quer %d — nao pode varrer de novo antes de passar uma janela inteira desde a ultima varredura", l.sweepCount, varridas)
+	}
+
+	// Passada uma janela inteira desde a ultima varredura, uma nova chamada
+	// acima do limiar tem de varrer de novo — o limite de frequencia nao
+	// pode virar "varre uma vez na vida".
+	l.Now = func() time.Time { return agora.Add(2 * time.Minute) }
+	l.Allow("chave-de-depois-da-janela")
+	if l.sweepCount != varridas+1 {
+		t.Errorf("sweepCount = %d apos passar a janela, quer %d — a varredura tem de se rearmar depois de um Window inteiro", l.sweepCount, varridas+1)
+	}
+}

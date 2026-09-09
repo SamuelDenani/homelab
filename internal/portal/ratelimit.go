@@ -31,8 +31,10 @@ type Limiter struct {
 	Window time.Duration
 	Now    func() time.Time
 
-	mu      sync.Mutex
-	windows map[string]*window
+	mu         sync.Mutex
+	windows    map[string]*window
+	lastSweep  time.Time // when evictExpired last ran; see the bound in Allow
+	sweepCount int       // how many times evictExpired has run; exists for tests
 }
 
 type window struct {
@@ -78,8 +80,22 @@ func (l *Limiter) Allow(key string) bool {
 		w.count++
 	}
 
-	if len(l.windows) > evictionThreshold {
+	// A sweep can only ever free entries whose window has already elapsed,
+	// and an entry does not become eligible for that until a full Window
+	// after it was created — so sweeping again before a full Window has
+	// passed since the last sweep is provably scanning for entries that
+	// cannot be there yet. Without this bound, a sustained flood of
+	// distinct keys that are all still active (nothing expired yet, so
+	// evictExpired frees zero entries every time) would make every single
+	// Allow call above evictionThreshold pay the full O(n) scan while
+	// holding l.mu — turning the limiter itself into the bottleneck under
+	// exactly the load it exists to survive. now.Sub(l.lastSweep) on a
+	// zero-value l.lastSweep is huge, so the very first sweep is never
+	// blocked by this check — a zero value here means "long ago", not
+	// "never allowed."
+	if len(l.windows) > evictionThreshold && now.Sub(l.lastSweep) >= l.Window {
 		l.evictExpired(now)
+		l.lastSweep = now
 	}
 	return allowed
 }
@@ -88,10 +104,12 @@ func (l *Limiter) Allow(key string) bool {
 // exactly the entries Allow would reset on next use anyway, so removing
 // them here changes no observable behavior — it only reclaims the memory of
 // a key that never comes back. This is the opportunistic alternative to a
-// background ticker: it only runs as a side effect of Allow, and only once
-// the map has grown past evictionThreshold, so an idle portal never pays
-// for it. Callers must hold l.mu.
+// background ticker: it only runs as a side effect of Allow, only once the
+// map has grown past evictionThreshold, and at most once per Window (see
+// the guard in Allow), so an idle portal never pays for it and a flood
+// cannot turn it into per-request O(n) work. Callers must hold l.mu.
 func (l *Limiter) evictExpired(now time.Time) {
+	l.sweepCount++
 	for k, w := range l.windows {
 		if now.Sub(w.start) >= l.Window {
 			delete(l.windows, k)
