@@ -29,6 +29,16 @@ func LoadSecrets(path string) (Secrets, error) {
 	if err := yaml.Unmarshal(raw, &s); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
+	// yaml.v3 decodes `key:` with no value into an empty string without
+	// erroring. In a file whose sole purpose is holding secrets, an empty
+	// password or token by omission is a security bug. This rejects both
+	// `key:` and `key: ""` -- a map[string]string cannot tell them apart,
+	// and an intentionally empty secret is not a real use case.
+	for name, v := range s {
+		if v == "" {
+			return nil, fmt.Errorf("%s: o segredo %q esta vazio", path, name)
+		}
+	}
 	return s, nil
 }
 
@@ -51,14 +61,23 @@ func (s Secrets) Materialize(dir string, names []string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("criando %s: %w", dir, err)
 	}
-	wanted := make(map[string]bool, len(names))
+	// Fail closed: confirm every requested name exists in s BEFORE writing
+	// any file. The likeliest failure is a name compose.yml references that
+	// is missing from secrets.yml -- a configuration error -- and in that
+	// case the tmpfs directory must never end up half-updated: some secrets
+	// written, others left at their old (possibly rotated or revoked) value
+	// because the loop never reached them, and stale files never cleaned up
+	// because the function returned before reaching that step.
 	for _, n := range names {
-		v, ok := s[n]
-		if !ok {
+		if _, ok := s[n]; !ok {
 			return fmt.Errorf("compose.yml referencia o segredo %q, que nao existe em secrets.yml", n)
 		}
+	}
+
+	wanted := make(map[string]bool, len(names))
+	for _, n := range names {
 		wanted[n] = true
-		if err := os.WriteFile(filepath.Join(dir, n), []byte(v), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, n), []byte(s[n]), 0o600); err != nil {
 			return fmt.Errorf("materializando o segredo %q: %w", n, err)
 		}
 	}

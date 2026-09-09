@@ -84,3 +84,25 @@ func TestMaterializeFailsOnMissingSecret(t *testing.T) {
 		t.Fatalf("erro = %v, quer citar o nome ausente", err)
 	}
 }
+
+func TestMaterializeWritesNothingWhenAnyNameIsMissing(t *testing.T) {
+	// Fail closed: if a name is missing, no file may be written -- not even
+	// the ones that came before it in the list.
+	dir := t.TempDir()
+	s := Secrets{"tokA": "a"}
+	if err := s.Materialize(dir, []string{"tokA", "sumiu"}); err == nil {
+		t.Fatal("esperava erro")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "tokA")); !os.IsNotExist(err) {
+		t.Error("nenhum segredo pode ter sido escrito quando um nome esta ausente")
+	}
+}
+
+func TestLoadSecretsRejectsEmptyValue(t *testing.T) {
+	// `tok:` with no value decodes to an empty string without erroring. In a
+	// secrets file, that is a security bug by omission.
+	_, err := LoadSecrets(writeTemp(t, "secrets.yml", "tok:\n"))
+	if err == nil || !strings.Contains(err.Error(), "vazio") {
+		t.Fatalf("erro = %v, quer recusar segredo vazio", err)
+	}
+}
