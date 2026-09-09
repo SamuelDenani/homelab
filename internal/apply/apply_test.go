@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -35,6 +36,37 @@ func TestApplyDoesNotWriteOrRunWhenValidationFails(t *testing.T) {
 	}
 	if r.upCalled {
 		t.Error("config invalida nao pode chamar compose up: o que esta rodando deve continuar")
+	}
+}
+
+func TestApplyDoesNotTouchSecretsWhenValidationFails(t *testing.T) {
+	// A mensagem de erro promete "nada foi alterado". Este teste e o que torna
+	// essa promessa verdadeira: com config invalida, o diretorio de segredos
+	// nao pode ganhar nem perder arquivo nenhum.
+	dir := t.TempDir()
+	obsoleto := filepath.Join(dir, "sobrou-de-antes")
+	if err := os.WriteFile(obsoleto, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := &Applier{
+		Runner:        &fakeRunner{},
+		SecretsDir:    dir,
+		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
+		ValidateCaddy: func(context.Context, string) error { return nil },
+		Rename:        func(string, string) error { return nil },
+		resolve:       stubResolveInvalid,
+		identity:      stubIdentity,
+		secrets:       stubSecrets,
+	}
+	if _, err := a.Apply(context.Background()); err == nil {
+		t.Fatal("esperava erro de validacao")
+	}
+	if _, err := os.Stat(obsoleto); err != nil {
+		t.Error("config invalida apagou um segredo existente - a ordem foi violada")
+	}
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 1 {
+		t.Errorf("diretorio de segredos tem %d arquivos, quer 1: nada pode ter sido escrito", len(entries))
 	}
 }
 
@@ -183,6 +215,35 @@ func TestApplyMaterializesIntoTheConfiguredDirectory(t *testing.T) {
 	}
 	if _, err := os.Stat("/run/homelab/secrets"); err == nil {
 		t.Error("Apply tocou o diretorio real de segredos em vez do configurado")
+	}
+}
+
+// TestApplyWritesTheResolvedSecretToDisk closes a gap a mutation found: with
+// stubResolveValid leaving the top-level Config.Secrets nil, swapping
+// Materialize(a.SecretsDir, cfg.Secrets) for Materialize(a.SecretsDir, nil)
+// passed the whole suite. Without this test, nothing proves Apply forwards
+// the right list or that the content actually reaches disk.
+func TestApplyWritesTheResolvedSecretToDisk(t *testing.T) {
+	dir := t.TempDir()
+	a := &Applier{
+		Runner:        &fakeRunner{},
+		SecretsDir:    dir,
+		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
+		ValidateCaddy: func(context.Context, string) error { return nil },
+		Rename:        func(string, string) error { return nil },
+		resolve:       stubResolveValid,
+		identity:      stubIdentity,
+		secrets:       stubSecrets,
+	}
+	if _, err := a.Apply(context.Background()); err != nil {
+		t.Fatalf("erro inesperado: %v", err)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "relatorios_token"))
+	if err != nil {
+		t.Fatalf("segredo nao chegou ao disco: %v", err)
+	}
+	if string(b) != "abc" {
+		t.Errorf("conteudo = %q, quer %q", b, "abc")
 	}
 }
 

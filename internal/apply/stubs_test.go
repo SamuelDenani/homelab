@@ -21,17 +21,20 @@ func stubSecrets(string) (config.Secrets, error) {
 }
 
 func stubResolveValid(context.Context, []string) (*compose.Config, error) {
-	return &compose.Config{Services: map[string]compose.Service{
-		"caddy": {Name: "caddy", Networks: []string{"netA"}},
-		"relatorios-semanais": {
-			Name: "relatorios-semanais", Networks: []string{"netA"},
-			Secrets: []string{"relatorios_token"},
-			Labels: map[string]string{
-				"homelab.exposure": "private", "homelab.roles": "casa",
-				"homelab.port": "8080", "homelab.title": "Relatorios",
+	return &compose.Config{
+		Secrets: []string{"relatorios_token"},
+		Services: map[string]compose.Service{
+			"caddy": {Name: "caddy", Networks: []string{"netA"}},
+			"relatorios-semanais": {
+				Name: "relatorios-semanais", Networks: []string{"netA"},
+				Secrets: []string{"relatorios_token"},
+				Labels: map[string]string{
+					"homelab.exposure": "private", "homelab.roles": "casa",
+					"homelab.port": "8080", "homelab.title": "Relatorios",
+				},
 			},
 		},
-	}}, nil
+	}, nil
 }
 
 func stubResolveInvalid(context.Context, []string) (*compose.Config, error) {
