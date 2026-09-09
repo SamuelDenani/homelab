@@ -89,6 +89,21 @@ func TestLoadIdentityRejects(t *testing.T) {
 			"lan_cidrs",
 		},
 		{
+			"dominio com espaco vira dois enderecos de site no Caddyfile",
+			strings.Replace(validIdentity, "domain: denanis.lan", "domain: denanis lan", 1),
+			"homelab.domain",
+		},
+		{
+			"dominio com rotulo vazio",
+			strings.Replace(validIdentity, "domain: denanis.lan", "domain: denanis..lan", 1),
+			"homelab.domain",
+		},
+		{
+			"dominio com virgula vira mais de um endereco de site no Caddyfile",
+			strings.Replace(validIdentity, "domain: denanis.lan", "domain: denanis.lan,evil.com", 1),
+			"homelab.domain",
+		},
+		{
 			"role inexistente",
 			strings.Replace(validIdentity, "roles: [admin]", "roles: [fantasma]", 1),
 			"fantasma",

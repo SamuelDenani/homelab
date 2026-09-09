@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -98,6 +99,9 @@ func (id *Identity) validate(path string) error {
 	if id.Domain == "" {
 		return fmt.Errorf("%s: homelab.domain e obrigatorio", path)
 	}
+	if err := validHostname(id.Domain); err != nil {
+		return fmt.Errorf("%s: homelab.domain %w", path, err)
+	}
 	if len(id.LANCIDRs) == 0 {
 		return fmt.Errorf("%s: homelab.lan_cidrs e obrigatorio", path)
 	}
@@ -119,6 +123,32 @@ func (id *Identity) validate(path string) error {
 		for _, r := range u.Roles {
 			if _, ok := id.Roles[r]; !ok {
 				return fmt.Errorf("%s: users.%s referencia a role %q, que nao existe em roles", path, name, r)
+			}
+		}
+	}
+	return nil
+}
+
+// validHostname rejects anything that would not survive being spliced into a
+// Caddyfile address list. A domain with a space becomes two site addresses
+// instead of one invalid host, and caddy validate accepts it — so the error has
+// to be caught here, at load time, with a message that names the problem.
+func validHostname(h string) error {
+	if len(h) > 253 {
+		return fmt.Errorf("%q tem mais de 253 caracteres", h)
+	}
+	for _, label := range strings.Split(h, ".") {
+		if label == "" {
+			return fmt.Errorf("%q tem um rotulo vazio", h)
+		}
+		if strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return fmt.Errorf("%q tem rotulo comecando ou terminando em hifen", h)
+		}
+		for _, r := range label {
+			ok := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
+				(r >= '0' && r <= '9') || r == '-'
+			if !ok {
+				return fmt.Errorf("%q contem o caractere invalido %q", h, r)
 			}
 		}
 	}

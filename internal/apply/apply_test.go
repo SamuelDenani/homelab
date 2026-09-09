@@ -55,9 +55,11 @@ func TestApplyWritesCaddyfileBeforeComposeUp(t *testing.T) {
 			order = append(order, "write")
 			return nil
 		},
-		resolve:  stubResolveValid,
-		identity: stubIdentity,
-		secrets:  stubSecrets,
+		ValidateCaddy: func(context.Context, string) error { return nil },
+		Rename:        func(string, string) error { return nil },
+		resolve:       stubResolveValid,
+		identity:      stubIdentity,
+		secrets:       stubSecrets,
 	}
 	res, err := a.Apply(context.Background())
 	if err != nil {
@@ -98,12 +100,14 @@ func TestValidateNeverWritesNorRuns(t *testing.T) {
 func TestApplyPropagatesComposeFailure(t *testing.T) {
 	r := &fakeRunner{upErr: errors.New("healthcheck nunca passou")}
 	a := &Applier{
-		Runner:     r,
-		SecretsDir: t.TempDir(),
-		WriteFile:  func(string, []byte, os.FileMode) error { return nil },
-		resolve:    stubResolveValid,
-		identity:   stubIdentity,
-		secrets:    stubSecrets,
+		Runner:        r,
+		SecretsDir:    t.TempDir(),
+		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
+		ValidateCaddy: func(context.Context, string) error { return nil },
+		Rename:        func(string, string) error { return nil },
+		resolve:       stubResolveValid,
+		identity:      stubIdentity,
+		secrets:       stubSecrets,
 	}
 	_, err := a.Apply(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "healthcheck") {
@@ -135,9 +139,11 @@ func TestApplyOrdersWriteThenUpThenReload(t *testing.T) {
 			order = append(order, "write")
 			return nil
 		},
-		resolve:  stubResolveValid,
-		identity: stubIdentity,
-		secrets:  stubSecrets,
+		ValidateCaddy: func(context.Context, string) error { return nil },
+		Rename:        func(string, string) error { return nil },
+		resolve:       stubResolveValid,
+		identity:      stubIdentity,
+		secrets:       stubSecrets,
 	}
 	if _, err := a.Apply(context.Background()); err != nil {
 		t.Fatalf("erro inesperado: %v", err)
@@ -163,17 +169,50 @@ func TestApplyMaterializesIntoTheConfiguredDirectory(t *testing.T) {
 	dir := t.TempDir()
 	r := &fakeRunner{}
 	a := &Applier{
-		Runner:     r,
-		SecretsDir: dir,
-		WriteFile:  func(string, []byte, os.FileMode) error { return nil },
-		resolve:    stubResolveValid,
-		identity:   stubIdentity,
-		secrets:    stubSecrets,
+		Runner:        r,
+		SecretsDir:    dir,
+		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
+		ValidateCaddy: func(context.Context, string) error { return nil },
+		Rename:        func(string, string) error { return nil },
+		resolve:       stubResolveValid,
+		identity:      stubIdentity,
+		secrets:       stubSecrets,
 	}
 	if _, err := a.Apply(context.Background()); err != nil {
 		t.Fatalf("erro inesperado: %v", err)
 	}
 	if _, err := os.Stat("/run/homelab/secrets"); err == nil {
 		t.Error("Apply tocou o diretorio real de segredos em vez do configurado")
+	}
+}
+
+// TestInvalidGeneratedCaddyfileIsNotInstalled is the reason this task exists:
+// a bug in the Caddyfile generator must never be able to take down routing
+// for everything. Apply writes the candidate to a temporary path first;
+// ValidateCaddy here simulates `caddy validate` refusing it, and the test
+// confirms the candidate is never renamed over the live Caddyfile and never
+// reaches Runner.Up.
+func TestInvalidGeneratedCaddyfileIsNotInstalled(t *testing.T) {
+	r := &fakeRunner{}
+	renamed := false
+	a := &Applier{
+		Runner:        r,
+		SecretsDir:    t.TempDir(),
+		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
+		ValidateCaddy: func(context.Context, string) error { return errors.New("caddy: sintaxe invalida") },
+		Rename:        func(string, string) error { renamed = true; return nil },
+		resolve:       stubResolveValid,
+		identity:      stubIdentity,
+		secrets:       stubSecrets,
+	}
+	_, err := a.Apply(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "roteamento anterior foi mantido") {
+		t.Fatalf("erro = %v, quer recusar o Caddyfile invalido", err)
+	}
+	if renamed {
+		t.Error("Caddyfile invalido nao pode ser instalado — um bug no gerador derrubaria o roteamento inteiro")
+	}
+	if r.upCalled {
+		t.Error("Caddyfile invalido nao pode chegar a subir os containers")
 	}
 }

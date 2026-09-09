@@ -317,6 +317,21 @@ func TestErrorsAreOrderedByServiceName(t *testing.T) {
 	}
 }
 
+func TestServicesCollidingOnlyByCaseAreRejected(t *testing.T) {
+	c := cfg(svc("App", map[string]string{
+		"homelab.exposure": "private", "homelab.roles": "casa",
+		"homelab.port": "8080", "homelab.title": "App",
+	}))
+	c.Services["app"] = svc("app", map[string]string{
+		"homelab.exposure": "private", "homelab.roles": "casa",
+		"homelab.port": "8081", "homelab.title": "app",
+	})
+	_, err := Validate(c, testIdentity(), false)
+	if err == nil || !strings.Contains(err.Error(), "mesmo host") {
+		t.Fatalf("erro = %v, quer recusar colisao de host por caixa", err)
+	}
+}
+
 func TestEmptyRolesMeansAnyAuthenticatedUser(t *testing.T) {
 	// Vazio e diferente de ausente de proposito: vazio significa "qualquer
 	// usuario autenticado", ausente e erro. Auth continua session, entao o

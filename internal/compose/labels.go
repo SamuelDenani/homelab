@@ -88,6 +88,22 @@ func Validate(c *Config, id *config.Identity, devMode bool) ([]Managed, error) {
 			managed = append(managed, m)
 		}
 	}
+	// Nomes que diferem so na caixa produzem hosts distintos no Caddyfile mas
+	// colidem em runtime: matching de Host HTTP e case-insensitive. O caddy
+	// validate aceita os dois blocos, entao so uma checagem cruzada pega isso.
+	seen := map[string]string{}
+	for _, m := range managed {
+		if m.Exposure == ExposureInternal {
+			continue
+		}
+		key := strings.ToLower(m.Name)
+		if other, dup := seen[key]; dup {
+			errs = append(errs, fmt.Errorf("servicos %q e %q geram o mesmo host: nome de servico difere so na caixa, e matching de Host HTTP e case-insensitive", other, m.Name))
+			continue
+		}
+		seen[key] = m.Name
+	}
+
 	if len(errs) > 0 {
 		return nil, errors.Join(errs...)
 	}

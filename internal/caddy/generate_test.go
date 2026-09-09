@@ -132,3 +132,35 @@ func TestClientSuppliedIdentityHeadersAreStripped(t *testing.T) {
 		}
 	}
 }
+
+func TestServicesAreEmittedInNameOrder(t *testing.T) {
+	// Sem isto, trocar o sort.Slice por um range direto nao quebra teste algum
+	// e so produz golden nao-deterministico na proxima regravacao.
+	got, err := Generate(identity(), []compose.Managed{
+		{Name: "zebra", Exposure: compose.ExposurePrivate, Auth: compose.AuthNone, Port: 8080, Title: "Z"},
+		{Name: "alpha", Exposure: compose.ExposurePrivate, Auth: compose.AuthNone, Port: 8081, Title: "A"},
+	}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Index(got, "alpha.denanis.lan") > strings.Index(got, "zebra.denanis.lan") {
+		t.Errorf("servicos fora de ordem alfabetica:\n%s", got)
+	}
+}
+
+func TestGeneratedConfigNeverTrustsClientForwardedHeaders(t *testing.T) {
+	// A invariante 1 depende de o Caddy nunca confiar em X-Forwarded-* do
+	// cliente, o que so vale enquanto trusted_proxies nao for configurado e
+	// ninguem propagar os headers a mao. E implicita — este teste a torna
+	// explicita, para uma task futura que precise de um LB real ter que
+	// encarar a decisao em vez de escorregar nela.
+	got, _ := Generate(identity(), []compose.Managed{{
+		Name: "s", Exposure: compose.ExposurePrivate, Auth: compose.AuthSession,
+		Roles: []string{"casa"}, Port: 8080, Title: "S",
+	}}, Options{IncludeForwardAuth: true, PortalUpstream: "portal:8080"})
+	for _, proibido := range []string{"trusted_proxies", "header_up X-Forwarded"} {
+		if strings.Contains(got, proibido) {
+			t.Errorf("config gerada contem %q: a invariante 1 exige que o Caddy reescreva X-Forwarded-* por conta propria, nunca confiando no cliente", proibido)
+		}
+	}
+}

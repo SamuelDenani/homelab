@@ -33,6 +33,19 @@ type Applier struct {
 	Runner             Runner
 	WriteFile          func(name string, data []byte, perm os.FileMode) error
 
+	// ValidateCaddy rejects a generated Caddyfile before it is installed. A
+	// bug in the generator must never be able to take down routing for
+	// everything, so Apply writes the candidate to a temporary path and
+	// refuses to install it unless this returns nil. It is a required field,
+	// like every other seam here: a misconfigured Applier that leaves this
+	// nil must panic loudly rather than silently skip validation.
+	ValidateCaddy func(ctx context.Context, path string) error
+
+	// Rename installs a validated Caddyfile by moving it over the one in use.
+	// It is a seam, not a direct os.Rename call, because unit tests must
+	// never touch the real /etc/homelab/Caddyfile.
+	Rename func(oldpath, newpath string) error
+
 	// SecretsDir is where secrets are materialized. It is a field, not the
 	// paths constant, because Materialize deletes anything in that directory
 	// that the config does not ask for: a test pointed at the real
@@ -53,6 +66,8 @@ func New(files []string, devMode, includeForwardAuth bool, runner Runner) *Appli
 		PortalUpstream:     "portal:8080",
 		Runner:             runner,
 		WriteFile:          os.WriteFile,
+		ValidateCaddy:      ValidateCaddyfile,
+		Rename:             os.Rename,
 		SecretsDir:         paths.SecretsDir,
 		resolve:            compose.Resolve,
 		identity:           config.LoadIdentity,
@@ -118,8 +133,21 @@ func (a *Applier) Apply(ctx context.Context) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := a.WriteFile(paths.CaddyFile, []byte(res.Caddyfile), 0o644); err != nil {
-		return nil, fmt.Errorf("escrevendo %s: %w", paths.CaddyFile, err)
+	// The candidate is written to a temporary path first and only installed
+	// over the live Caddyfile once ValidateCaddy accepts it. A bug in the
+	// generator must never be able to take down routing for everything: if
+	// validation refuses the candidate, the temporary is removed and the
+	// Caddyfile already in use is left untouched.
+	tmp := paths.CaddyFile + ".novo"
+	if err := a.WriteFile(tmp, []byte(res.Caddyfile), 0o644); err != nil {
+		return nil, fmt.Errorf("escrevendo %s: %w", tmp, err)
+	}
+	if err := a.ValidateCaddy(ctx, tmp); err != nil {
+		os.Remove(tmp)
+		return nil, fmt.Errorf("o Caddyfile gerado e invalido, o roteamento anterior foi mantido: %w", err)
+	}
+	if err := a.Rename(tmp, paths.CaddyFile); err != nil {
+		return nil, fmt.Errorf("instalando %s: %w", paths.CaddyFile, err)
 	}
 	if err := a.Runner.Up(ctx, a.Files); err != nil {
 		return nil, fmt.Errorf("docker compose up falhou: %w", err)
