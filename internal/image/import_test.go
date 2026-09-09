@@ -68,3 +68,24 @@ func TestImportRejectsEmptyRef(t *testing.T) {
 		t.Fatalf("erro = %v, quer exigir --as", err)
 	}
 }
+
+func TestImportErrorNamesTheToolAndTheRef(t *testing.T) {
+	// regctl nao esta instalado neste ambiente, entao a chamada falha na hora.
+	// O que importa e que o erro cite a ferramenta e a ref: sem isso, quem le
+	// so err.Error() recebe "exit status 1" e nao sabe o que quebrou.
+	dir := t.TempDir()
+	p := filepath.Join(dir, "a.oci.tar")
+	if err := os.WriteFile(p, []byte("conteudo"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := Import(context.Background(), Source{Kind: KindFile, Path: p},
+		"registry.denanis.lan/app:1.0.0", "")
+	if err == nil {
+		t.Fatal("esperava erro")
+	}
+	for _, want := range []string{"regctl", "registry.denanis.lan/app:1.0.0"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("erro = %q, quer conter %q", err, want)
+		}
+	}
+}

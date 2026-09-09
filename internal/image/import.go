@@ -11,6 +11,7 @@
 package image
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -87,11 +88,18 @@ func Import(ctx context.Context, src Source, ref, wantSHA256 string) error {
 
 	// regctl is the only tool that imports a tarball straight into a registry
 	// ref preserving the digest byte for byte.
-	return run(ctx, "regctl", "image", "import", ref, local)
+	if err := run(ctx, "regctl", "image", "import", ref, local); err != nil {
+		return fmt.Errorf("importando %s para %s: %w", src.Path, ref, err)
+	}
+	return nil
 }
 
 func run(ctx context.Context, name string, args ...string) error {
 	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("%s %s: %w\n%s", name, strings.Join(args, " "), err, stderr.String())
+	}
+	return nil
 }
