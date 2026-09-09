@@ -1976,15 +1976,19 @@ func (a *Applier) Apply(ctx context.Context) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Materialize before validating: Compose needs the files to exist to
-	// resolve `secrets:` sources, and materialization itself catches a secret
-	// referenced by compose.yml but missing from secrets.yml.
-	if err := secrets.Materialize(a.SecretsDir, cfg.Secrets); err != nil {
+	res, err := a.validateResolved(id, cfg)
+	if err != nil {
 		return nil, err
 	}
 
-	res, err := a.Validate(ctx)
-	if err != nil {
+	// Materialize only after validation passed. An earlier draft did it first,
+	// arguing Compose needed the files to resolve `secrets:` sources — measured
+	// and false: `docker compose config` resolves them fine while the files are
+	// missing, and only `docker compose up` needs them. Doing it first meant a
+	// compose.yml with an unrelated label error would still write and DELETE
+	// real files under SecretsDir, which in production is the directory mounted
+	// into running containers — while the error said "nada foi alterado".
+	if err := secrets.Materialize(a.SecretsDir, cfg.Secrets); err != nil {
 		return nil, err
 	}
 	if err := a.WriteFile(paths.CaddyFile, []byte(res.Caddyfile), 0o644); err != nil {
