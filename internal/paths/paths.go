@@ -23,7 +23,12 @@ const (
 	CaddyFile = CaddyDir + "/Caddyfile"
 
 	SecretsDir = RunDir + "/secrets"
-	PortalView = RunDir + "/portal.json"
+	// ViewDir exists for the same reason CaddyDir does: Write installs the
+	// view by rename, and a bind mount of a FILE pins the inode — the
+	// container would read the original forever. The whole directory gets
+	// mounted, so the view needs one that does not also contain secrets/.
+	ViewDir    = RunDir + "/view"
+	PortalView = ViewDir + "/portal.json"
 	Socket     = RunDir + "/homelabd.sock"
 	ApplyLock  = RunDir + "/apply.lock"
 
