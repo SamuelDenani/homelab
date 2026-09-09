@@ -22,6 +22,9 @@
       "networks": {"net_relatorios": null}
     }
   },
-  "networks": {"net_portal": {}, "net_relatorios": {}},
-  "secrets": {"relatorios_token": {"file": "/run/homelab/secrets/relatorios_token"}}
+  "networks": {"net_relatorios": {}, "net_portal": {}, "net_alpha": {}, "net_orfa": {}},
+  "secrets": {
+    "relatorios_token": {"file": "/run/homelab/secrets/relatorios_token"},
+    "segredo_orfao": {"file": "/run/homelab/secrets/segredo_orfao"}
+  }
 }

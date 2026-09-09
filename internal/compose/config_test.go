@@ -49,10 +49,24 @@ func TestParseDetectsBuild(t *testing.T) {
 	}
 }
 
-func TestParseCollectsTopLevelSecrets(t *testing.T) {
+func TestParseCollectsTopLevelNetworks(t *testing.T) {
+	// net_orfa e declarada no topo e nao e usada por servico nenhum: e ela que
+	// distingue ler o nivel Config de agregar o nivel Service.
 	c := loadFixture(t)
-	if !slices.Contains(c.Secrets, "relatorios_token") {
-		t.Errorf("Secrets = %v", c.Secrets)
+	want := []string{"net_alpha", "net_orfa", "net_portal", "net_relatorios"}
+	if !slices.Equal(c.Networks, want) {
+		t.Errorf("Networks = %v, quer %v", c.Networks, want)
+	}
+}
+
+func TestParseCollectsTopLevelSecrets(t *testing.T) {
+	// segredo_orfao nao e referenciado por nenhum servico. Se a implementacao
+	// agregasse os secrets dos servicos em vez de ler o nivel de topo, ele
+	// sumiria — e e so por isso que este teste detecta alguma coisa.
+	c := loadFixture(t)
+	want := []string{"relatorios_token", "segredo_orfao"}
+	if !slices.Equal(c.Secrets, want) {
+		t.Errorf("Secrets = %v, quer %v", c.Secrets, want)
 	}
 }
 
