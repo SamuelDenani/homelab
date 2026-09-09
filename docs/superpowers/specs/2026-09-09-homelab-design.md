@@ -74,6 +74,31 @@ compartilhadas onde tudo foi medido.
 
 **O primeiro `free -m` no hardware substitui esta tabela.**
 
+### Medição real na VM (2026-09-09), com o stack de pé
+
+Ainda não é o Pi, mas já não é extrapolação. Com caddy, zot, o canário de saúde, o `homelabd`
+e o dnsmasq rodando:
+
+| Componente | Previsto | Medido |
+|---|---:|---:|
+| dockerd | 100 | **98** |
+| containerd | *(contado junto com dockerd)* | **44** |
+| homelabd | 15 | **12** |
+| dnsmasq | 1 | **1** |
+| Caddy | 16 | **16** |
+| zot-minimal | 22 | **26** |
+| **`free -m` used, stack completo** | ~447 | **473** |
+| **`free -m` available** | ~503 | **498** |
+
+O erro que importa: **a previsão tratava `dockerd + containerd` como um item de 100MB, e eles
+são 98 + 44 = 142MB.** O número do cético media o `dockerd` sozinho com zero containers, e o
+containerd nunca foi contado à parte. É um desvio de 42MB no maior item fixo do orçamento —
+exatamente a classe de erro que o aviso de procedência antecipava.
+
+O total salvou: 473 medidos contra 447 previstos, 6% de erro, porque os outros itens vieram
+abaixo. Mas a folga real para os serviços do usuário é **~498MB**, não os ~503 previstos, e no
+Pi ela será menor — o SO do Pi OS Lite não é o mesmo da VM.
+
 ## 4. Decisões de arquitetura
 
 | Decisão | Escolha | Motivo |
