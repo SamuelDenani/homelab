@@ -11,7 +11,21 @@ homelab:
   # todo cliente IPv6 fora do loopback toma 403 -- ver a nota em
   # deploy/dnsmasq-homelab.conf sobre por que isso e seguro hoje (nenhum AAAA
   # e publicado) e o que quebra se alguem mudar isso sem estender esta lista.
-  lan_cidrs: [192.168.0.0/16, 10.0.0.0/8, 127.0.0.0/8, "::1/128"]
+  # 172.16.0.0/12 e a faixa das bridges do Docker, e esta aqui por medicao, nao
+  # por precaucao. O Docker reescreve o IP de origem de toda requisicao que vem
+  # do PROPRIO host para uma porta publicada: o Caddy ve 172.18.0.1, o gateway
+  # da bridge, e nao 127.0.0.1. Sem esta faixa, qualquer coisa rodando no Pi que
+  # fale com um servico pelo proxy — healthcheck, script local, o homelabctl —
+  # toma 403.
+  #
+  # Cliente remoto de verdade NAO e afetado: o DNAT do Docker preserva o IP de
+  # origem para quem vem de fora, entao a allowlist continua barrando quem esta
+  # fora da LAN. O que esta faixa admite e trafego que ja atravessou a pilha de
+  # rede do host — do proprio Pi ou de um container —, nao um atacante remoto.
+  #
+  # Ver R11 no spec. Para a postura mais estrita, remova esta faixa e aceite que
+  # nada rodando no proprio Pi alcanca servico pelo proxy.
+  lan_cidrs: [172.16.0.0/12, 192.168.0.0/16, 10.0.0.0/8, 127.0.0.0/8, "::1/128"]
   auto_apply: true
 
 roles:

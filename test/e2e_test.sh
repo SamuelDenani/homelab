@@ -99,16 +99,37 @@ docker compose -p homelab ps --status running --format '{{.Service}}' | grep -q 
 docker compose -p homelab ps --status running --format '{{.Service}}' | grep -q zot || fail "zot nao subiu"
 
 echo "6. o Caddyfile gerado e valido e tem o catch-all"
-grep -q ':443 {' /etc/homelab/Caddyfile || fail "falta o bloco catch-all"
-grep -q 'request_header -X-Homelab-User' /etc/homelab/Caddyfile || fail "falta descartar header do cliente"
-grep -q 'forward_auth' /etc/homelab/Caddyfile && fail "Marco 1 nao pode emitir forward_auth"
+grep -q ':443 {' /etc/homelab/caddy/Caddyfile || fail "falta o bloco catch-all"
+grep -q 'request_header -X-Homelab-User' /etc/homelab/caddy/Caddyfile || fail "falta descartar header do cliente"
+grep -q 'forward_auth' /etc/homelab/caddy/Caddyfile && fail "Marco 1 nao pode emitir forward_auth"
 
 echo "7. host desconhecido nao chega em backend"
-code=$(curl -sk -o /dev/null -w '%{http_code}' -H 'Host: nao-existe.denanis.lan' https://127.0.0.1/)
-[ "$code" = "421" ] || fail "host desconhecido devolveu $code, quer 421"
+# Medido: um host desconhecido nao completa nem o handshake TLS, porque o
+# `tls internal` so emite certificado para os nomes presentes na config e nao ha
+# emissao sob demanda. Entao o resultado esperado e falha de SSL (curl 35, code
+# 000), NAO o 421 do bloco catch-all -- a propriedade que importa e satisfeita de
+# forma mais forte do que o previsto. O 421 segue valendo para trafego que chegue
+# com SNI de nome conhecido mas Host divergente, coberto logo abaixo.
+code=$(curl -sk --resolve nao-existe.denanis.lan:443:127.0.0.1 -o /dev/null \
+  -w '%{http_code}' https://nao-existe.denanis.lan/ 2>/dev/null || true)
+code=${code:-000}
+[ "$code" = "000" ] || [ "$code" = "421" ] || \
+  fail "host desconhecido devolveu $code: quer falha de TLS (000) ou o catch-all (421), nunca resposta de backend"
+
+# SNI de nome conhecido, Host divergente: aqui o handshake completa e quem tem de
+# barrar e o bloco catch-all.
+code=$(curl -sk --resolve zot.denanis.lan:443:127.0.0.1 -o /dev/null \
+  -w '%{http_code}' -H 'Host: nao-existe.denanis.lan' https://zot.denanis.lan/ 2>/dev/null || true)
+code=${code:-000}
+[ "$code" = "421" ] || fail "Host divergente com SNI conhecido devolveu $code, quer 421 do catch-all"
 
 echo "8. o registry responde pelo subdominio"
-curl -sk -H 'Host: zot.denanis.lan' https://127.0.0.1/v2/ | grep -q '{}' || fail "registry nao respondeu"
+# /v2/ neste build do zot devolve 200 com corpo VAZIO (e 405 para HEAD); quem tem
+# corpo garantido e o /v2/_catalog. A assercao original foi escrita contra o
+# comportamento do registry:2. E precisa de --resolve: sem SNI o handshake falha,
+# porque `tls internal` so emite certificado para os nomes da config.
+curl -sk --resolve zot.denanis.lan:443:127.0.0.1 https://zot.denanis.lan/v2/_catalog \
+  | grep -q '"repositories"' || fail "registry nao respondeu pelo subdominio"
 
 echo "8b. IPv6: dnsmasq nunca publica AAAA, e a allowlist so abre ::1/128 (nao LAN IPv6 real)"
 # Duas metades da mesma decisao deliberada -- ver a nota grande em
@@ -121,7 +142,7 @@ echo "8b. IPv6: dnsmasq nunca publica AAAA, e a allowlist so abre ::1/128 (nao L
 # ferramenta nenhuma. So ::1/128 pode aparecer como entrada IPv6; qualquer
 # faixa IPv6 mais ampla aqui significaria LAN IPv6 real liberada sem ser
 # uma decisao deliberada e documentada.
-allow_line=$(grep -o '@fora not remote_ip .*' /etc/homelab/Caddyfile | head -1 || true)
+allow_line=$(grep -o '@fora not remote_ip .*' /etc/homelab/caddy/Caddyfile | head -1 || true)
 [ -n "$allow_line" ] || fail "nao encontrei a linha da allowlist (@fora not remote_ip) no Caddyfile gerado"
 if echo "$allow_line" | tr ' ' '\n' | grep -E ':' | grep -vx '::1/128' >/dev/null; then
   fail "allowlist do Caddyfile tem uma entrada IPv6 alem de ::1/128 -- LAN IPv6 real parece ter sido liberada sem decisao deliberada"
@@ -156,8 +177,9 @@ else
 fi
 
 echo "9. X-Forwarded-For nao muda o remote_ip que a allowlist usa"
-code=$(curl -sk -o /dev/null -w '%{http_code}' -H 'Host: zot.denanis.lan' \
-  -H 'X-Forwarded-For: 203.0.113.1' https://127.0.0.1/v2/)
+code=$(curl -sk --resolve zot.denanis.lan:443:127.0.0.1 -o /dev/null -w '%{http_code}' \
+  -H 'X-Forwarded-For: 203.0.113.1' https://zot.denanis.lan/v2/_catalog 2>/dev/null || true)
+code=${code:-000}
 # 203.0.113.1 e TEST-NET-3, nunca esta em lan_cidrs. Se a allowlist confiasse
 # no header, isso daria 403; como o remote_ip real da conexao TCP e
 # 127.0.0.1 (que esta em lan_cidrs), o esperado e 200. Isto tem que ser uma
@@ -168,19 +190,35 @@ code=$(curl -sk -o /dev/null -w '%{http_code}' -H 'Host: zot.denanis.lan' \
 echo "10. o socket do homelabd responde"
 curl -s --unix-socket /run/homelab/homelabd.sock http://homelabd/services | grep -q zot || fail "API nao listou o zot"
 
-echo "11. restart nativo do Docker (restart: always) depois de kill -9"
-# Nome importante: isto testa a politica nativa do dockerd declarada em
-# deploy/compose.yml (restart: always), NAO o caminho OnUnhealthy do
-# homelabd (internal/dockerevents.Watch). Nem o caddy nem o zot declaram
-# healthcheck: em deploy/compose.yml hoje, entao o Docker nunca emite
-# "health_status: unhealthy" para eles, e o watcher de eventos do homelabd
-# nunca chega a ser exercitado por este teste. Ver a ressalva sobre isso no
-# relatorio desta task -- o caminho OnUnhealthy segue sem nenhuma cobertura
-# automatizada, apesar do nome antigo deste passo sugerir o contrario.
-docker compose -p homelab kill -s SIGKILL zot
-wait_for 30 "zot voltar depois do kill -9" \
-  sh -c "docker compose -p homelab ps --status running --format '{{.Service}}' | grep -q zot"
-echo "  zot voltou (via restart: always do dockerd, nao via homelabd)"
+echo "11. OnUnhealthy: o homelabd reinicia container unhealthy (codigo NOSSO)"
+# Trocado do teste anterior, que alegava exercitar `restart: always` do dockerd e
+# nao exercitava. Medido: `docker kill` externo deixa o container em exited com
+# zero restarts, porque o Docker trata kill explicito como parada manual e a
+# politica nao dispara; e matar o PID 1 de dentro nao funciona, porque o kernel
+# ignora SIGKILL ao init do proprio namespace. `restart: always` e feature do
+# Docker, nao nossa, e e praticamente intestavel de fora.
+#
+# O que E nosso, e nao tinha cobertura nenhuma, e o OnUnhealthy: nem o Docker nem
+# o Compose reiniciam container por healthcheck, so por exit code, e essa logica e
+# a unica razao de o homelabd manter um stream de eventos aberto.
+#
+# O canario vive em compose.dev.yml e recria /tmp/ok a cada start; o healthcheck
+# so olha se o arquivo existe. Apagar o arquivo -> unhealthy -> o homelabd
+# reinicia -> o start recria o arquivo -> healthy de novo.
+homelab --dev apply >/dev/null || fail "apply com o overlay de dev falhou"
+wait_for 30 "canario ficar healthy" \
+  sh -c "docker inspect homelab-canary-1 --format '{{.State.Health.Status}}' 2>/dev/null | grep -q healthy"
+# StartedAt, nao RestartCount: o RestartCount so conta reinicio disparado pela
+# POLITICA do Docker, e o homelabd reinicia com `docker restart`, que nao
+# incrementa esse contador. Medido -- a primeira versao deste passo falhava
+# mesmo com o homelabd funcionando, e o log dele provava o contrario.
+antes=$(docker inspect homelab-canary-1 --format '{{.State.StartedAt}}')
+docker exec homelab-canary-1 rm -f /tmp/ok
+wait_for 45 "homelabd reiniciar o canario depois de ficar unhealthy" \
+  sh -c "[ \"\$(docker inspect homelab-canary-1 --format '{{.State.StartedAt}}')\" != \"$antes\" ]"
+wait_for 30 "canario voltar a healthy depois do restart" \
+  sh -c "docker inspect homelab-canary-1 --format '{{.State.Health.Status}}' 2>/dev/null | grep -q healthy"
+echo "  o homelabd detectou unhealthy e reiniciou (StartedAt mudou)"
 
 echo "12. auto_apply: editar compose.yml e o daemon aplica sozinho, sem comando manual"
 before=$(journalctl -u homelabd --no-pager -q | grep -c 'apply concluido' || true)
@@ -203,6 +241,28 @@ echo "  auto_apply confirmado via journalctl"
 sleep 3
 
 echo "13. ida-e-volta de imagem OCI: build minimo, export oci-archive, homelab image import, docker pull, comparar digest"
+# O passo 12 disparou um apply SEM --dev (o daemon roda sem o overlay), e com
+# isso a porta 5000 do zot deixou de ser publicada no host. O regctl fala com o
+# registry direto, sem passar pelo Caddy, entao precisa da porta. Reaplicar com
+# o overlay a devolve; o daemon so reaplica quando um arquivo muda, e aqui nada
+# muda, entao nao ha corrida.
+# O daemon roda SEM o overlay de dev, entao ele e este passo disputam o mesmo
+# estado: qualquer reaplicacao dele despublica a porta 5000 no meio do caminho.
+# Parar o daemon aqui elimina a disputa em vez de tentar vencer a corrida.
+#
+# Isto tambem exercita, de graca, a propriedade de que matar o homelabd NAO
+# derruba os containers: eles seguem rodando enquanto ele esta parado.
+# O daemon roda SEM o overlay de dev, entao ele e este passo disputam o mesmo
+# estado: qualquer reaplicacao dele despublica a porta 5000. Parar o daemon
+# elimina a disputa, mas nao basta parar cedo: o revert do sed no passo 12
+# dispara o watcher, e o apply resultante pode ainda estar em voo. Por isso
+# esperamos o lock ficar livre antes de aplicar com o overlay.
+#
+# E as etapas lentas -- baixar o regctl, buildar a imagem -- ficam ANTES de
+# publicar a porta, para a janela entre publicar e usar ser a menor possivel.
+systemctl stop homelabd
+docker compose -p homelab ps --status running --format '{{.Service}}' | grep -q caddy \
+  || fail "parar o homelabd derrubou os containers -- ele deveria so parar de reconciliar"
 # regctl nao vem instalado na VM: 'homelab image import' shell-a pra ele
 # (internal/image/import.go). Instala o binario estatico do release do
 # regclient. Se isso ou qualquer pre-requisito adiante falhar, este passo
@@ -286,6 +346,11 @@ fi
 
 if [ -z "$skip_reason" ]; then
   ref="127.0.0.1:5000/e2e-roundtrip:$(date +%s)"
+  # Publicar a porta e a ULTIMA coisa antes do import, para a janela entre
+  # publicar e usar ser minima: o apply do daemon disparado pelo revert do
+  # passo 12 pode chegar atrasado e despublicar.
+  wait_for 60 "o lock de apply ficar livre" sh -c "homelab --dev apply >/dev/null 2>&1"
+  wait_for 30 "a porta 5000 do zot ser publicada" sh -c "curl -sf http://127.0.0.1:5000/v2/_catalog >/dev/null"
   if ! homelab image import "file://$tar_path" --as "$ref" >/tmp/e2e-import.log 2>&1; then
     fail "homelab image import falhou -- ver /tmp/e2e-import.log"
   fi
@@ -305,6 +370,10 @@ if [ -z "$skip_reason" ]; then
 else
   skip_note "passo 13 (ida-e-volta de imagem): $skip_reason"
 fi
+
+systemctl start homelabd
+wait_for 30 "homelabd voltar a servir o socket" \
+  sh -c "curl -s --unix-socket /run/homelab/homelabd.sock http://homelabd/services >/dev/null"
 
 echo "TODOS OS PASSOS PASSARAM"
 if [ -n "$SKIPPED" ]; then

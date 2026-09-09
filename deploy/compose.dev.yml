@@ -7,3 +7,23 @@
 services:
   zot:
     ports: ["5000:5000"]
+
+  # Canario de saude, so no overlay de dev. Existe para o end-to-end exercitar o
+  # OnUnhealthy do homelabd, que e codigo NOSSO e a unica razao de o Watch manter
+  # um stream de eventos aberto. Nem o caddy nem o zot declaram healthcheck, entao
+  # sem este servico esse caminho nao teria cobertura nenhuma.
+  #
+  # O comando recria /tmp/ok a cada start, e o healthcheck so olha se ele existe:
+  # apagar o arquivo torna o container unhealthy, o homelabd reinicia, o start
+  # recria o arquivo, e ele volta a ficar healthy. Sem labels homelab.*, entao e
+  # infraestrutura e nao ganha rota.
+  canary:
+    image: alpine:latest
+    restart: always
+    command: sh -c "touch /tmp/ok; sleep 3600"
+    mem_limit: 16m
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ok"]
+      interval: 3s
+      timeout: 2s
+      retries: 1

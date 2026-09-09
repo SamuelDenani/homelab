@@ -869,6 +869,23 @@ AAAA, ou se um cliente descobrir o IPv6 do host por outro caminho e o Caddy esti
 em `::`, a proteção que parecia existir some ou passa a barrar todo mundo. *Mitigação:* o
 passo de end-to-end que afirma o comportamento IPv6, mais a nota em §7.4.
 
+**R11 — O Docker reescreve o IP de origem do tráfego local, e a allowlist não o vê.** Medido
+na VM: uma requisição do próprio host para uma porta publicada chega ao Caddy com origem
+`172.18.0.1`, o gateway da bridge, não `127.0.0.1`. Com a allowlist estrita, tudo que roda no
+próprio Pi e fala com um serviço pelo proxy toma 403 — healthcheck, script local, `homelabctl`.
+Cliente remoto não é afetado, porque o DNAT do Docker preserva o IP de origem de quem vem de
+fora. *Mitigação:* `deploy/homelab.yml` inclui `172.16.0.0/12` com o porquê no comentário.
+**Vale confirmar:** admitir a faixa da bridge significa aceitar que qualquer container alcança
+qualquer serviço `private` pelo proxy. A postura estrita é remover a faixa e aceitar que nada
+rodando no Pi alcança serviço pelo proxy.
+
+**R12 — O bloco catch-all não devolve 421 sobre HTTPS, e isso é mais forte que o previsto.**
+Medido: um host desconhecido não completa nem o handshake TLS, porque `tls internal` só emite
+certificado para os nomes presentes na configuração e não há emissão sob demanda. O erro é de
+SSL, não HTTP. A propriedade que importa — host desconhecido não chega em backend — é satisfeita
+de forma mais forte do que o 421 previsto no §7.4, que segue valendo para tráfego que chegue com
+SNI de um nome conhecido mas Host divergente.
+
 ## 14. Checklist de bootstrap do Pi
 
 Na ordem, no dia em que o cartão chegar:
