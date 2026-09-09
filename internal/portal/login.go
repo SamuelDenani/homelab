@@ -149,9 +149,19 @@ func safeRedirect(dest, domain string) string {
 
 // isPortalHost reports whether host is domain itself or exactly one label
 // under it ("zot.denanis.lan" under "denanis.lan") — never two labels under
-// it ("a.b.denanis.lan"), and never a lookalike host that merely ends with
-// the same characters without a label boundary ("evildenanis.lan").
+// it ("a.b.denanis.lan"), never a lookalike host that merely ends with the
+// same characters without a label boundary ("evildenanis.lan"), and never an
+// empty label from a leading dot ("[.]denanis.lan" has label "" and is
+// rejected, not treated as a subdomain).
+//
+// Both sides are lowercased before any comparison — DNS names are
+// case-insensitive, and a browser may send Host in any casing, which Caddy
+// then carries straight into the redirect. Folding only the suffix check
+// and leaving the exact-match path on the original case would still miss a
+// domain sent as "Denanis.lan", so the whole comparison is folded up front.
 func isPortalHost(host, domain string) bool {
+	host = strings.ToLower(host)
+	domain = strings.ToLower(domain)
 	if host == domain {
 		return true
 	}

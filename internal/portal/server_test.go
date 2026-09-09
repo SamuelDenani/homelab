@@ -237,17 +237,30 @@ func TestDecoyHashUsesTheSameCostAsRealHashes(t *testing.T) {
 	}
 }
 
-// TestLoginRedirectGuardsAgainstOpenRedirect fecha o D2 e o Achado C
-// (rodada de correcao 1): o guard original (dest[0] != '/') deixa passar
-// "//evil.example.com", uma URL protocolo-relativa que comeca com '/' mas
-// que o navegador resolve como absoluta, para outro host. "/\evil.example.com"
-// e a mesma armadilha: alguns navegadores normalizam a barra invertida como
-// se fosse uma barra normal. O Achado C tambem exige que uma URL absoluta
-// LEGITIMA — o mesmo dominio do portal, ou exatamente um subdominio dele —
-// seja aceita (o forward-auth de uma task futura manda exatamente isso), e
-// que sosias (host que so termina com o dominio, ou que usa o dominio como
-// prefixo de outro) sejam rejeitados mesmo sendo https.
-func TestLoginRedirectGuardsAgainstOpenRedirect(t *testing.T) {
+// TestSafeRedirect fecha o D2 e os Achados C, H e I chamando safeRedirect
+// direto, sem servidor HTTP nem bcrypt — a versao anterior desta tabela
+// vivia dentro de TestLoginRedirectGuardsAgainstOpenRedirect, e cada um dos
+// 12 casos pagava um login de verdade so para chegar na mesma logica pura.
+//
+// D2: o guard original (dest[0] != '/') deixa passar "//evil.example.com",
+// uma URL protocolo-relativa que comeca com '/' mas que o navegador resolve
+// como absoluta, para outro host; "/\evil.example.com" e a mesma armadilha,
+// via normalizacao de barra invertida por alguns navegadores.
+//
+// Achado C: uma URL absoluta LEGITIMA — o mesmo dominio do portal, ou
+// exatamente um subdominio dele — tem que ser aceita (o forward-auth de uma
+// task futura manda exatamente isso), e sosias (host que so termina com o
+// dominio, ou que usa o dominio como prefixo de outro) tem que ser
+// rejeitados mesmo sendo https.
+//
+// Achado H: DNS nao diferencia maiusculas de minusculas, e o Host que chega
+// aqui pode vir em qualquer caixa — um subdominio, o proprio dominio, ou o
+// sufixo, cada um testado maiusculo em separado.
+//
+// Achado I: um rotulo vazio por causa de um ponto de abertura
+// (".denanis.lan") nao pode contar como subdominio valido.
+func TestSafeRedirect(t *testing.T) {
+	const dominio = "denanis.lan"
 	casos := []struct {
 		nome, dest, quer string
 	}{
@@ -263,6 +276,34 @@ func TestLoginRedirectGuardsAgainstOpenRedirect(t *testing.T) {
 		{"sosia-como-prefixo-de-outro-dominio", "https://denanis.lan.evil.com/x", "/"},
 		{"esquema-http-nao-https", "http://denanis.lan/x", "/"},
 		{"userinfo-no-host", "https://usuario:senha@denanis.lan/x", "/"},
+		{"subdominio-maiusculo", "https://ZOT.denanis.lan/x", "https://ZOT.denanis.lan/x"},
+		{"dominio-maiusculo-no-final", "https://zot.DENANIS.LAN/x", "https://zot.DENANIS.LAN/x"},
+		{"dominio-exato-maiusculo", "https://Denanis.lan/diag", "https://Denanis.lan/diag"},
+		{"rotulo-vazio-com-ponto-de-abertura", "https://.denanis.lan/x", "/"},
+	}
+	for _, c := range casos {
+		t.Run(c.nome, func(t *testing.T) {
+			got := safeRedirect(c.dest, dominio)
+			if got != c.quer {
+				t.Errorf("safeRedirect(%q, %q) = %q, quer %q", c.dest, dominio, got, c.quer)
+			}
+		})
+	}
+}
+
+// TestLoginRedirectGuardsAgainstOpenRedirect confere, de ponta a ponta, que
+// loginSubmit de fato usa safeRedirect com o dominio tirado da view e poe o
+// resultado no cabecalho Location — a logica de validacao em si (D2, C, H,
+// I) ja esta coberta exaustivamente e sem bcrypt por TestSafeRedirect. So
+// dois casos aqui (um de rejeicao, um de sucesso) bastam para provar a
+// fiacao, sem pagar um login de verdade por cada uma das dezesseis
+// combinacoes.
+func TestLoginRedirectGuardsAgainstOpenRedirect(t *testing.T) {
+	casos := []struct {
+		nome, dest, quer string
+	}{
+		{"protocolo-relativo-e-rejeitado", "//evil.example.com", "/"},
+		{"caminho-legitimo-e-preservado", "/diag", "/diag"},
 	}
 	for _, c := range casos {
 		t.Run(c.nome, func(t *testing.T) {
