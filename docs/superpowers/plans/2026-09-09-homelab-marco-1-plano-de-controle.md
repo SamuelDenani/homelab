@@ -1328,6 +1328,7 @@ func validateService(s Service, id *config.Identity, caddyNets []string, devMode
 	case ExposureInternal, ExposurePrivate:
 		m.Exposure = e
 	case ExposurePublic:
+		m.Exposure = e // sem isto a checagem composta com auth: none vira codigo morto
 		fail("%s: `public` ainda nao e suportado. Falta dominio publico, tunel ou port forward, certificado real e rate limiting", labelExposure)
 	case "":
 		fail("%s e obrigatoria", labelExposure)
