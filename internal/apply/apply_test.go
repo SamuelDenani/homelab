@@ -27,6 +27,7 @@ func TestApplyDoesNotWriteOrRunWhenValidationFails(t *testing.T) {
 		Runner:     r,
 		SecretsDir: t.TempDir(),
 		LockFile:   filepath.Join(t.TempDir(), "apply.lock"),
+		CaddyFile:  existingCaddyfile(t),
 		WriteFile:  func(string, []byte, os.FileMode) error { wrote = true; return nil },
 		resolve:    stubResolveInvalid,
 		identity:   stubIdentity,
@@ -56,6 +57,7 @@ func TestApplyDoesNotTouchSecretsWhenValidationFails(t *testing.T) {
 		Runner:        &fakeRunner{},
 		SecretsDir:    dir,
 		LockFile:      filepath.Join(t.TempDir(), "apply.lock"),
+		CaddyFile:     existingCaddyfile(t),
 		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
 		ValidateCaddy: func(context.Context, string) error { return nil },
 		Rename:        func(string, string) error { return nil },
@@ -89,6 +91,7 @@ func TestApplyWritesCaddyfileBeforeComposeUp(t *testing.T) {
 		Runner:     r,
 		SecretsDir: t.TempDir(),
 		LockFile:   filepath.Join(t.TempDir(), "apply.lock"),
+		CaddyFile:  existingCaddyfile(t),
 		WriteFile: func(string, []byte, os.FileMode) error {
 			order = append(order, "write")
 			return nil
@@ -141,6 +144,7 @@ func TestApplyPropagatesComposeFailure(t *testing.T) {
 		Runner:        r,
 		SecretsDir:    t.TempDir(),
 		LockFile:      filepath.Join(t.TempDir(), "apply.lock"),
+		CaddyFile:     existingCaddyfile(t),
 		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
 		ValidateCaddy: func(context.Context, string) error { return nil },
 		Rename:        func(string, string) error { return nil },
@@ -184,6 +188,7 @@ func TestApplyOrdersWriteThenUpThenRenameThenReload(t *testing.T) {
 		Runner:     r,
 		SecretsDir: t.TempDir(),
 		LockFile:   filepath.Join(t.TempDir(), "apply.lock"),
+		CaddyFile:  existingCaddyfile(t),
 		WriteFile: func(string, []byte, os.FileMode) error {
 			order = append(order, "write")
 			return nil
@@ -224,6 +229,7 @@ func TestApplyMaterializesIntoTheConfiguredDirectory(t *testing.T) {
 		Runner:        r,
 		SecretsDir:    dir,
 		LockFile:      filepath.Join(t.TempDir(), "apply.lock"),
+		CaddyFile:     existingCaddyfile(t),
 		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
 		ValidateCaddy: func(context.Context, string) error { return nil },
 		Rename:        func(string, string) error { return nil },
@@ -250,6 +256,7 @@ func TestApplyWritesTheResolvedSecretToDisk(t *testing.T) {
 		Runner:        &fakeRunner{},
 		SecretsDir:    dir,
 		LockFile:      filepath.Join(t.TempDir(), "apply.lock"),
+		CaddyFile:     existingCaddyfile(t),
 		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
 		ValidateCaddy: func(context.Context, string) error { return nil },
 		Rename:        func(string, string) error { return nil },
@@ -282,6 +289,7 @@ func TestInvalidGeneratedCaddyfileIsNotInstalled(t *testing.T) {
 		Runner:        r,
 		SecretsDir:    t.TempDir(),
 		LockFile:      filepath.Join(t.TempDir(), "apply.lock"),
+		CaddyFile:     existingCaddyfile(t),
 		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
 		ValidateCaddy: func(context.Context, string) error { return errors.New("caddy: sintaxe invalida") },
 		Rename:        func(string, string) error { renamed = true; return nil },
@@ -312,6 +320,7 @@ func TestFailedComposeUpLeavesTheActiveCaddyfileUntouched(t *testing.T) {
 		Runner:        &fakeRunner{upErr: errors.New("healthcheck nunca passou")},
 		SecretsDir:    t.TempDir(),
 		LockFile:      filepath.Join(t.TempDir(), "apply.lock"),
+		CaddyFile:     existingCaddyfile(t),
 		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
 		ValidateCaddy: func(context.Context, string) error { return nil },
 		Rename:        func(string, string) error { renamed = true; return nil },
@@ -339,6 +348,7 @@ func TestApplyIsSerializedAgainstItself(t *testing.T) {
 		Runner:     &fakeRunner{},
 		SecretsDir: t.TempDir(),
 		LockFile:   filepath.Join(dir, "apply.lock"),
+		CaddyFile:  existingCaddyfile(t),
 		WriteFile: func(string, []byte, os.FileMode) error {
 			n := atomic.AddInt32(&ativos, 1)
 			if n > atomic.LoadInt32(&pico) {
@@ -389,6 +399,7 @@ func TestApplyRefusesWhenAnotherProcessHoldsTheLock(t *testing.T) {
 		Runner:        &fakeRunner{},
 		SecretsDir:    t.TempDir(),
 		LockFile:      lock,
+		CaddyFile:     existingCaddyfile(t),
 		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
 		ValidateCaddy: func(context.Context, string) error { return nil },
 		Rename:        func(string, string) error { return nil },
@@ -421,4 +432,66 @@ func TestLockApplyCreatesTheParentDirectory(t *testing.T) {
 	if perm := info.Mode().Perm(); perm != 0o750 {
 		t.Errorf("modo do pai = %04o, quer 0750 (igual ao RuntimeDirectoryMode)", perm)
 	}
+}
+
+func TestApplyWritesABootstrapCaddyfileOnFirstRun(t *testing.T) {
+	// O caddy nao sobe sem arquivo de config, e o container precisa estar de pe
+	// para o Up ter sucesso. Na primeira aplicacao nao ha config anterior a
+	// proteger, entao escrever aqui nao viola a invariante — e o conteudo e o
+	// catch-all sozinho, para um Up que falhe deixar o disco recusando todo host
+	// em vez de rotear para servicos que nunca subiram.
+	dir := t.TempDir()
+	caddyfile := filepath.Join(dir, "caddy", "Caddyfile")
+
+	var existiaAntesDoUp bool
+	escritos := map[string]string{}
+	a := &Applier{
+		Runner: &orderingRunner{record: func(passo string) {
+			if passo == "up" {
+				_, err := os.Stat(caddyfile)
+				existiaAntesDoUp = err == nil
+			}
+		}},
+		SecretsDir: t.TempDir(),
+		LockFile:   filepath.Join(dir, "apply.lock"),
+		CaddyFile:  caddyfile,
+		WriteFile: func(name string, b []byte, _ os.FileMode) error {
+			escritos[name] = string(b)
+			return os.WriteFile(name, b, 0o644)
+		},
+		ValidateCaddy: func(context.Context, string) error { return nil },
+		Rename:        os.Rename,
+		resolve:       stubResolveValid,
+		identity:      stubIdentity,
+		secrets:       stubSecrets,
+	}
+	if _, err := a.Apply(context.Background()); err != nil {
+		t.Fatalf("erro inesperado: %v", err)
+	}
+	if !existiaAntesDoUp {
+		t.Error("o Caddyfile nao existia quando o Up rodou: o Docker criaria um diretorio no lugar")
+	}
+	boot := escritos[caddyfile]
+	if boot == "" {
+		t.Fatal("nenhum Caddyfile de bootstrap foi escrito")
+	}
+	if !strings.Contains(boot, ":443 {") {
+		t.Errorf("o bootstrap nao tem o bloco catch-all:\n%s", boot)
+	}
+	if strings.Contains(boot, "relatorios-semanais") {
+		t.Errorf("o bootstrap contem servico: um Up que falhasse deixaria rota para container que nao subiu:\n%s", boot)
+	}
+}
+
+// existingCaddyfile devolve o caminho de um Caddyfile ja escrito. Os testes que
+// afirmam a ORDEM do regime permanente nao podem tambem disparar a escrita de
+// bootstrap da primeira aplicacao, senao o registro de passos vira
+// [write write up rename reload] e a assercao passa a medir duas coisas.
+func existingCaddyfile(t *testing.T) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "Caddyfile")
+	if err := os.WriteFile(p, []byte("# ja existia\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
 }

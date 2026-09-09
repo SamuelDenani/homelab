@@ -1,0 +1,313 @@
+#!/usr/bin/env bash
+# Verificacao end-to-end na VM (ou no Pi). Roda de dentro da maquina alvo,
+# como root, depois que os artefatos de deploy/ ja foram instalados em
+# /etc/homelab e /etc/systemd/system (ver o topo do relatorio da Task 13
+# para os comandos exatos de instalacao).
+#
+# Este script e auto-contido de proposito: ele mesmo sobe o homelabd (nao
+# depende de um humano ter rodado `systemctl enable --now homelabd` antes,
+# numa ordem particular). Isso corrige um defeito real do plano original:
+# o passo que testava o socket unix do homelabd dependia de o daemon ja
+# estar rodando, mas nada nesta suite o subia -- so um passo manual
+# *depois* dela, na sequencia de instalacao. Assim, rodado na ordem
+# documentada, o teste original falharia sempre no passo do socket, mesmo
+# com o sistema saudavel: um falso negativo permanente, tao ruim quanto o
+# falso positivo que este script existe para evitar.
+set -euo pipefail
+
+fail() { echo "FALHOU: $*" >&2; exit 1; }
+
+SKIPPED=""
+skip_note() { echo "  PULADO: $*"; SKIPPED="$SKIPPED\n  - $*"; }
+
+# wait_for <timeout_s> <descricao> <comando...>
+# Espera ate o comando ter sucesso (exit 0), verificando a cada 2s, ate
+# <timeout_s>. Falha fechada: se o tempo esgotar, e FALHOU, nao "seguiu
+# assim mesmo".
+wait_for() {
+  local timeout="$1" desc="$2"; shift 2
+  local waited=0
+  until "$@" >/dev/null 2>&1; do
+    waited=$((waited + 2))
+    if [ "$waited" -ge "$timeout" ]; then
+      fail "timeout de ${timeout}s esperando: $desc"
+    fi
+    sleep 2
+  done
+}
+
+echo "1. cgroup de memoria esta ativo"
+grep -q memory /sys/fs/cgroup/cgroup.controllers || fail "cgroup memory desligado"
+got=$(docker run --rm --memory 128m alpine cat /sys/fs/cgroup/memory.max)
+[ "$got" = "134217728" ] || fail "memory.max = $got, quer 134217728"
+
+echo "2. RuntimeDirectory: /run/homelab tem que ficar 0750 mesmo se algo o criar errado antes"
+# Reproduz de proposito o cenario que a Task 13 pediu para vigiar: se
+# 'homelab apply' roda ANTES de o homelabd ter subido uma unica vez, o
+# Materialize (internal/config/secrets.go) cria /run/homelab/secrets via
+# os.MkdirAll, e como /run/homelab ainda nao existe, o MkdirAll cria o PAI
+# tambem -- com o modo passado para a chamada (0700), nao com o
+# RuntimeDirectoryMode=0750 que so o systemd sabe aplicar. Um 0700 ali tranca
+# qualquer irmao de /run/homelab/secrets (por exemplo /run/homelab/portal.json
+# ou o proprio homelabd.sock) para quem so tem acesso de grupo.
+systemctl stop homelabd 2>/dev/null || true
+rm -rf /run/homelab
+homelab apply >/tmp/e2e-preapply.log 2>&1 || fail "homelab apply (antes do homelabd subir) falhou -- ver /tmp/e2e-preapply.log"
+premode=$(stat -c '%a' /run/homelab)
+if [ "$premode" != "700" ]; then
+  echo "  (nota: /run/homelab nasceu com modo $premode em vez do 700 esperado pelo MkdirAll cru -- seguindo mesmo assim, o que importa e o proximo passo)"
+fi
+
+systemctl daemon-reload
+systemctl enable homelabd >/dev/null
+systemctl start homelabd
+sleep 1
+mode=$(stat -c '%a' /run/homelab)
+[ "$mode" = "750" ] || fail "/run/homelab ficou com modo $mode (queria 750) depois do homelabd subir em cima de um /run/homelab que ja existia com $premode. RuntimeDirectoryMode nao corrigiu um diretorio pre-existente -- exatamente o risco que este passo existe para pegar."
+echo "  /run/homelab = 0750, confirmado (mesmo tendo nascido $premode antes do systemd gerenciar)"
+
+wait_for 180 "homelabd.sock aparecer (o apply inicial do daemon roda antes do socket subir)" test -S /run/homelab/homelabd.sock
+echo "  homelabd rodando e servindo o socket"
+
+echo "3. validate aceita a config de deploy"
+homelab validate || fail "validate recusou a config de deploy"
+
+echo "4. validate recusa uma label com typo"
+# O homelabd continua rodando durante este passo, de proposito: a edicao e o
+# fsnotify watcher (debounce de 2s, cmd/homelab/daemon.go) podem interagir,
+# mas de forma inofensiva -- o pior caso e o daemon tentar um apply na
+# versao com typo e falhar exatamente do mesmo jeito que 'homelab validate'
+# abaixo, logando o erro sem tocar em containers nem em segredos (Apply so
+# materializa segredos DEPOIS de validar). O revert que vem a seguir
+# reescreve o arquivo de volta bem antes dos 2s de debounce vencerem em
+# qualquer maquina razoavel.
+cp /etc/homelab/compose.yml /tmp/compose.bak
+sed -i 's/homelab.exposure/homelab.exposue/' /etc/homelab/compose.yml
+if homelab validate 2>/dev/null; then
+  cp /tmp/compose.bak /etc/homelab/compose.yml
+  fail "validate aceitou label com typo — a falha fechada nao esta funcionando"
+fi
+cp /tmp/compose.bak /etc/homelab/compose.yml
+# Da folga para o debounce do watcher assentar antes do proximo passo rodar
+# 'homelab apply' manualmente -- evita duas invocacoes de 'docker compose up'
+# do mesmo projeto se sobrepondo por acidente.
+sleep 3
+
+echo "5. apply (CLI) reconcilia os containers"
+homelab apply || fail "apply falhou"
+docker compose -p homelab ps --status running --format '{{.Service}}' | grep -q caddy || fail "caddy nao subiu"
+docker compose -p homelab ps --status running --format '{{.Service}}' | grep -q zot || fail "zot nao subiu"
+
+echo "6. o Caddyfile gerado e valido e tem o catch-all"
+grep -q ':443 {' /etc/homelab/Caddyfile || fail "falta o bloco catch-all"
+grep -q 'request_header -X-Homelab-User' /etc/homelab/Caddyfile || fail "falta descartar header do cliente"
+grep -q 'forward_auth' /etc/homelab/Caddyfile && fail "Marco 1 nao pode emitir forward_auth"
+
+echo "7. host desconhecido nao chega em backend"
+code=$(curl -sk -o /dev/null -w '%{http_code}' -H 'Host: nao-existe.denanis.lan' https://127.0.0.1/)
+[ "$code" = "421" ] || fail "host desconhecido devolveu $code, quer 421"
+
+echo "8. o registry responde pelo subdominio"
+curl -sk -H 'Host: zot.denanis.lan' https://127.0.0.1/v2/ | grep -q '{}' || fail "registry nao respondeu"
+
+echo "8b. IPv6: dnsmasq nunca publica AAAA, e a allowlist so abre ::1/128 (nao LAN IPv6 real)"
+# Duas metades da mesma decisao deliberada -- ver a nota grande em
+# deploy/dnsmasq-homelab.conf e em deploy/homelab.yml. O risco real nao e o
+# 403 em si: e alguem publicar um AAAA no futuro sem estender lan_cidrs, e
+# todo cliente IPv6 passar a tomar 403 em silencio, sem ninguem perceber por
+# que.
+#
+# Metade 1 (allowlist): direto no Caddyfile gerado, sem depender de
+# ferramenta nenhuma. So ::1/128 pode aparecer como entrada IPv6; qualquer
+# faixa IPv6 mais ampla aqui significaria LAN IPv6 real liberada sem ser
+# uma decisao deliberada e documentada.
+allow_line=$(grep -o '@fora not remote_ip .*' /etc/homelab/Caddyfile | head -1 || true)
+[ -n "$allow_line" ] || fail "nao encontrei a linha da allowlist (@fora not remote_ip) no Caddyfile gerado"
+if echo "$allow_line" | tr ' ' '\n' | grep -E ':' | grep -vx '::1/128' >/dev/null; then
+  fail "allowlist do Caddyfile tem uma entrada IPv6 alem de ::1/128 -- LAN IPv6 real parece ter sido liberada sem decisao deliberada"
+fi
+echo "$allow_line" | grep -q '::1/128' || fail "allowlist do Caddyfile perdeu a excecao ::1/128 -- sondas locais por loopback IPv6 quebrariam"
+
+# Metade 2 (DNS): confere que o dnsmasq de fato nunca sintetiza AAAA para o
+# dominio. Precisa consultar a porta 53 crua com 'dig': 'getent ahostsv6'
+# sozinho da FALSO POSITIVO aqui, porque a glibc sintetiza um endereco
+# IPv4-mapeado (::ffff:a.b.c.d, via AI_V4MAPPED) para consultas v6 mesmo
+# quando nao existe nenhum AAAA de verdade -- um detector ingenuo baseado
+# em getent acusaria um sistema saudavel. 'dig' fala com a porta 53
+# diretamente e nao tem esse problema.
+if ! command -v dig >/dev/null 2>&1; then
+  apt-get install -y dnsutils >/dev/null 2>&1 || apt-get install -y bind9-dnsutils >/dev/null 2>&1 || true
+fi
+if command -v dig >/dev/null 2>&1; then
+  aaaa=$(dig +short AAAA zot.denanis.lan @127.0.0.1 2>/dev/null || true)
+  [ -z "$aaaa" ] || fail "dnsmasq respondeu AAAA para zot.denanis.lan ($aaaa) -- isso abre um caminho IPv6 real sem allowlist correspondente"
+  a=$(dig +short A zot.denanis.lan @127.0.0.1 2>/dev/null || true)
+  [ -n "$a" ] || fail "dnsmasq nao respondeu A para zot.denanis.lan -- dnsmasq nao esta servindo o dominio (instalado? deploy/dnsmasq-homelab.conf em /etc/dnsmasq.d/? deploy/bootstrap-dns.sh rodou?)"
+  echo "  confirmado (via dig): dnsmasq responde A ($a) e nunca AAAA para zot.denanis.lan"
+else
+  # Sem dig (apt-get install falhou -- rede indisponivel?), cai para
+  # getent, mas filtrando o endereco IPv4-mapeado sintetico para nao
+  # confundir ele com um AAAA de verdade.
+  if getent ahostsv6 zot.denanis.lan 2>/dev/null | grep -qv '^::ffff:'; then
+    fail "dnsmasq esta publicando AAAA para zot.denanis.lan (via getent, dig indisponivel) -- isso abre um caminho IPv6 real sem allowlist correspondente"
+  fi
+  getent ahostsv4 zot.denanis.lan >/dev/null 2>&1 || fail "dnsmasq nao respondeu A para zot.denanis.lan (via getent, dig indisponivel)"
+  echo "  confirmado (via getent, dig indisponivel): sem AAAA real, A responde"
+fi
+
+echo "9. X-Forwarded-For nao muda o remote_ip que a allowlist usa"
+code=$(curl -sk -o /dev/null -w '%{http_code}' -H 'Host: zot.denanis.lan' \
+  -H 'X-Forwarded-For: 203.0.113.1' https://127.0.0.1/v2/)
+# 203.0.113.1 e TEST-NET-3, nunca esta em lan_cidrs. Se a allowlist confiasse
+# no header, isso daria 403; como o remote_ip real da conexao TCP e
+# 127.0.0.1 (que esta em lan_cidrs), o esperado e 200. Isto tem que ser uma
+# asercao de verdade, nao so uma nota impressa: e o unico jeito de o script
+# pegar uma regressao que passasse a confiar em X-Forwarded-For do cliente.
+[ "$code" = "200" ] || fail "codigo $code, queria 200 -- ou o registry parou de responder, ou (bem mais grave) a allowlist passou a confiar em X-Forwarded-For do cliente"
+
+echo "10. o socket do homelabd responde"
+curl -s --unix-socket /run/homelab/homelabd.sock http://homelabd/services | grep -q zot || fail "API nao listou o zot"
+
+echo "11. restart nativo do Docker (restart: always) depois de kill -9"
+# Nome importante: isto testa a politica nativa do dockerd declarada em
+# deploy/compose.yml (restart: always), NAO o caminho OnUnhealthy do
+# homelabd (internal/dockerevents.Watch). Nem o caddy nem o zot declaram
+# healthcheck: em deploy/compose.yml hoje, entao o Docker nunca emite
+# "health_status: unhealthy" para eles, e o watcher de eventos do homelabd
+# nunca chega a ser exercitado por este teste. Ver a ressalva sobre isso no
+# relatorio desta task -- o caminho OnUnhealthy segue sem nenhuma cobertura
+# automatizada, apesar do nome antigo deste passo sugerir o contrario.
+docker compose -p homelab kill -s SIGKILL zot
+wait_for 30 "zot voltar depois do kill -9" \
+  sh -c "docker compose -p homelab ps --status running --format '{{.Service}}' | grep -q zot"
+echo "  zot voltou (via restart: always do dockerd, nao via homelabd)"
+
+echo "12. auto_apply: editar compose.yml e o daemon aplica sozinho, sem comando manual"
+before=$(journalctl -u homelabd --no-pager -q | grep -c 'apply concluido' || true)
+sed -i 's/Registry/Registry OCI/' /etc/homelab/compose.yml
+ok=0
+for _ in $(seq 1 15); do
+  sleep 1
+  after=$(journalctl -u homelabd --no-pager -q | grep -c 'apply concluido' || true)
+  if [ "$after" -gt "$before" ]; then
+    ok=1
+    break
+  fi
+done
+# Sempre desfaz a edicao, sucesso ou falha, para nao deixar /etc/homelab/compose.yml sujo.
+sed -i 's/Registry OCI/Registry/' /etc/homelab/compose.yml
+[ "$ok" = 1 ] || fail "homelabd nao aplicou sozinho a mudanca em compose.yml dentro de 15s -- auto_apply ou o watcher de arquivos esta quebrado"
+echo "  auto_apply confirmado via journalctl"
+# Da folga para o apply do revert (a linha 'sed' de volta acima tambem
+# dispara o watcher) assentar antes do proximo passo mexer nos containers.
+sleep 3
+
+echo "13. ida-e-volta de imagem OCI: build minimo, export oci-archive, homelab image import, docker pull, comparar digest"
+# regctl nao vem instalado na VM: 'homelab image import' shell-a pra ele
+# (internal/image/import.go). Instala o binario estatico do release do
+# regclient. Se isso ou qualquer pre-requisito adiante falhar, este passo
+# fica PULADO com motivo explicito -- nunca silenciosamente ausente -- e o
+# resto da suite continua.
+skip_reason=""
+
+if ! command -v regctl >/dev/null 2>&1; then
+  if curl -fsSL -o /usr/local/bin/regctl \
+      https://github.com/regclient/regclient/releases/latest/download/regctl-linux-arm64; then
+    chmod +x /usr/local/bin/regctl
+  else
+    skip_reason="nao consegui baixar regctl-linux-arm64 do GitHub releases (rede indisponivel? rate limit?)"
+  fi
+fi
+if [ -z "$skip_reason" ] && ! regctl version >/dev/null 2>&1; then
+  skip_reason="regctl foi baixado mas nao executa (binario errado para esta arquitetura/SO?)"
+fi
+
+tar_path=""
+if [ -z "$skip_reason" ]; then
+  workdir=$(mktemp -d)
+  printf 'FROM scratch\nCOPY marker /marker\n' > "$workdir/Dockerfile"
+  date > "$workdir/marker"
+  tar_path="$workdir/e2e.oci.tar"
+  # Nunca docker-archive: recomprime e troca digests (ver o comentario de
+  # pacote em internal/image/import.go). Tenta 'docker build --output' e cai
+  # para 'docker buildx build --output' se o primeiro nao suportar o flag.
+  if ! docker build --output "type=oci,dest=$tar_path" "$workdir" >/tmp/e2e-build.log 2>&1; then
+    if ! docker buildx build --output "type=oci,dest=$tar_path" "$workdir" >>/tmp/e2e-build.log 2>&1; then
+      skip_reason="nem 'docker build --output' nem 'docker buildx build --output' produziram um oci-archive (ver /tmp/e2e-build.log) -- BuildKit/buildx pode nao estar disponivel nesta instalacao do docker-ce"
+    fi
+  fi
+fi
+
+daemon_json_touched=0
+if [ -z "$skip_reason" ]; then
+  # Publica a porta do zot so para este teste (overlay de dev), para falar
+  # com o registry direto em HTTP, sem passar pelo Caddy/TLS -- o alvo aqui
+  # e o plumbing de import/pull, nao o caminho de producao.
+  if ! docker compose -p homelab -f /etc/homelab/compose.yml -f /etc/homelab/compose.dev.yml \
+      up -d zot --no-deps >/tmp/e2e-zot-dev.log 2>&1; then
+    skip_reason="nao consegui publicar a porta 5000 do zot via compose.dev.yml (ver /tmp/e2e-zot-dev.log)"
+  elif ! regctl registry set 127.0.0.1:5000 --tls disabled >/dev/null 2>&1; then
+    skip_reason="'regctl registry set 127.0.0.1:5000 --tls disabled' falhou"
+  fi
+fi
+
+if [ -z "$skip_reason" ]; then
+  if [ ! -f /etc/docker/daemon.json ]; then
+    echo '{"insecure-registries": ["127.0.0.1:5000"]}' > /etc/docker/daemon.json
+    daemon_json_touched=1
+  elif command -v python3 >/dev/null 2>&1; then
+    cp /etc/docker/daemon.json /etc/docker/daemon.json.bak-e2e
+    python3 - <<'PY'
+import json
+p = "/etc/docker/daemon.json"
+d = json.load(open(p))
+regs = d.setdefault("insecure-registries", [])
+if "127.0.0.1:5000" not in regs:
+    regs.append("127.0.0.1:5000")
+json.dump(d, open(p, "w"), indent=2)
+PY
+    daemon_json_touched=1
+  else
+    skip_reason="/etc/docker/daemon.json ja existe e nao ha python3 para mesclar com seguranca -- adicione 127.0.0.1:5000 em insecure-registries a mao e rode de novo"
+  fi
+fi
+
+if [ "$daemon_json_touched" = 1 ]; then
+  systemctl restart docker
+  sleep 2
+  # O restart do dockerd derruba a conexao 'docker events' que
+  # internal/dockerevents.Watch mantem aberta; nada no daemon.go atual
+  # reconecta esse stream sozinho (ver o relatorio desta task). Reinicia o
+  # homelabd para restabelecer o watcher e, de quebra, deixa /run/homelab
+  # limpo de novo para quem for inspecionar a VM depois deste teste.
+  systemctl restart homelabd || fail "homelabd nao reiniciou depois do restart do docker (causado por este proprio passo 13)"
+  wait_for 60 "homelabd.sock voltar depois do restart do docker" test -S /run/homelab/homelabd.sock
+fi
+
+if [ -z "$skip_reason" ]; then
+  ref="127.0.0.1:5000/e2e-roundtrip:$(date +%s)"
+  if ! homelab image import "file://$tar_path" --as "$ref" >/tmp/e2e-import.log 2>&1; then
+    fail "homelab image import falhou -- ver /tmp/e2e-import.log"
+  fi
+  pushed=$(regctl manifest digest "$ref") || fail "regctl nao leu o digest da imagem recem-importada"
+  docker pull "$ref" >/dev/null || fail "docker pull nao trouxe de volta a imagem importada"
+  pulled=$(docker inspect --format '{{index .RepoDigests 0}}' "$ref" | sed 's/^[^@]*@//') || \
+    fail "docker inspect nao conseguiu ler o RepoDigest de $ref"
+  [ "$pushed" = "$pulled" ] || fail "digest divergente na ida-e-volta: push=$pushed pull=$pulled -- oci-archive deveria preservar o digest bit a bit"
+  echo "  digest preservado na ida-e-volta: $pushed"
+
+  # Limpeza: derruba a porta publicada e volta o zot ao estado de producao
+  # (sem a porta), removendo tambem a imagem de teste local. Falha aqui e so
+  # aviso -- o teste em si (o digest acima) ja passou ou ja teria abortado.
+  docker compose -p homelab -f /etc/homelab/compose.yml up -d zot --no-deps >/dev/null || \
+    echo "  (aviso: nao consegui reverter a porta publicada do zot -- confira manualmente)"
+  docker rmi "$ref" >/dev/null 2>&1 || true
+else
+  skip_note "passo 13 (ida-e-volta de imagem): $skip_reason"
+fi
+
+echo "TODOS OS PASSOS PASSARAM"
+if [ -n "$SKIPPED" ]; then
+  echo "(com pulos explicitos, nao silenciosos):"
+  echo -e "$SKIPPED"
+fi

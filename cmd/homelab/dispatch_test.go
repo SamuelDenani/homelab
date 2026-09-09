@@ -78,6 +78,34 @@ func TestDevFlagIsOnlyRecognizedBeforeTheSubcommand(t *testing.T) {
 	}
 }
 
+// TestSubcommandsWithoutArgsRejectExtraTokens locks in that daemon/validate/
+// apply/status refuse an extra token instead of discarding it in silence.
+// `--dev` to the right of the subcommand used to be exactly this: dev stayed
+// false and the command ran without the overlay, with no indication anything
+// was wrong. Flag that changes behavior must never be swallowed quietly —
+// same principle as rejecting a repeated --follow and an unrecognized
+// image-import token.
+//
+// "daemon" is included, unlike the coordinator's sketch (which left it out
+// to avoid actually starting the daemon): in this implementation the
+// no-args guard is a separate switch that runs and returns *before* the
+// routing switch that calls runDaemon, so dispatch(["daemon", "--dev"])
+// never reaches runDaemon — it fails the guard first, same as the other
+// three. Confirmed by reading dispatch: the guard's switch statement is
+// physically first, unconditional on which of the four subcommands matched.
+func TestSubcommandsWithoutArgsRejectExtraTokens(t *testing.T) {
+	for _, sub := range []string{"daemon", "validate", "apply", "status"} {
+		err := dispatch([]string{sub, "--dev"})
+		if err == nil {
+			t.Errorf("`homelab %s --dev` nao reclamou", sub)
+			continue
+		}
+		if !strings.Contains(err.Error(), "--dev") {
+			t.Errorf("`homelab %s --dev` = %q, a mensagem precisa ensinar onde a flag vai", sub, err)
+		}
+	}
+}
+
 // TestKnownSubcommandsAreRoutedNotRejected confirms every subcommand named in
 // dispatch's switch actually reaches its own handler instead of falling
 // through to the default "subcomando desconhecido" branch — the failure mode

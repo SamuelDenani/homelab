@@ -1,0 +1,9 @@
+# Overlay de desenvolvimento. NUNCA aplicado no Pi: `build:` e recusado fora do
+# modo dev, porque o cartao SD faz um build levar dezenas de minutos.
+#
+# Tambem serve para publicar a porta do zot direto no host quando algo local
+# (ex.: o passo de ida-e-volta de imagem do test/e2e_test.sh) precisa falar
+# com o registry sem passar pelo Caddy/TLS.
+services:
+  zot:
+    ports: ["5000:5000"]

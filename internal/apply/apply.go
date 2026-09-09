@@ -63,6 +63,11 @@ type Applier struct {
 	// with a real daemon holding it.
 	LockFile string
 
+	// CaddyFile is where the generated config is installed. A field, not the
+	// constant, for the same reason SecretsDir and LockFile are: a test
+	// pointed at the real path would fight the running daemon.
+	CaddyFile string
+
 	// mu serializes Apply against itself. The daemon calls it from two
 	// independent goroutines: the debounce timer and the API's Redeploy
 	// handler. Waiting is the right behavior here - the second caller then
@@ -87,6 +92,7 @@ func New(files []string, devMode, includeForwardAuth bool, runner Runner) *Appli
 		Rename:             os.Rename,
 		SecretsDir:         paths.SecretsDir,
 		LockFile:           paths.ApplyLock,
+		CaddyFile:          paths.CaddyFile,
 		resolve:            compose.Resolve,
 		identity:           config.LoadIdentity,
 		secrets:            config.LoadSecrets,
@@ -210,7 +216,28 @@ func (a *Applier) Apply(ctx context.Context) (*Result, error) {
 	// generator must never be able to take down routing for everything: if
 	// validation refuses the candidate, the temporary is removed and the
 	// Caddyfile already in use is left untouched.
-	tmp := paths.CaddyFile + ".novo"
+	// Bootstrap: caddy will not start without a config file, and the container
+	// has to be up before Up can succeed. On the very first apply there is no
+	// previous config to protect, so writing one here costs nothing — and it is
+	// deliberately the catch-all-only config (Generate with no services), never
+	// the full one, so a failed Up on first run leaves the disk rejecting every
+	// host instead of routing to services that never came up.
+	if _, statErr := os.Stat(a.CaddyFile); os.IsNotExist(statErr) {
+		bootstrap, gerr := caddy.Generate(id, nil, caddy.Options{})
+		if gerr != nil {
+			return nil, gerr
+		}
+		// 0755 on the directory: it is bind-mounted read-only into the caddy
+		// container and has to stay traversable.
+		if err := os.MkdirAll(filepath.Dir(a.CaddyFile), 0o755); err != nil {
+			return nil, fmt.Errorf("criando %s: %w", filepath.Dir(a.CaddyFile), err)
+		}
+		if err := a.WriteFile(a.CaddyFile, []byte(bootstrap), 0o644); err != nil {
+			return nil, fmt.Errorf("escrevendo o Caddyfile de bootstrap: %w", err)
+		}
+	}
+
+	tmp := a.CaddyFile + ".novo"
 	if err := a.WriteFile(tmp, []byte(res.Caddyfile), 0o644); err != nil {
 		return nil, fmt.Errorf("escrevendo %s: %w", tmp, err)
 	}
@@ -232,8 +259,8 @@ func (a *Applier) Apply(ctx context.Context) (*Result, error) {
 	if err := a.Runner.Up(ctx, a.Files); err != nil {
 		return nil, fmt.Errorf("docker compose up falhou: %w", err)
 	}
-	if err := a.Rename(tmp, paths.CaddyFile); err != nil {
-		return nil, fmt.Errorf("instalando %s: %w", paths.CaddyFile, err)
+	if err := a.Rename(tmp, a.CaddyFile); err != nil {
+		return nil, fmt.Errorf("instalando %s: %w", a.CaddyFile, err)
 	}
 	if err := a.Runner.ReloadCaddy(ctx); err != nil {
 		return nil, fmt.Errorf("recarregando o caddy: %w", err)

@@ -1,0 +1,17 @@
+[Unit]
+Description=Homelab control plane
+After=docker.service
+Requires=docker.service
+
+[Service]
+ExecStart=/usr/local/bin/homelab daemon
+Restart=always
+RestartSec=5
+# Protege o dockerd e o proxy: sem swap, o OOM killer mira a maior RSS, que e o
+# dockerd, e nao o servico que vazou.
+OOMScoreAdjust=-500
+RuntimeDirectory=homelab
+RuntimeDirectoryMode=0750
+
+[Install]
+WantedBy=multi-user.target

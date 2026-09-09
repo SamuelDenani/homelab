@@ -1,0 +1,26 @@
+version: 1
+
+homelab:
+  domain: denanis.lan
+  registry: registry.denanis.lan
+  # ::1/128 e so para sondas locais (ex.: alguma ferramenta que resolve
+  # "localhost" para o loopback IPv6 em vez de 127.0.0.1). Nao e uma allowlist
+  # de IPv6 de verdade: nao existe CIDR de LAN IPv6 aqui de proposito, porque
+  # um endereco global IPv6 vem de prefixo delegado pelo provedor, que muda, e
+  # manter isso atualizado a mao nao e viavel. A consequencia deliberada e que
+  # todo cliente IPv6 fora do loopback toma 403 -- ver a nota em
+  # deploy/dnsmasq-homelab.conf sobre por que isso e seguro hoje (nenhum AAAA
+  # e publicado) e o que quebra se alguem mudar isso sem estender esta lista.
+  lan_cidrs: [192.168.0.0/16, 10.0.0.0/8, 127.0.0.0/8, "::1/128"]
+  auto_apply: true
+
+roles:
+  admin:
+    superuser: true
+  casa: {}
+
+users:
+  samuel:
+    password: !secret samuel_password
+    roles: [admin]
+    session_epoch: 1

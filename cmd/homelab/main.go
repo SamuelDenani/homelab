@@ -64,6 +64,19 @@ func dispatch(args []string) error {
 		fmt.Print(usage())
 		return nil
 	}
+	// daemon/validate/apply/status take no arguments of their own. Without
+	// this guard, `homelab apply --dev` would silently discard --dev here
+	// (it is not "--dev" at args[0] anymore, so the leading-strip above
+	// never sees it, and none of these four cases forward rest[1:] anywhere)
+	// and run without the dev overlay — a flag that changes behavior must
+	// never be swallowed quietly, the same principle behind rejecting a
+	// repeated --follow and an unrecognized image-import token.
+	switch rest[0] {
+	case "daemon", "validate", "apply", "status":
+		if len(rest) > 1 {
+			return fmt.Errorf("`homelab %s` nao aceita argumentos, recebeu %q. A flag global --dev vem antes do subcomando: `homelab --dev %s`", rest[0], rest[1], rest[0])
+		}
+	}
 	switch rest[0] {
 	case "daemon":
 		return runDaemon(dev)

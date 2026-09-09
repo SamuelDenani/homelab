@@ -1,0 +1,37 @@
+networks:
+  net_portal:
+  net_registry:
+
+volumes:
+  caddy-data:
+  zot-data:
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    restart: always
+    ports: ["80:80", "443:443"]
+    networks: [net_portal, net_registry]
+    volumes:
+      # Diretorio, nunca o arquivo: bind mount de arquivo amarra o inode, e o
+      # Apply instala por rename. Montando o arquivo, o container congelaria na
+      # config antiga e tanto o apply quanto o reload continuariam reportando
+      # sucesso. Subdiretorio, nao /etc/homelab inteiro, porque o secrets.yml
+      # mora la e nao pode ficar visivel dentro do container.
+      - /etc/homelab/caddy:/etc/caddy:ro
+      - caddy-data:/data
+    mem_limit: 64m
+
+  zot:
+    image: ghcr.io/project-zot/zot-minimal-linux-arm64:latest
+    restart: always
+    networks: [net_registry]
+    volumes:
+      - zot-data:/var/lib/registry
+      - /etc/homelab/zot-config.json:/etc/zot/config.json:ro
+    mem_limit: 64m
+    labels:
+      homelab.exposure: private
+      homelab.auth: none
+      homelab.port: "5000"
+      homelab.title: Registry
