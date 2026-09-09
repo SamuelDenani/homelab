@@ -6,7 +6,7 @@
 
 **Architecture:** Um binário Go único (`homelab`) que roda como daemon (`homelabd`) via systemd no host, com acesso ao socket do Docker. Ele nunca parseia YAML de Compose: executa `docker compose config --format json` e valida o resultado. A partir da config validada, gera um Caddyfile e aplica o estado com `docker compose up -d --wait`. O mesmo binário expõe subcomandos de CLI (`homelabctl`).
 
-**Tech Stack:** Go 1.24 · `gopkg.in/yaml.v3` · Docker Engine SDK (`github.com/docker/docker/client`) · Docker Compose v2 · Caddy 2 · zot · dnsmasq · Lima (VM Debian 13 arm64)
+**Tech Stack:** Go 1.24 · `gopkg.in/yaml.v3` · `github.com/fsnotify/fsnotify` · Docker e Docker Compose v2 por subprocesso (sem SDK) · Caddy 2 · zot · dnsmasq · Lima (VM Debian 13 arm64)
 
 **Spec:** `docs/superpowers/specs/2026-09-09-homelab-design.md`
 
@@ -23,6 +23,7 @@
 - **Nome de serviço reservado:** `portal`.
 - **Falha fechada:** qualquer erro de validação recusa o apply inteiro; a config anterior segue rodando.
 - **Idioma:** mensagens de erro e log voltadas ao usuário em português do Brasil. Identificadores e comentários de código em inglês.
+- **Sem SDK do Docker.** Toda conversa com o Docker e o Compose é por subprocesso (`docker ...`), que já era o padrão do resto do desenho. Dependências do módulo: apenas `gopkg.in/yaml.v3` e `github.com/fsnotify/fsnotify`.
 - **Todo teste que precisa de Docker leva a tag de build `integration`** e só roda com `go test -tags=integration`.
 
 ---
@@ -2440,11 +2441,9 @@ func (m *MemoryTracker) Peak(service string) uint64 {
 Run: `go test ./internal/dockerevents/ -v`
 Expected: PASS
 
-- [ ] **Step 5: Escrever o adaptador do SDK do Docker**
+- [ ] **Step 5: Escrever o adaptador de CLI do Docker**
 
-```bash
-go get github.com/docker/docker/client
-```
+Sem SDK. O `homelabd` já fala com o Docker por subprocesso em todo lugar (`docker compose config`, `docker compose up`, `caddy validate`, `regctl`); um cliente tipado seria a única exceção, custaria ~15 módulos transitivos e engordaria o binário estático que vai rodar num box de 1GB. O `docker events --format '{{json .}}'` é um stream de JSON por linha, que é exatamente o que o watcher precisa.
 
 Create `internal/dockerevents/docker.go`:
 
@@ -2452,70 +2451,87 @@ Create `internal/dockerevents/docker.go`:
 package dockerevents
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
+	"fmt"
 	"log/slog"
-
-	"github.com/docker/docker/api/types/events"
-	"github.com/docker/docker/api/types/filters"
-	"github.com/docker/docker/client"
+	"os/exec"
 
 	"homelab/internal/paths"
 )
 
-type DockerRestarter struct{ Cli *client.Client }
+// CLIRestarter restarts through the docker CLI. The whole control plane talks
+// to Docker by subprocess; a typed client would be the only exception.
+type CLIRestarter struct{}
 
-func (d DockerRestarter) Restart(ctx context.Context, id string) error {
-	return d.Cli.ContainerRestart(ctx, id, containerStopOptions())
+func (CLIRestarter) Restart(ctx context.Context, containerID string) error {
+	cmd := exec.CommandContext(ctx, "docker", "restart", containerID)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("docker restart %s: %w\n%s", containerID, err, out)
+	}
+	return nil
+}
+
+// event mirrors the shape of `docker events --format '{{json .}}'`.
+type event struct {
+	Action string `json:"Action"`
+	Actor  struct {
+		ID         string            `json:"ID"`
+		Attributes map[string]string `json:"Attributes"`
+	} `json:"Actor"`
 }
 
 // Watch blocks until ctx is cancelled, feeding health_status events to w.
-func Watch(ctx context.Context, cli *client.Client, w *Watcher, log *slog.Logger) error {
-	f := filters.NewArgs()
-	f.Add("type", "container")
-	f.Add("event", "health_status")
-	f.Add("label", "com.docker.compose.project="+paths.ComposeProject)
+func Watch(ctx context.Context, w *Watcher, log *slog.Logger) error {
+	cmd := exec.CommandContext(ctx, "docker", "events",
+		"--format", "{{json .}}",
+		"--filter", "type=container",
+		"--filter", "event=health_status",
+		"--filter", "label=com.docker.compose.project="+paths.ComposeProject,
+	)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("iniciando `docker events`: %w", err)
+	}
+	defer func() { _ = cmd.Process.Kill() }()
 
-	msgs, errs := cli.Events(ctx, events.ListOptions{Filters: f})
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case err := <-errs:
-			return err
-		case msg := <-msgs:
-			service := msg.Actor.Attributes["com.docker.compose.service"]
-			switch msg.Action {
-			case "health_status: unhealthy":
-				if err := w.OnUnhealthy(ctx, msg.Actor.ID, service); err != nil {
-					log.Error("falha ao reiniciar", "servico", service, "erro", err)
-				}
-			case "health_status: healthy":
-				w.ResetAttempts(service)
+	scanner := bufio.NewScanner(stdout)
+	for scanner.Scan() {
+		var ev event
+		if err := json.Unmarshal(scanner.Bytes(), &ev); err != nil {
+			log.Warn("evento do Docker ilegivel", "linha", scanner.Text())
+			continue
+		}
+		service := ev.Actor.Attributes["com.docker.compose.service"]
+		switch ev.Action {
+		case "health_status: unhealthy":
+			if err := w.OnUnhealthy(ctx, ev.Actor.ID, service); err != nil {
+				log.Error("falha ao reiniciar", "servico", service, "erro", err)
 			}
+		case "health_status: healthy":
+			w.ResetAttempts(service)
 		}
 	}
+	if err := scanner.Err(); err != nil && ctx.Err() == nil {
+		return fmt.Errorf("lendo o stream de eventos: %w", err)
+	}
+	return ctx.Err()
 }
-```
-
-Add `internal/dockerevents/stopopts.go`:
-
-```go
-package dockerevents
-
-import "github.com/docker/docker/api/types/container"
-
-func containerStopOptions() container.StopOptions { return container.StopOptions{} }
 ```
 
 - [ ] **Step 6: Verificar que compila e que os testes seguem passando**
 
-Run: `go build ./... && go test ./...`
-Expected: sem erro. Se o SDK reclamar de assinatura (`events.ListOptions`, `msg.Action`), consulte `go doc github.com/docker/docker/api/types/events` na versão baixada e ajuste — a API do SDK mudou entre versões maiores.
+Run: `go build ./... && go test ./internal/dockerevents/ -v`
+Expected: PASS. Os testes unitários do `Watcher`, do `Backoff` e do `MemoryTracker` são lógica pura e não tocam o Docker — o adaptador só é exercitado no end-to-end da Task 13.
 
 - [ ] **Step 7: Commit**
 
 ```bash
-git add internal/dockerevents go.mod go.sum
+git add internal/dockerevents
 git commit -m "feat: restart de unhealthy com backoff e rastreio de pico de memoria"
 ```
 
@@ -3327,7 +3343,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/docker/docker/client"
 	"github.com/fsnotify/fsnotify"
 
 	"homelab/internal/api"
@@ -3342,12 +3357,6 @@ func runDaemon(dev bool) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
-	if err != nil {
-		return err
-	}
-	defer cli.Close()
-
 	applier := newApplier(dev)
 
 	if _, err := applier.Apply(ctx); err != nil {
@@ -3357,17 +3366,17 @@ func runDaemon(dev bool) error {
 	}
 
 	watcher := &dockerevents.Watcher{
-		Restarter: dockerevents.DockerRestarter{Cli: cli},
+		Restarter: dockerevents.CLIRestarter{},
 		Backoff:   dockerevents.Backoff{Min: time.Second, Max: 30 * time.Second},
 		Log:       log,
 	}
 	go func() {
-		if err := dockerevents.Watch(ctx, cli, watcher, log); err != nil && ctx.Err() == nil {
+		if err := dockerevents.Watch(ctx, watcher, log); err != nil && ctx.Err() == nil {
 			log.Error("stream de eventos encerrou", "erro", err)
 		}
 	}()
 
-	state := newDockerState(cli, applier, log)
+	state := newDockerState(applier, log)
 	l, err := api.Listen(paths.Socket, api.NewServer(state, log))
 	if err != nil {
 		return err
@@ -3416,10 +3425,6 @@ func runDaemon(dev bool) error {
 
 - [ ] **Step 7: Implementar o `State` do daemon**
 
-```bash
-go get github.com/fsnotify/fsnotify
-```
-
 Create `cmd/homelab/state.go`:
 
 ```go
@@ -3427,14 +3432,12 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
+	"os/exec"
 	"strconv"
-
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/filters"
-	"github.com/docker/docker/client"
-	"github.com/docker/docker/pkg/stdcopy"
+	"strings"
 
 	"homelab/internal/api"
 	"homelab/internal/apply"
@@ -3443,88 +3446,95 @@ import (
 )
 
 type dockerState struct {
-	cli     *client.Client
 	applier *apply.Applier
 	log     *slog.Logger
 }
 
-func newDockerState(cli *client.Client, a *apply.Applier, log *slog.Logger) *dockerState {
-	return &dockerState{cli: cli, applier: a, log: log}
+func newDockerState(a *apply.Applier, log *slog.Logger) *dockerState {
+	return &dockerState{applier: a, log: log}
 }
 
 func (d *dockerState) Services() []compose.Managed {
 	res, err := d.applier.Validate(context.Background())
 	if err != nil {
+		d.log.Error("nao consegui resolver a config para listar servicos", "erro", err)
 		return nil
 	}
 	return res.Managed
 }
 
-func (d *dockerState) find(ctx context.Context, name string) (container.Summary, error) {
-	f := filters.NewArgs()
-	f.Add("label", "com.docker.compose.project="+paths.ComposeProject)
-	f.Add("label", "com.docker.compose.service="+name)
-	list, err := d.cli.ContainerList(ctx, container.ListOptions{All: true, Filters: f})
+// find returns the container id Compose created for a service, or ErrNotFound.
+func (d *dockerState) find(ctx context.Context, name string) (string, error) {
+	out, err := exec.CommandContext(ctx, "docker", "ps", "-a", "-q",
+		"--filter", "label=com.docker.compose.project="+paths.ComposeProject,
+		"--filter", "label=com.docker.compose.service="+name,
+	).Output()
 	if err != nil {
-		return container.Summary{}, err
+		return "", fmt.Errorf("docker ps: %w", err)
 	}
-	if len(list) == 0 {
-		return container.Summary{}, api.ErrNotFound
+	id := strings.TrimSpace(string(out))
+	if id == "" {
+		return "", api.ErrNotFound
 	}
-	return list[0], nil
+	if i := strings.IndexByte(id, '\n'); i >= 0 {
+		id = id[:i]
+	}
+	return id, nil
 }
 
 func (d *dockerState) Status(name string) (api.Status, error) {
 	ctx := context.Background()
-	c, err := d.find(ctx, name)
+	id, err := d.find(ctx, name)
 	if err != nil {
 		return api.Status{}, err
 	}
-	insp, err := d.cli.ContainerInspect(ctx, c.ID)
+	const format = "{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}|{{.HostConfig.Memory}}"
+	out, err := exec.CommandContext(ctx, "docker", "inspect", id, "--format", format).Output()
 	if err != nil {
-		return api.Status{}, err
+		return api.Status{}, fmt.Errorf("docker inspect %s: %w", name, err)
 	}
-	st := api.Status{Name: name, State: insp.State.Status}
-	if insp.State.Health != nil {
-		st.Health = insp.State.Health.Status
+	parts := strings.SplitN(strings.TrimSpace(string(out)), "|", 3)
+	if len(parts) != 3 {
+		return api.Status{}, fmt.Errorf("saida inesperada de docker inspect: %q", out)
 	}
-	st.MemoryLimit = uint64(insp.HostConfig.Memory)
-	return st, nil
+	limit, _ := strconv.ParseUint(parts[2], 10, 64)
+	return api.Status{Name: name, State: parts[0], Health: parts[1], MemoryLimit: limit}, nil
 }
 
-// Logs demultiplexes the Docker stream: without a TTY, stdout and stderr come
-// interleaved behind an 8-byte frame header, so the raw stream is unreadable.
+// Logs streams through the docker CLI, which already demultiplexes stdout and
+// stderr — the Engine API would deliver them interleaved behind an 8-byte
+// frame header, needing stdcopy to be readable.
 func (d *dockerState) Logs(ctx context.Context, name string, tail int, follow bool) (io.ReadCloser, error) {
-	c, err := d.find(ctx, name)
+	id, err := d.find(ctx, name)
 	if err != nil {
 		return nil, err
 	}
-	tailArg := "all"
-	if tail > 0 {
-		tailArg = strconv.Itoa(tail)
+	args := []string{"logs", "--tail", strconv.Itoa(tail)}
+	if follow {
+		args = append(args, "--follow")
 	}
-	rc, err := d.cli.ContainerLogs(ctx, c.ID, container.LogsOptions{
-		ShowStdout: true, ShowStderr: true, Follow: follow,
-		Tail: tailArg, Timestamps: false,
-	})
-	if err != nil {
-		return nil, err
-	}
+	args = append(args, id)
+
+	cmd := exec.CommandContext(ctx, "docker", args...)
 	pr, pw := io.Pipe()
-	go func() {
-		_, err := stdcopy.StdCopy(pw, pw, rc)
-		rc.Close()
-		pw.CloseWithError(err)
-	}()
+	cmd.Stdout, cmd.Stderr = pw, pw
+	if err := cmd.Start(); err != nil {
+		pw.Close()
+		return nil, fmt.Errorf("docker logs %s: %w", name, err)
+	}
+	go func() { pw.CloseWithError(cmd.Wait()) }()
 	return pr, nil
 }
 
 func (d *dockerState) Restart(ctx context.Context, name string) error {
-	c, err := d.find(ctx, name)
+	id, err := d.find(ctx, name)
 	if err != nil {
 		return err
 	}
-	return d.cli.ContainerRestart(ctx, c.ID, container.StopOptions{})
+	if out, err := exec.CommandContext(ctx, "docker", "restart", id).CombinedOutput(); err != nil {
+		return fmt.Errorf("docker restart %s: %w\n%s", name, err, out)
+	}
+	return nil
 }
 
 func (d *dockerState) Redeploy(ctx context.Context, name string) error {
