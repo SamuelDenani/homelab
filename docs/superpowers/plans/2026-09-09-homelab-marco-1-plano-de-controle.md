@@ -31,7 +31,7 @@
 ### Task 1: Esqueleto do repositório e a VM de desenvolvimento
 
 **Files:**
-- Create: `go.mod`, `Makefile`, `.gitignore` (já existe — modificar), `dev/lima-pihome.yaml`, `dev/setup-vm.sh`, `internal/paths/paths.go`
+- Create: `go.mod`, `Makefile`, `.gitignore` (já existe — modificar), `dev/lima-pios.yaml`, `dev/setup-vm.sh`, `internal/paths/paths.go`
 - Test: `internal/paths/paths_test.go`
 
 **Interfaces:**
@@ -164,10 +164,10 @@ Create `dev/setup-vm.sh`:
 # inteira, e --platform linux/amd64 roda em silencio via Rosetta.
 set -euo pipefail
 
-limactl start --name=pihome --vm-type=vz --cpus=4 --memory=1 --disk=16 \
+limactl start --name=pios --vm-type=vz --cpus=4 --memory=1 --disk=16 \
   --mount-type=virtiofs --tty=false template://debian-13
 
-limactl shell pihome -- sudo bash -euo pipefail <<'REMOTE'
+limactl shell pios -- sudo bash -euo pipefail <<'REMOTE'
 apt-get update
 apt-get install -y ca-certificates curl dnsmasq
 install -m 0755 -d /etc/apt/keyrings
@@ -196,9 +196,9 @@ chmod 0700 /run/homelab/secrets
 REMOTE
 
 echo "VM pronta. Verificacao de fidelidade:"
-limactl shell pihome -- free -m
-limactl shell pihome -- sh -c 'cat /sys/fs/cgroup/cgroup.controllers'
-limactl shell pihome -- docker run --rm --memory 128m alpine cat /sys/fs/cgroup/memory.max
+limactl shell pios -- free -m
+limactl shell pios -- sh -c 'cat /sys/fs/cgroup/cgroup.controllers'
+limactl shell pios -- docker run --rm --memory 128m alpine cat /sys/fs/cgroup/memory.max
 echo "O ultimo comando DEVE imprimir 134217728. Se imprimir 'max', o limite nao esta sendo aplicado."
 ```
 
@@ -1665,7 +1665,7 @@ Expected: cinco arquivos em `testdata/golden/`. Leia o `auth-session` e confirme
 
 Run:
 ```bash
-limactl shell pihome -- docker run --rm \
+limactl shell pios -- docker run --rm \
   -v "$PWD/internal/caddy/testdata/golden:/g:ro" \
   caddy:2-alpine caddy validate --config /g/auth-session.caddyfile --adapter caddyfile
 ```
@@ -1676,7 +1676,7 @@ Expected: `Valid configuration`. Se o Caddy reclamar de ordem de diretiva ou de 
 Run:
 ```bash
 for f in auth-none portal marco-1 internal; do
-  limactl shell pihome -- docker run --rm \
+  limactl shell pios -- docker run --rm \
     -v "$PWD/internal/caddy/testdata/golden:/g:ro" \
     caddy:2-alpine caddy validate --config /g/$f.caddyfile --adapter caddyfile
 done
@@ -2206,7 +2206,7 @@ func TestInvalidGeneratedCaddyfileIsNotInstalled(t *testing.T) {
 
 - [ ] **Step 6: Rodar os dois conjuntos**
 
-Run: `go test ./internal/apply/ && limactl shell pihome -- sh -c 'go test -tags=integration ./internal/apply/'`
+Run: `go test ./internal/apply/ && limactl shell pios -- sh -c 'go test -tags=integration ./internal/apply/'`
 Expected: PASS nos dois.
 
 - [ ] **Step 7: Commit**
@@ -3793,12 +3793,12 @@ echo "TODOS OS PASSOS PASSARAM"
 Run:
 ```bash
 make build
-limactl copy bin/homelab pihome:/tmp/homelab
+limactl copy bin/homelab pios:/tmp/homelab
 limactl copy deploy/compose.yml deploy/compose.dev.yml deploy/homelab.yml \
-  deploy/zot-config.json pihome:/tmp/
-limactl copy deploy/homelabd.service pihome:/tmp/
-limactl copy test/e2e_test.sh pihome:/tmp/
-limactl shell pihome -- sudo bash -euo pipefail -c '
+  deploy/zot-config.json pios:/tmp/
+limactl copy deploy/homelabd.service pios:/tmp/
+limactl copy test/e2e_test.sh pios:/tmp/
+limactl shell pios -- sudo bash -euo pipefail -c '
   install -m 0755 /tmp/homelab /usr/local/bin/homelab
   install -m 0644 /tmp/compose.yml /tmp/compose.dev.yml /tmp/homelab.yml /tmp/zot-config.json /etc/homelab/
   install -m 0644 /tmp/homelabd.service /etc/systemd/system/
@@ -3813,9 +3813,9 @@ Expected: sem erro.
 
 Run:
 ```bash
-limactl copy deploy/secrets.example.yml pihome:/tmp/
-limactl copy deploy/dnsmasq-homelab.conf pihome:/tmp/
-limactl shell pihome -- sudo bash -euo pipefail -c '
+limactl copy deploy/secrets.example.yml pios:/tmp/
+limactl copy deploy/dnsmasq-homelab.conf pios:/tmp/
+limactl shell pios -- sudo bash -euo pipefail -c '
   install -m 0600 /tmp/secrets.example.yml /etc/homelab/secrets.yml
   IP=$(ip -4 -o addr show scope global | head -1 | awk "{print \$4}" | cut -d/ -f1)
   sed "s/192.168.1.50/$IP/" /tmp/dnsmasq-homelab.conf > /etc/dnsmasq.d/homelab.conf
@@ -3827,17 +3827,17 @@ Expected: imprime o IP da VM.
 
 - [ ] **Step 5: Rodar o teste end-to-end**
 
-Run: `limactl shell pihome -- sudo bash /tmp/e2e_test.sh`
+Run: `limactl shell pios -- sudo bash /tmp/e2e_test.sh`
 Expected: `TODOS OS PASSOS PASSARAM`. Se o passo 3 falhar, a falha fechada da validação está quebrada e é o bug mais grave possível aqui — pare e conserte antes de seguir.
 
 - [ ] **Step 6: Subir o daemon e verificar o auto_apply**
 
 Run:
 ```bash
-limactl shell pihome -- sudo systemctl enable --now homelabd
-limactl shell pihome -- sudo sh -c 'sed -i "s/Registry/Registry OCI/" /etc/homelab/compose.yml'
+limactl shell pios -- sudo systemctl enable --now homelabd
+limactl shell pios -- sudo sh -c 'sed -i "s/Registry/Registry OCI/" /etc/homelab/compose.yml'
 sleep 5
-limactl shell pihome -- sudo journalctl -u homelabd -n 20 --no-pager
+limactl shell pios -- sudo journalctl -u homelabd -n 20 --no-pager
 ```
 Expected: o log mostra `apply concluido` uns dois segundos depois da edição, sem nenhum comando manual.
 
@@ -3845,9 +3845,9 @@ Expected: o log mostra `apply concluido` uns dois segundos depois da edição, s
 
 Run:
 ```bash
-limactl shell pihome -- free -m
-limactl shell pihome -- ps -o rss=,comm= -C dockerd,containerd,homelab
-limactl shell pihome -- docker stats --no-stream --format 'table {{.Name}}\t{{.MemUsage}}'
+limactl shell pios -- free -m
+limactl shell pios -- ps -o rss=,comm= -C dockerd,containerd,homelab
+limactl shell pios -- docker stats --no-stream --format 'table {{.Name}}\t{{.MemUsage}}'
 ```
 Expected: anote os valores. Compare com a tabela do §3 do spec e **atualize o spec** se divergirem — este é o primeiro dado medido do projeto, ainda que numa VM.
 

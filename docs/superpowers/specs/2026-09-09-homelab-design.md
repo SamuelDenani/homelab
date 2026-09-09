@@ -700,7 +700,7 @@ homelab inteiro no ar. Um supervisor tradicional derrubaria tudo junto.
 ## 9. Ambiente de desenvolvimento
 
 ```bash
-limactl start --name=pihome --vm-type=vz --cpus=4 --memory=1 --disk=16 \
+limactl start --name=pios --vm-type=vz --cpus=4 --memory=1 --disk=16 \
   --mount-type=virtiofs --tty=false template://debian-13
 ```
 
