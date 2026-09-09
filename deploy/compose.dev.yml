@@ -37,8 +37,6 @@ services:
   # Caddy de verdade (nao so contra o texto gerado, que os golden files de
   # internal/caddy ja cobrem), que o bloco de site funciona: allowlist de
   # IP, tls internal, descarte de X-Homelab-* do cliente. Esta sonda existe
-  # so para isso. Serve um index.html trivial via busybox httpd (sem -f: ele
-  # daemoniza sozinho, e o "sleep 3600" seguinte mantem o container de pe) e
   # leva as labels homelab.* que o zot perdeu, na mesma rede que o caddy
   # (net_registry, ja declarada em compose.yml).
   probe:

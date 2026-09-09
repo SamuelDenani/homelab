@@ -1,6 +1,9 @@
 # segredos — nunca versionar
 secrets.yml
 secrets.*.yml
+# ...mas o exemplo versionavel precisa entrar: o runbook do deploy/README.md
+# manda copia-lo, e sem ele um checkout limpo nao instala.
+!*.example.yml
 .env
 .env.*
 !.env.example

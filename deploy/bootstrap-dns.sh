@@ -44,7 +44,7 @@ if [ ! -f "$conf_src" ]; then
   exit 1
 fi
 
-ip=$(ip -4 -o addr show scope global | head -1 | awk '{print $4}' | cut -d/ -f1)
+ip=$(ip -4 -o addr show scope global | grep -vE ' (docker[0-9]+|br-[0-9a-f]+|veth)' | head -1 | awk '{print $4}' | cut -d/ -f1)
 if [ -z "$ip" ]; then
   echo "nao consegui detectar o IPv4 da maquina (ip -4 -o addr show scope global nao devolveu nada)" >&2
   exit 1
