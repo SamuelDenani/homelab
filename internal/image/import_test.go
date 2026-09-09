@@ -1,0 +1,70 @@
+package image
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestParseSource(t *testing.T) {
+	cases := []struct {
+		in       string
+		wantKind string
+		wantPath string
+	}{
+		{"https://x/app.oci.tar", KindHTTPS, "https://x/app.oci.tar"},
+		{"file:///srv/app.oci.tar", KindFile, "/srv/app.oci.tar"},
+	}
+	for _, c := range cases {
+		got, err := ParseSource(c.in)
+		if err != nil {
+			t.Fatalf("ParseSource(%q): %v", c.in, err)
+		}
+		if got.Kind != c.wantKind || got.Path != c.wantPath {
+			t.Errorf("ParseSource(%q) = %+v", c.in, got)
+		}
+	}
+}
+
+func TestParseSourceRejectsBareRegistryRef(t *testing.T) {
+	_, err := ParseSource("registry.denanis.lan/app:1.0.0")
+	if err == nil || !strings.Contains(err.Error(), "https:// ou file://") {
+		t.Fatalf("erro = %v, quer explicar os esquemas aceitos", err)
+	}
+}
+
+func TestVerifySHA256(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "a.tar")
+	content := []byte("conteudo de teste")
+	if err := os.WriteFile(p, content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(content)
+	good := hex.EncodeToString(sum[:])
+
+	if err := verifySHA256(p, good); err != nil {
+		t.Fatalf("digest correto foi recusado: %v", err)
+	}
+	err := verifySHA256(p, strings.Repeat("0", 64))
+	if err == nil || !strings.Contains(err.Error(), "sha256") {
+		t.Fatalf("erro = %v, quer recusar digest divergente", err)
+	}
+}
+
+func TestVerifySHA256SkippedWhenEmpty(t *testing.T) {
+	if err := verifySHA256("/caminho/inexistente", ""); err != nil {
+		t.Fatalf("sem --sha256 nao deve verificar nada: %v", err)
+	}
+}
+
+func TestImportRejectsEmptyRef(t *testing.T) {
+	err := Import(context.Background(), Source{Kind: KindFile, Path: "/x.tar"}, "", "")
+	if err == nil || !strings.Contains(err.Error(), "--as") {
+		t.Fatalf("erro = %v, quer exigir --as", err)
+	}
+}
