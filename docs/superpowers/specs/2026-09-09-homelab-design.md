@@ -292,7 +292,7 @@ version: 1
 homelab:
   domain: denanis.lan
   registry: registry.denanis.lan
-  lan_cidrs: [192.168.0.0/16, 10.0.0.0/8, 127.0.0.0/8]
+  lan_cidrs: [192.168.0.0/16, 10.0.0.0/8, 127.0.0.0/8, ::1/128]
   auto_apply: true
 
 roles:
@@ -664,6 +664,23 @@ instalada uma vez por dispositivo.
 O portal responde em `denanis.lan` e `portal.denanis.lan`, e `/login` **não** fica atrás do
 forward-auth, pelo motivo óbvio.
 
+**A allowlist é de CIDRs IPv4, e isso é uma restrição deliberada com uma condição atrelada.**
+Verificado empiricamente contra um Caddy real: uma requisição vinda de `[::1]` toma 403,
+porque nenhum dos CIDRs listados é IPv6. Numa rede doméstica com IPv6 — o padrão em fibra no
+Brasil — isso bloquearia todo cliente que chegasse por IPv6.
+
+A condição que torna a restrição segura: **o dnsmasq publica apenas registro `A`, nunca
+`AAAA`**. Sem AAAA, o cliente resolve `*.denanis.lan` para o IPv4 do host e conecta por IPv4,
+e a allowlist basta. `::1/128` entra na lista apenas para sondas locais e healthcheck.
+
+Uma allowlist IPv6 completa não é viável: endereços globais vêm de um prefixo delegado pelo
+provedor, que muda. Só `fe80::/10` e `fc00::/7` seriam estáveis, e não cobrem o caso real.
+Por isso a escolha é evitar IPv6 no caminho, não tentar enumerá-lo.
+
+**Consequência a não esquecer:** adicionar um registro AAAA sem estender `lan_cidrs` faria
+todo cliente IPv6 tomar 403 em silêncio. O passo de end-to-end que verifica isso existe
+justamente para a restrição ser testada em vez de lembrada.
+
 ## 8. Falhas
 
 | O que quebra | O que acontece |
@@ -844,6 +861,13 @@ rede; Firefox com DoH ignora o DNS local; RDNSS por IPv6 pode contornar a option
 *Mitigação:* **nunca** anunciar um DNS secundário público junto — clientes não fazem failover
 ordenado, e metade das consultas a `portal.denanis.lan` iria para o resolver público e voltaria
 NXDOMAIN.
+
+**R10 — IPv6 contorna a allowlist de IP por baixo.** A allowlist do Caddy é de CIDRs IPv4;
+verificado empiricamente que `[::1]` toma 403. A mitigação é o dnsmasq publicar só `A`, o que
+força os clientes a IPv4. O risco não é o 403 — é o inverso: se um dia alguém adicionar um
+AAAA, ou se um cliente descobrir o IPv6 do host por outro caminho e o Caddy estiver escutando
+em `::`, a proteção que parecia existir some ou passa a barrar todo mundo. *Mitigação:* o
+passo de end-to-end que afirma o comportamento IPv6, mais a nota em §7.4.
 
 ## 14. Checklist de bootstrap do Pi
 

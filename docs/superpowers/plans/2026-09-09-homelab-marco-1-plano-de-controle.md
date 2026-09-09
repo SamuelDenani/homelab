@@ -3625,7 +3625,7 @@ version: 1
 homelab:
   domain: denanis.lan
   registry: registry.denanis.lan
-  lan_cidrs: [192.168.0.0/16, 10.0.0.0/8, 127.0.0.0/8]
+  lan_cidrs: [192.168.0.0/16, 10.0.0.0/8, 127.0.0.0/8, ::1/128]
   auto_apply: true
 
 roles:
@@ -3700,6 +3700,11 @@ address=/denanis.lan/192.168.1.50
 # Nunca anuncie um resolver publico como secundario: clientes nao fazem failover
 # ordenado, e metade das consultas a portal.denanis.lan iria para o publico e
 # voltaria NXDOMAIN.
+#
+# SO registro A, nunca AAAA. A allowlist de IP do Caddy e de CIDRs IPv4 —
+# verificado que uma requisicao de [::1] toma 403. Sem AAAA o cliente resolve
+# para o IPv4 do host e conecta por IPv4, e a allowlist basta. Adicionar um AAAA
+# sem estender lan_cidrs faria todo cliente IPv6 tomar 403 em silencio.
 ```
 
 - [ ] **Step 2: Escrever o teste end-to-end**
@@ -3752,6 +3757,14 @@ echo "8. IP fora da allowlist toma 403"
 code=$(curl -sk -o /dev/null -w '%{http_code}' -H 'Host: zot.denanis.lan' \
   -H 'X-Forwarded-For: 203.0.113.1' https://127.0.0.1/v2/)
 echo "  (nota: X-Forwarded-For nao muda remote_ip; este passo confirma que a allowlist usa o IP real, entao 200 aqui e o esperado: $code)"
+
+echo "8b. IPv6 nao contorna nem quebra a allowlist"
+# A allowlist e de CIDRs IPv4. A protecao so vale porque o dnsmasq publica apenas
+# A, forcando os clientes a IPv4. Estes dois passos travam essa restricao em teste
+# em vez de deixa-la como algo a lembrar.
+getent ahostsv6 zot.denanis.lan >/dev/null 2>&1 && fail "dnsmasq esta devolvendo AAAA: todo cliente IPv6 tomaria 403"
+code=$(curl -sk -o /dev/null -w '%{http_code}' -H 'Host: zot.denanis.lan' 'https://[::1]/v2/' 2>/dev/null || echo 000)
+[ "$code" = "403" ] || [ "$code" = "000" ] || fail "requisicao IPv6 devolveu $code, esperava 403 ou falha de conexao"
 
 echo "9. o socket do homelabd responde"
 curl -s --unix-socket /run/homelab/homelabd.sock http://homelabd/services | grep -q zot || fail "API nao listou o zot"
