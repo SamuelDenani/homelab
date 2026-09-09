@@ -23,10 +23,10 @@ func TestIssueThenVerifyRoundTrips(t *testing.T) {
 	}
 	user, epoch, err := m.Verify(tok)
 	if err != nil {
-		t.Fatalf("Verify: %v", err)
+		t.Fatalf("Verify retornou erro: %v", err)
 	}
 	if user != "samuel" || epoch != 3 {
-		t.Errorf("user=%q epoch=%d", user, epoch)
+		t.Errorf("user=%q epoch=%d, quer user=\"samuel\" epoch=3", user, epoch)
 	}
 }
 
@@ -38,19 +38,19 @@ func TestVerifyRejectsATamperedPayload(t *testing.T) {
 	tok, _ := m.Issue("casa", 1)
 	parts := strings.SplitN(tok, ".", 2)
 	if len(parts) != 2 {
-		t.Fatalf("unexpected format: %q", tok)
+		t.Fatalf("formato inesperado: %q", tok)
 	}
 	forged, _ := mgr().Issue("admin", 1)
 	forgedPayload := strings.SplitN(forged, ".", 2)[0]
 	if _, _, err := m.Verify(forgedPayload + "." + parts[1]); !errors.Is(err, ErrTampered) {
-		t.Fatalf("err = %v, want ErrTampered: swapped payload with the old signature", err)
+		t.Fatalf("erro = %v, quer ErrTampered: payload trocado com a assinatura antiga", err)
 	}
 }
 
 func TestVerifyRejectsAnotherKey(t *testing.T) {
 	tok, _ := NewManager([]byte("outra-chave-completamente-diferente"), time.Hour).Issue("samuel", 1)
 	if _, _, err := mgr().Verify(tok); !errors.Is(err, ErrTampered) {
-		t.Fatalf("err = %v, want ErrTampered", err)
+		t.Fatalf("erro = %v, quer ErrTampered", err)
 	}
 }
 
@@ -60,14 +60,14 @@ func TestVerifyRejectsExpired(t *testing.T) {
 	tok, _ := m.Issue("samuel", 1)
 	m.Now = time.Now
 	if _, _, err := m.Verify(tok); !errors.Is(err, ErrExpired) {
-		t.Fatalf("err = %v, want ErrExpired", err)
+		t.Fatalf("erro = %v, quer ErrExpired", err)
 	}
 }
 
 func TestVerifyRejectsGarbage(t *testing.T) {
 	for _, tok := range []string{"", "semponto", "a.b", "....", "!!!.???"} {
 		if _, _, err := mgr().Verify(tok); err == nil {
-			t.Errorf("Verify(%q) accepted garbage", tok)
+			t.Errorf("Verify(%q) aceitou lixo", tok)
 		}
 	}
 }
@@ -76,7 +76,7 @@ func TestIssueRefusesAShortKey(t *testing.T) {
 	// A short key is the kind of configuration mistake that goes unnoticed
 	// and undermines the whole guarantee. Fail closed, in the constructor.
 	if _, err := NewManager([]byte("curta"), time.Hour).Issue("samuel", 1); err == nil {
-		t.Fatal("expected short key to be refused")
+		t.Fatal("esperava recusa de chave curta")
 	}
 }
 
@@ -95,7 +95,27 @@ func TestVerifyRefusesAShortKey(t *testing.T) {
 	enc := base64.RawURLEncoding.EncodeToString(b)
 	tok := enc + "." + m.sign([]byte(enc))
 	if _, _, err := m.Verify(tok); !errors.Is(err, ErrTampered) {
-		t.Fatalf("err = %v, want ErrTampered: short key must be refused even with an otherwise valid signature", err)
+		t.Fatalf("erro = %v, quer ErrTampered: chave curta deve ser recusada mesmo com assinatura valida", err)
+	}
+}
+
+func TestVerifyRejectsAPayloadThatIsNotJSON(t *testing.T) {
+	// A validly-signed payload that fails to parse must come back as
+	// ErrTampered, not ErrExpired. If json.Unmarshal's error were ignored,
+	// the struct would stay zero-valued (X == 0), which the expiry check
+	// would read as a session from 1970 and report as expired — the wrong
+	// sentinel for the wrong reason. The two errors exist so the login
+	// handler can tell a lapsed session from a forged one; this path must
+	// not blur that line.
+	m := mgr()
+	enc := base64.RawURLEncoding.EncodeToString([]byte("isto nao e json"))
+	tok := enc + "." + m.sign([]byte(enc))
+	_, _, err := m.Verify(tok)
+	if !errors.Is(err, ErrTampered) {
+		t.Fatalf("erro = %v, quer ErrTampered: payload valido em base64 mas invalido em json", err)
+	}
+	if errors.Is(err, ErrExpired) {
+		t.Fatalf("erro = %v, nao pode ser ErrExpired: payload que nao parseia nao e uma sessao expirada", err)
 	}
 }
 
@@ -106,7 +126,7 @@ func TestTokenCarriesNoAuthorization(t *testing.T) {
 	tok, _ := mgr().Issue("samuel", 3)
 	for _, forbidden := range []string{"admin", "casa", "role", "superuser"} {
 		if strings.Contains(strings.ToLower(tok), forbidden) {
-			t.Errorf("token contains %q: authorization must not travel in the cookie", forbidden)
+			t.Errorf("token contem %q: autorizacao nao pode viajar no cookie", forbidden)
 		}
 	}
 }
@@ -124,7 +144,7 @@ func TestTokenPayloadHasOnlyIdentityFields(t *testing.T) {
 	}
 	enc, _, ok := strings.Cut(tok, ".")
 	if !ok {
-		t.Fatalf("unexpected format: %q", tok)
+		t.Fatalf("formato inesperado: %q", tok)
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(enc)
 	if err != nil {
@@ -137,10 +157,10 @@ func TestTokenPayloadHasOnlyIdentityFields(t *testing.T) {
 	allowed := map[string]bool{"u": true, "e": true, "x": true}
 	for k := range fields {
 		if !allowed[k] {
-			t.Errorf("payload has unexpected field %q: only identity (u, e, x) may travel in the token", k)
+			t.Errorf("payload tem campo inesperado %q: so identidade (u, e, x) pode viajar no token", k)
 		}
 	}
 	if len(fields) != len(allowed) {
-		t.Errorf("payload has %d fields, want exactly %d (u, e, x)", len(fields), len(allowed))
+		t.Errorf("payload tem %d campos, quer exatamente %d (u, e, x)", len(fields), len(allowed))
 	}
 }
