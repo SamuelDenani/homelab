@@ -75,7 +75,7 @@ func TestApplyDoesNotTouchSecretsWhenValidationFails(t *testing.T) {
 // ReloadCaddy called). Despite its name it does not, by itself, prove any
 // relative order between WriteFile and Runner.Up/ReloadCaddy: fakeRunner.Up
 // and fakeRunner.ReloadCaddy only flip booleans, so this test would still
-// pass if Apply called Runner.Up before WriteFile. TestApplyOrdersWriteThenUpThenReload
+// pass if Apply called Runner.Up before WriteFile. TestApplyOrdersWriteThenUpThenRenameThenReload
 // is the test that actually catches an inversion.
 func TestApplyWritesCaddyfileBeforeComposeUp(t *testing.T) {
 	r := &fakeRunner{}
@@ -161,7 +161,16 @@ type orderingRunner struct {
 func (r *orderingRunner) Up(context.Context, []string) error { r.record("up"); return nil }
 func (r *orderingRunner) ReloadCaddy(context.Context) error  { r.record("reload"); return nil }
 
-func TestApplyOrdersWriteThenUpThenReload(t *testing.T) {
+// TestApplyOrdersWriteThenUpThenRenameThenReload also records Rename into the
+// same order slice, not just Up/ReloadCaddy: Up must run before Rename (Up
+// depends only on a.Files, never on the Caddyfile, and installing the
+// candidate before Up confirms success would leave a broken Caddyfile on
+// disk for a cold start to pick up if the container restarted for an
+// unrelated reason - see TestFailedComposeUpLeavesTheActiveCaddyfileUntouched).
+// Without tracking Rename here, this test would keep passing even if Rename
+// moved back to before Up, because neither WriteFile nor Runner ever observe
+// Rename running.
+func TestApplyOrdersWriteThenUpThenRenameThenReload(t *testing.T) {
 	var order []string
 	r := &orderingRunner{record: func(s string) { order = append(order, s) }}
 	a := &Applier{
@@ -172,15 +181,18 @@ func TestApplyOrdersWriteThenUpThenReload(t *testing.T) {
 			return nil
 		},
 		ValidateCaddy: func(context.Context, string) error { return nil },
-		Rename:        func(string, string) error { return nil },
-		resolve:       stubResolveValid,
-		identity:      stubIdentity,
-		secrets:       stubSecrets,
+		Rename: func(string, string) error {
+			order = append(order, "rename")
+			return nil
+		},
+		resolve:  stubResolveValid,
+		identity: stubIdentity,
+		secrets:  stubSecrets,
 	}
 	if _, err := a.Apply(context.Background()); err != nil {
 		t.Fatalf("erro inesperado: %v", err)
 	}
-	want := []string{"write", "up", "reload"}
+	want := []string{"write", "up", "rename", "reload"}
 	if len(order) != len(want) {
 		t.Fatalf("ordem = %v, quer %v", order, want)
 	}
@@ -275,5 +287,30 @@ func TestInvalidGeneratedCaddyfileIsNotInstalled(t *testing.T) {
 	}
 	if r.upCalled {
 		t.Error("Caddyfile invalido nao pode chegar a subir os containers")
+	}
+}
+
+func TestFailedComposeUpLeavesTheActiveCaddyfileUntouched(t *testing.T) {
+	// O caddy em memoria nao e afetado na hora, porque ReloadCaddy nao chega a
+	// rodar. Mas se o container reiniciar por motivo externo — OOM, reboot, ou
+	// o restart-de-unhealthy da Task 9 — ele le o Caddyfile DO DISCO no cold
+	// start. Instalar antes de o up confirmar deixaria a config quebrada
+	// esperando um evento nao relacionado para se manifestar.
+	renamed := false
+	a := &Applier{
+		Runner:        &fakeRunner{upErr: errors.New("healthcheck nunca passou")},
+		SecretsDir:    t.TempDir(),
+		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
+		ValidateCaddy: func(context.Context, string) error { return nil },
+		Rename:        func(string, string) error { renamed = true; return nil },
+		resolve:       stubResolveValid,
+		identity:      stubIdentity,
+		secrets:       stubSecrets,
+	}
+	if _, err := a.Apply(context.Background()); err == nil {
+		t.Fatal("esperava a falha do compose up")
+	}
+	if renamed {
+		t.Error("o Caddyfile ativo foi substituido apesar de o compose up ter falhado")
 	}
 }

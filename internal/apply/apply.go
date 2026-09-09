@@ -152,11 +152,22 @@ func (a *Applier) Apply(ctx context.Context) (*Result, error) {
 		os.Remove(tmp)
 		return nil, fmt.Errorf("o Caddyfile gerado e invalido, o roteamento anterior foi mantido: %w", err)
 	}
-	if err := a.Rename(tmp, paths.CaddyFile); err != nil {
-		return nil, fmt.Errorf("instalando %s: %w", paths.CaddyFile, err)
-	}
+	// Up runs before Rename. Up depends only on a.Files, never on the
+	// Caddyfile, so there is no technical reason to install the candidate
+	// before compose confirms the services it describes actually started. If
+	// Up fails, the active Caddyfile is left genuinely untouched - not just
+	// unreloaded in the running caddy process (ReloadCaddy never runs either),
+	// but unchanged on disk. That matters beyond the immediate request: caddy
+	// only rereads the Caddyfile from disk on a cold start, so if the
+	// container restarts for any unrelated reason (an OOM kill on a 1GB box,
+	// `docker restart`, a host reboot, or the unhealthy-restart backoff Task 9
+	// adds) before the next successful apply, it must not come back up
+	// pointed at a config describing services that never started.
 	if err := a.Runner.Up(ctx, a.Files); err != nil {
 		return nil, fmt.Errorf("docker compose up falhou: %w", err)
+	}
+	if err := a.Rename(tmp, paths.CaddyFile); err != nil {
+		return nil, fmt.Errorf("instalando %s: %w", paths.CaddyFile, err)
 	}
 	if err := a.Runner.ReloadCaddy(ctx); err != nil {
 		return nil, fmt.Errorf("recarregando o caddy: %w", err)
