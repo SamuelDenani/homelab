@@ -307,9 +307,19 @@ func TestSafeRedirect(t *testing.T) {
 // COMPORTAMENTO de safeRedirect (D2, C, H, I, J) — ela chama a funcao direto
 // e nao precisa de bcrypt nem de servidor HTTP, entao e ali que um caso novo
 // de validacao de redirect deve entrar. Este teste aqui so prova a FIACAO:
-// que loginSubmit realmente chama safeRedirect e realmente usa o resultado
-// no Location. Dois casos (um de rejeicao, um de sucesso) bastam para isso;
-// nao adicione as outras dezesseis combinacoes aqui de volta — isso so
+// que loginSubmit realmente chama safeRedirect com o argumento certo e
+// realmente usa o resultado no Location.
+//
+// Achado K: os dois casos originais (`//evil.example.com` e `/diag`) caem
+// os dois no ramo `dest[0] == '/'` de safeRedirect, que nunca le o
+// argumento domain. Ou seja, nenhum teste de ponta a ponta exercitava o
+// ramo de URL ABSOLUTA atraves de loginSubmit, e nada provava que o
+// handler passa v.Domain (em vez de "" ou um literal errado) — alguem
+// poderia ter hardcoded ou derrubado esse argumento no call site e a suite
+// inteira continuaria verde. Por isso este teste tem que manter pelo menos
+// um caso em CADA ramo da funcao (o de caminho relativo e o de URL
+// absoluta entre subdominios), nunca so um deles — e continua sendo so
+// isso: nao adicione as outras combinacoes de volta aqui, isso so
 // reintroduziria o custo de bcrypt por caso que a divisao das duas tabelas
 // existe para evitar, sem cobrir nada que TestSafeRedirect ja nao cubra.
 func TestLoginRedirectGuardsAgainstOpenRedirect(t *testing.T) {
@@ -318,6 +328,7 @@ func TestLoginRedirectGuardsAgainstOpenRedirect(t *testing.T) {
 	}{
 		{"protocolo-relativo-e-rejeitado", "//evil.example.com", "/"},
 		{"caminho-legitimo-e-preservado", "/diag", "/diag"},
+		{"url-absoluta-entre-subdominios-usa-o-dominio-da-view", "https://zot.denanis.lan/x", "https://zot.denanis.lan/x"},
 	}
 	for _, c := range casos {
 		t.Run(c.nome, func(t *testing.T) {
