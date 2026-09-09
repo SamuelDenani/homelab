@@ -69,14 +69,14 @@ func TestStaleEpochIsRejected(t *testing.T) {
 	}
 }
 
-// TestHasSessionFalseDeniesEvenWithAMatchingUser closes a gap every other
-// "sem sessao" test leaves open: TestEmptyRolesMeansAnyAuthenticatedUser and
-// TestStaleEpochIsRejected both pass hasSession=false only together with an
-// empty or a stale user/epoch, so a Decide that dropped the hasSession check
-// entirely would still deny through the user-lookup or epoch path by
-// accident, and every existing test would keep passing. Here user and epoch
-// do match a real entry in the view; only hasSession is false. Only the
-// hasSession check itself can produce a deny here.
+// TestHasSessionFalseDeniesEvenWithAMatchingUser fecha uma lacuna que sobra
+// nos outros testes de "sem sessao": TestEmptyRolesMeansAnyAuthenticatedUser
+// e TestStaleEpochIsRejected so passam hasSession=false junto com um usuario
+// vazio ou um epoch defasado, entao um Decide que descartasse a checagem de
+// hasSession por inteiro ainda negaria por acidente, pelo caminho do lookup
+// de usuario ou do epoch, e todo teste existente continuaria passando. Aqui
+// usuario e epoch batem com uma entrada real da view; so hasSession e falso.
+// So a propria checagem de hasSession pode produzir uma negacao aqui.
 func TestHasSessionFalseDeniesEvenWithAMatchingUser(t *testing.T) {
 	if d, _ := Decide(view(), "samuel", 3, false, "zot"); d != DenyNoSession {
 		t.Errorf("samuel sem hasSession mas com user/epoch validos = %v, quer DenyNoSession: hasSession=false tem de negar por si so", d)
@@ -90,14 +90,14 @@ func TestUnknownUserIsDeniedNotCrashed(t *testing.T) {
 	}
 }
 
-// TestUnknownUserWithZeroEpochIsDenied closes a gap next to
-// TestUnknownUserIsDeniedNotCrashed. That test passes epoch=1 for
-// "fantasma", who does not exist in the view; a Decide that dropped the !ok
-// check and kept only the epoch comparison would still deny there by
-// accident, because a zero-value User has SessionEpoch 0, and 1 != 0. Here
-// epoch is 0, matching that zero value, so only the !ok check itself can
-// still produce a deny — and it has to, or an unknown user reaches "aberto",
-// a service open to any authenticated user.
+// TestUnknownUserWithZeroEpochIsDenied fecha uma lacuna vizinha a
+// TestUnknownUserIsDeniedNotCrashed. Aquele teste passa epoch=1 para
+// "fantasma", que nao existe na view; um Decide que descartasse a checagem
+// de !ok e ficasse so com a comparacao de epoch ainda negaria por acidente,
+// porque um User zero value tem SessionEpoch 0, e 1 != 0. Aqui o epoch e 0,
+// batendo com esse zero value, entao so a propria checagem de !ok pode
+// produzir uma negacao — e ela tem de produzir, ou um usuario inexistente
+// alcanca "aberto", um servico aberto a qualquer autenticado.
 func TestUnknownUserWithZeroEpochIsDenied(t *testing.T) {
 	if d, _ := Decide(view(), "fantasma", 0, true, "aberto"); d != DenyNoSession {
 		t.Errorf("fantasma com epoch 0 = %v, quer DenyNoSession: usuario inexistente nao pode colar so por coincidir com o epoch zero", d)
