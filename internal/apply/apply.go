@@ -1,0 +1,131 @@
+// Package apply orchestrates one cycle and holds no logic of its own: every
+// decision belongs to config, compose or caddy. The order matters - nothing is
+// written and nothing is started until validation has passed, so a bad edit
+// leaves the running system untouched.
+package apply
+
+import (
+	"context"
+	"fmt"
+	"os"
+
+	"homelab/internal/caddy"
+	"homelab/internal/compose"
+	"homelab/internal/config"
+	"homelab/internal/paths"
+)
+
+type Runner interface {
+	Up(ctx context.Context, files []string) error
+	ReloadCaddy(ctx context.Context) error
+}
+
+type Result struct {
+	Managed   []compose.Managed
+	Caddyfile string
+}
+
+type Applier struct {
+	Files              []string
+	DevMode            bool
+	IncludeForwardAuth bool
+	PortalUpstream     string
+	Runner             Runner
+	WriteFile          func(name string, data []byte, perm os.FileMode) error
+
+	// SecretsDir is where secrets are materialized. It is a field, not the
+	// paths constant, because Materialize deletes anything in that directory
+	// that the config does not ask for: a test pointed at the real
+	// /run/homelab/secrets would destroy live secrets.
+	SecretsDir string
+
+	// seams for testing
+	resolve  func(context.Context, []string) (*compose.Config, error)
+	identity func(string) (*config.Identity, error)
+	secrets  func(string) (config.Secrets, error)
+}
+
+func New(files []string, devMode, includeForwardAuth bool, runner Runner) *Applier {
+	return &Applier{
+		Files:              files,
+		DevMode:            devMode,
+		IncludeForwardAuth: includeForwardAuth,
+		PortalUpstream:     "portal:8080",
+		Runner:             runner,
+		WriteFile:          os.WriteFile,
+		SecretsDir:         paths.SecretsDir,
+		resolve:            compose.Resolve,
+		identity:           config.LoadIdentity,
+		secrets:            config.LoadSecrets,
+	}
+}
+
+// validateResolved is the shared core of Validate and Apply: given an already
+// resolved config and identity, it decides whether the config is acceptable
+// and renders the Caddyfile that would result. It has no side effects of its
+// own. Apply resolves the config once, for materializing secrets, and passes
+// that same value in here instead of resolving a second time, so one apply
+// cycle never shells out to `docker compose config` twice.
+func (a *Applier) validateResolved(id *config.Identity, cfg *compose.Config) (*Result, error) {
+	managed, err := compose.Validate(cfg, id, a.DevMode)
+	if err != nil {
+		return nil, fmt.Errorf("configuracao invalida, nada foi alterado:\n%w", err)
+	}
+	text, err := caddy.Generate(id, managed, caddy.Options{
+		IncludeForwardAuth: a.IncludeForwardAuth,
+		PortalUpstream:     a.PortalUpstream,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &Result{Managed: managed, Caddyfile: text}, nil
+}
+
+// Validate runs everything up to, but not including, any side effect.
+func (a *Applier) Validate(ctx context.Context) (*Result, error) {
+	id, err := a.identity(paths.IdentityFile)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := a.resolve(ctx, a.Files)
+	if err != nil {
+		return nil, err
+	}
+	return a.validateResolved(id, cfg)
+}
+
+func (a *Applier) Apply(ctx context.Context) (*Result, error) {
+	id, err := a.identity(paths.IdentityFile)
+	if err != nil {
+		return nil, err
+	}
+	secrets, err := a.secrets(paths.SecretsFile)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := a.resolve(ctx, a.Files)
+	if err != nil {
+		return nil, err
+	}
+	// Materialize before validating: Compose needs the files to exist to
+	// resolve `secrets:` sources, and materialization itself catches a secret
+	// referenced by compose.yml but missing from secrets.yml.
+	if err := secrets.Materialize(a.SecretsDir, cfg.Secrets); err != nil {
+		return nil, err
+	}
+
+	res, err := a.validateResolved(id, cfg)
+	if err != nil {
+		return nil, err
+	}
+	if err := a.WriteFile(paths.CaddyFile, []byte(res.Caddyfile), 0o644); err != nil {
+		return nil, fmt.Errorf("escrevendo %s: %w", paths.CaddyFile, err)
+	}
+	if err := a.Runner.Up(ctx, a.Files); err != nil {
+		return nil, fmt.Errorf("docker compose up falhou: %w", err)
+	}
+	if err := a.Runner.ReloadCaddy(ctx); err != nil {
+		return nil, fmt.Errorf("recarregando o caddy: %w", err)
+	}
+	return res, nil
+}

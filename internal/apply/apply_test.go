@@ -1,0 +1,179 @@
+package apply
+
+import (
+	"context"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+)
+
+type fakeRunner struct {
+	upCalled, reloadCalled bool
+	upErr                  error
+}
+
+func (f *fakeRunner) Up(context.Context, []string) error { f.upCalled = true; return f.upErr }
+func (f *fakeRunner) ReloadCaddy(context.Context) error  { f.reloadCalled = true; return nil }
+
+func TestApplyDoesNotWriteOrRunWhenValidationFails(t *testing.T) {
+	r := &fakeRunner{}
+	wrote := false
+	a := &Applier{
+		Runner:     r,
+		SecretsDir: t.TempDir(),
+		WriteFile:  func(string, []byte, os.FileMode) error { wrote = true; return nil },
+		resolve:    stubResolveInvalid,
+		identity:   stubIdentity,
+		secrets:    stubSecrets,
+	}
+	if _, err := a.Apply(context.Background()); err == nil {
+		t.Fatal("esperava erro de validacao")
+	}
+	if wrote {
+		t.Error("config invalida nao pode escrever o Caddyfile")
+	}
+	if r.upCalled {
+		t.Error("config invalida nao pode chamar compose up: o que esta rodando deve continuar")
+	}
+}
+
+// TestApplyWritesCaddyfileBeforeComposeUp exercises the success path of
+// Apply end to end (Managed/Caddyfile content, WriteFile called, Up and
+// ReloadCaddy called). Despite its name it does not, by itself, prove any
+// relative order between WriteFile and Runner.Up/ReloadCaddy: fakeRunner.Up
+// and fakeRunner.ReloadCaddy only flip booleans, so this test would still
+// pass if Apply called Runner.Up before WriteFile. TestApplyOrdersWriteThenUpThenReload
+// is the test that actually catches an inversion.
+func TestApplyWritesCaddyfileBeforeComposeUp(t *testing.T) {
+	r := &fakeRunner{}
+	var order []string
+	a := &Applier{
+		Runner:     r,
+		SecretsDir: t.TempDir(),
+		WriteFile: func(string, []byte, os.FileMode) error {
+			order = append(order, "write")
+			return nil
+		},
+		resolve:  stubResolveValid,
+		identity: stubIdentity,
+		secrets:  stubSecrets,
+	}
+	res, err := a.Apply(context.Background())
+	if err != nil {
+		t.Fatalf("erro inesperado: %v", err)
+	}
+	if len(res.Managed) != 1 {
+		t.Fatalf("gerenciados = %d", len(res.Managed))
+	}
+	if !strings.Contains(res.Caddyfile, "denanis.lan") {
+		t.Error("Caddyfile nao contem o dominio")
+	}
+	if !r.upCalled || !r.reloadCalled {
+		t.Errorf("upCalled=%v reloadCalled=%v", r.upCalled, r.reloadCalled)
+	}
+	if len(order) != 1 || order[0] != "write" {
+		t.Errorf("ordem = %v, quer escrever o Caddyfile", order)
+	}
+}
+
+func TestValidateNeverWritesNorRuns(t *testing.T) {
+	r := &fakeRunner{}
+	wrote := false
+	a := &Applier{
+		Runner:    r,
+		WriteFile: func(string, []byte, os.FileMode) error { wrote = true; return nil },
+		resolve:   stubResolveValid,
+		identity:  stubIdentity,
+		secrets:   stubSecrets,
+	}
+	if _, err := a.Validate(context.Background()); err != nil {
+		t.Fatalf("erro inesperado: %v", err)
+	}
+	if wrote || r.upCalled || r.reloadCalled {
+		t.Error("Validate deve ser puramente somente-leitura")
+	}
+}
+
+func TestApplyPropagatesComposeFailure(t *testing.T) {
+	r := &fakeRunner{upErr: errors.New("healthcheck nunca passou")}
+	a := &Applier{
+		Runner:     r,
+		SecretsDir: t.TempDir(),
+		WriteFile:  func(string, []byte, os.FileMode) error { return nil },
+		resolve:    stubResolveValid,
+		identity:   stubIdentity,
+		secrets:    stubSecrets,
+	}
+	_, err := a.Apply(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "healthcheck") {
+		t.Fatalf("erro = %v, quer propagar a falha do compose up", err)
+	}
+}
+
+// orderingRunner exists because fakeRunner cannot catch a swapped order
+// between writing the Caddyfile and starting containers: fakeRunner.Up and
+// fakeRunner.ReloadCaddy only flip booleans, so
+// TestApplyWritesCaddyfileBeforeComposeUp still passes even if Apply called
+// Runner.Up before WriteFile, as long as WriteFile ran at some point. This
+// runner records every call it receives into the same order slice the
+// WriteFile stub writes into, so the relative order is actually observable.
+type orderingRunner struct {
+	record func(string)
+}
+
+func (r *orderingRunner) Up(context.Context, []string) error { r.record("up"); return nil }
+func (r *orderingRunner) ReloadCaddy(context.Context) error  { r.record("reload"); return nil }
+
+func TestApplyOrdersWriteThenUpThenReload(t *testing.T) {
+	var order []string
+	r := &orderingRunner{record: func(s string) { order = append(order, s) }}
+	a := &Applier{
+		Runner:     r,
+		SecretsDir: t.TempDir(),
+		WriteFile: func(string, []byte, os.FileMode) error {
+			order = append(order, "write")
+			return nil
+		},
+		resolve:  stubResolveValid,
+		identity: stubIdentity,
+		secrets:  stubSecrets,
+	}
+	if _, err := a.Apply(context.Background()); err != nil {
+		t.Fatalf("erro inesperado: %v", err)
+	}
+	want := []string{"write", "up", "reload"}
+	if len(order) != len(want) {
+		t.Fatalf("ordem = %v, quer %v", order, want)
+	}
+	for i := range want {
+		if order[i] != want[i] {
+			t.Fatalf("ordem = %v, quer %v", order, want)
+		}
+	}
+}
+
+// TestApplyMaterializesIntoTheConfiguredDirectory is a security property, not
+// a convenience one: Materialize deletes anything in its target directory
+// that the config does not ask for, so a test (or a misconfigured Applier)
+// pointed at the real /run/homelab/secrets would destroy live secrets.
+// SecretsDir must be configurable, and Apply must actually use it instead of
+// the paths constant.
+func TestApplyMaterializesIntoTheConfiguredDirectory(t *testing.T) {
+	dir := t.TempDir()
+	r := &fakeRunner{}
+	a := &Applier{
+		Runner:     r,
+		SecretsDir: dir,
+		WriteFile:  func(string, []byte, os.FileMode) error { return nil },
+		resolve:    stubResolveValid,
+		identity:   stubIdentity,
+		secrets:    stubSecrets,
+	}
+	if _, err := a.Apply(context.Background()); err != nil {
+		t.Fatalf("erro inesperado: %v", err)
+	}
+	if _, err := os.Stat("/run/homelab/secrets"); err == nil {
+		t.Error("Apply tocou o diretorio real de segredos em vez do configurado")
+	}
+}

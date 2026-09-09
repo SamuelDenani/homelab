@@ -1241,16 +1241,16 @@ var knownLabels = map[string]bool{
 // Managed is a service the homelab routes and shows. Services carrying no
 // homelab.* label at all are infrastructure and never appear here.
 type Managed struct {
-	Name        string
-	Exposure    Exposure
-	Auth        Auth
-	Roles       []string
-	Port        int
-	Title       string
-	Icon        string
-	Description string
-	Networks    []string
-	Reserved    bool // the reserved `portal` service
+	Name        string   `json:"name"`
+	Exposure    Exposure `json:"exposure"`
+	Auth        Auth     `json:"auth"`
+	Roles       []string `json:"roles"`
+	Port        int      `json:"port"`
+	Title       string   `json:"title"`
+	Icon        string   `json:"icon,omitempty"`
+	Description string   `json:"description,omitempty"`
+	Networks    []string `json:"networks"`
+	Reserved    bool     `json:"reserved"` // the reserved `portal` service
 }
 
 // Validate reports every problem it finds, not just the first, so one edit
@@ -1916,6 +1916,12 @@ type Applier struct {
 	Runner             Runner
 	WriteFile          func(name string, data []byte, perm os.FileMode) error
 
+	// SecretsDir is where secrets are materialized. It is a field, not the
+	// paths constant, because Materialize deletes anything in that directory
+	// that the config does not ask for: a test pointed at the real
+	// /run/homelab/secrets would destroy live secrets.
+	SecretsDir string
+
 	// seams for testing
 	resolve  func(context.Context, []string) (*compose.Config, error)
 	identity func(string) (*config.Identity, error)
@@ -1929,6 +1935,7 @@ func New(files []string, devMode, includeForwardAuth bool, runner Runner) *Appli
 		IncludeForwardAuth: includeForwardAuth,
 		PortalUpstream:     "portal:8080",
 		Runner:             runner,
+		SecretsDir:         paths.SecretsDir,
 		WriteFile:          os.WriteFile,
 		resolve:            compose.Resolve,
 		identity:           config.LoadIdentity,
@@ -1972,7 +1979,7 @@ func (a *Applier) Apply(ctx context.Context) (*Result, error) {
 	// Materialize before validating: Compose needs the files to exist to
 	// resolve `secrets:` sources, and materialization itself catches a secret
 	// referenced by compose.yml but missing from secrets.yml.
-	if err := secrets.Materialize(paths.SecretsDir, cfg.Secrets); err != nil {
+	if err := secrets.Materialize(a.SecretsDir, cfg.Secrets); err != nil {
 		return nil, err
 	}
 
@@ -2550,7 +2557,7 @@ git commit -m "feat: restart de unhealthy com backoff e rastreio de pico de memo
   - `type State interface { Services() []compose.Managed; Status(name string) (Status, error); Logs(ctx context.Context, name string, tail int, follow bool) (io.ReadCloser, error); Restart(ctx, name string) error; Redeploy(ctx, name string) error }`
   - `type Status struct { Name, State, Health string; MemoryPeak uint64; MemoryLimit uint64 }`
   - `func NewServer(state State, log *slog.Logger) http.Handler`
-  - `func Listen(socketPath string, h http.Handler) (net.Listener, error)` — cria o socket com modo `0660`
+  - `func Listen(socketPath string) (net.Listener, error)` — cria o socket com modo `0660`. **Nao** recebe handler: quem serve e o chamador, com `http.Server{Handler: ...}`
 
 - [ ] **Step 1: Escrever os testes que falham**
 
@@ -2804,7 +2811,9 @@ func writeErr(w http.ResponseWriter, err error) {
 }
 
 // Listen creates the unix socket, replacing a stale one from a previous run.
-func Listen(socketPath string, h http.Handler) (net.Listener, error) {
+// It does not serve: the caller owns the http.Server, so the handler is set
+// there. Taking a handler here and ignoring it would be a trap.
+func Listen(socketPath string) (net.Listener, error) {
 	if err := os.Remove(socketPath); err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
@@ -3264,7 +3273,7 @@ func runStatus() error {
 	}
 	defer resp.Body.Close()
 	var services []struct {
-		Name string `json:"Name"`
+		Name string `json:"name"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&services); err != nil {
 		return err
@@ -3378,11 +3387,13 @@ func runDaemon(dev bool) error {
 	}()
 
 	state := newDockerState(applier, log)
-	l, err := api.Listen(paths.Socket, api.NewServer(state, log))
+	l, err := api.Listen(paths.Socket)
 	if err != nil {
 		return err
 	}
-	srv := &http.Server{}
+	// O Handler tem que ser setado aqui: um http.Server{} vazio tem Handler nil
+	// e cai no http.DefaultServeMux, servindo o mux errado em silencio.
+	srv := &http.Server{Handler: api.NewServer(state, log)}
 	go func() { _ = srv.Serve(l) }()
 	defer srv.Close()
 
