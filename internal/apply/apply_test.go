@@ -593,6 +593,74 @@ func TestApplyDoesNotWriteThePortalViewWhenReloadFails(t *testing.T) {
 	}
 }
 
+// TestApplyFailsWhenThePortalViewCannotBeBuilt closes a gap a mutation
+// found: swapping the "montando a view do portal" error for a silently-empty
+// view passed the whole suite, because nothing forced portalview.Build to
+// fail and checked that Apply surfaces it. By this point Up and ReloadCaddy
+// have both already succeeded - the fakeRunner assertions below are the
+// point of the test, not an afterthought: the services are live, and only
+// the view failed to come out of it.
+func TestApplyFailsWhenThePortalViewCannotBeBuilt(t *testing.T) {
+	r := &fakeRunner{}
+	a := &Applier{
+		Runner:        r,
+		SecretsDir:    t.TempDir(),
+		LockFile:      filepath.Join(t.TempDir(), "apply.lock"),
+		CaddyFile:     existingCaddyfile(t),
+		PortalView:    filepath.Join(t.TempDir(), "portal.json"),
+		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
+		ValidateCaddy: func(context.Context, string) error { return nil },
+		Rename:        func(string, string) error { return nil },
+		resolve:       stubResolveValid,
+		identity:      stubIdentityWithUnresolvablePassword,
+		secrets:       stubSecrets,
+	}
+	_, err := a.Apply(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "view do portal") {
+		t.Fatalf("erro = %v, quer mencionar a view do portal", err)
+	}
+	if !r.upCalled || !r.reloadCalled {
+		t.Errorf("upCalled=%v reloadCalled=%v, quer os dois true: os servicos ja subiram e o roteamento ja esta valendo quando a view falha", r.upCalled, r.reloadCalled)
+	}
+}
+
+// TestApplyFailsWhenThePortalViewCannotBeWritten closes the same kind of gap
+// as the test above, for portalview.Write instead of portalview.Build: a
+// mutation that replaced the "escrevendo a view do portal" error with
+// ignoring the write error passed the whole suite. PortalView here points
+// under a regular file, so portalview.Write's MkdirAll fails with ENOTDIR -
+// the simplest deterministic way to make Write fail without touching real
+// permissions. As above, Up and ReloadCaddy having already run is the point:
+// the services are live and only the write is what failed.
+func TestApplyFailsWhenThePortalViewCannotBeWritten(t *testing.T) {
+	dir := t.TempDir()
+	blocker := filepath.Join(dir, "bloqueado")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := &fakeRunner{}
+	a := &Applier{
+		Runner:        r,
+		SecretsDir:    t.TempDir(),
+		LockFile:      filepath.Join(t.TempDir(), "apply.lock"),
+		CaddyFile:     existingCaddyfile(t),
+		PortalView:    filepath.Join(blocker, "portal.json"),
+		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
+		ValidateCaddy: func(context.Context, string) error { return nil },
+		Rename:        func(string, string) error { return nil },
+		resolve:       stubResolveValid,
+		identity:      stubIdentity,
+		secrets:       stubSecrets,
+	}
+	_, err := a.Apply(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "view do portal") {
+		t.Fatalf("erro = %v, quer mencionar a view do portal", err)
+	}
+	if !r.upCalled || !r.reloadCalled {
+		t.Errorf("upCalled=%v reloadCalled=%v, quer os dois true: os servicos ja subiram e o roteamento ja esta valendo quando a view falha", r.upCalled, r.reloadCalled)
+	}
+}
+
 // existingCaddyfile devolve o caminho de um Caddyfile ja escrito. Os testes que
 // afirmam a ORDEM do regime permanente nao podem tambem disparar a escrita de
 // bootstrap da primeira aplicacao, senao o registro de passos vira

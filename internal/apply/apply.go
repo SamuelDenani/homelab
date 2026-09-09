@@ -276,12 +276,18 @@ func (a *Applier) Apply(ctx context.Context) (*Result, error) {
 	// Written last, and only on success: the view describes what is routed and
 	// serving. Writing it earlier would let the sidebar announce a service that
 	// the apply then failed to bring up.
+	//
+	// By this point Up, Rename and ReloadCaddy have all already succeeded:
+	// the services are running and the new routing is live. A failure here
+	// is not "nada foi alterado" like the sibling error above - it is a
+	// partial success, and the message below says so, so an operator reading
+	// it knows the deploy itself worked and only the portal's view is stale.
 	view, err := portalview.Build(id, secrets, res.Managed)
 	if err != nil {
-		return nil, fmt.Errorf("montando a view do portal: %w", err)
+		return nil, fmt.Errorf("servicos no ar e roteamento ja esta valendo, mas a view do portal nao pode ser montada: %w", err)
 	}
 	if err := portalview.Write(a.PortalView, view); err != nil {
-		return nil, fmt.Errorf("escrevendo a view do portal: %w", err)
+		return nil, fmt.Errorf("servicos no ar e roteamento ja esta valendo, mas a view do portal nao pode ser escrita: %w", err)
 	}
 	return res, nil
 }
