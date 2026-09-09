@@ -70,9 +70,16 @@ func TestImportRejectsEmptyRef(t *testing.T) {
 }
 
 func TestImportErrorNamesTheToolAndTheRef(t *testing.T) {
-	// regctl nao esta instalado neste ambiente, entao a chamada falha na hora.
-	// O que importa e que o erro cite a ferramenta e a ref: sem isso, quem le
-	// so err.Error() recebe "exit status 1" e nao sabe o que quebrou.
+	// Teste fraco, documentado como fraco: regctl nao esta instalado neste
+	// ambiente, entao a falha vem de exec.Error antes de qualquer processo
+	// rodar, e a mensagem desse erro ja contem "regctl" por conta propria,
+	// sem depender de wrap nenhum. A ref aparece por dois caminhos redundantes
+	// (o strings.Join(args, " ") dentro de run, e o wrap externo em Import),
+	// entao este teste passa mesmo removendo qualquer um dos dois wraps
+	// isoladamente — ele nao distingue as duas camadas. O que ele cobre de
+	// fato e so: com a ferramenta ausente, alguma camada cita a ferramenta e
+	// a ref. A cobertura da parte que importa — capturar o stderr de uma
+	// ferramenta que existe e falha — esta em TestRunPutsTheToolStderrInTheError.
 	dir := t.TempDir()
 	p := filepath.Join(dir, "a.oci.tar")
 	if err := os.WriteFile(p, []byte("conteudo"), 0o644); err != nil {
@@ -84,6 +91,22 @@ func TestImportErrorNamesTheToolAndTheRef(t *testing.T) {
 		t.Fatal("esperava erro")
 	}
 	for _, want := range []string{"regctl", "registry.denanis.lan/app:1.0.0"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("erro = %q, quer conter %q", err, want)
+		}
+	}
+}
+
+func TestRunPutsTheToolStderrInTheError(t *testing.T) {
+	// A correcao que importa e capturar o stderr de uma ferramenta que EXISTE
+	// e falha. Testar via Import nao alcanca esse caminho: regctl nao esta
+	// instalado, entao o erro vem de exec.Error antes de qualquer processo
+	// rodar. Com `sh`, o processo roda de verdade e escreve em stderr.
+	err := run(context.Background(), "sh", "-c", "echo motivo-real >&2; exit 3")
+	if err == nil {
+		t.Fatal("esperava erro")
+	}
+	for _, want := range []string{"sh", "motivo-real", "exit status 3"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("erro = %q, quer conter %q", err, want)
 		}
