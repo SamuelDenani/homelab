@@ -1,0 +1,25 @@
+# Gerado por homelabd. Nao edite: suas mudancas serao sobrescritas.
+
+{
+	auto_https disable_redirects
+}
+
+:443 {
+	tls internal
+	respond "host desconhecido" 421
+}
+
+relatorios-semanais.denanis.lan {
+	tls internal
+	@fora not remote_ip 192.168.0.0/16 10.0.0.0/8
+	route {
+		request_header -X-Homelab-User
+		request_header -X-Homelab-Roles
+		respond @fora 403
+		forward_auth portal:8080 {
+			uri /auth/verify
+			copy_headers X-Homelab-User X-Homelab-Roles
+		}
+		reverse_proxy relatorios-semanais:8080
+	}
+}

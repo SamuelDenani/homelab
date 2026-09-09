@@ -1,0 +1,27 @@
+[Unit]
+Description=Homelab control plane
+After=docker.service
+Requires=docker.service
+
+[Service]
+ExecStart=/usr/local/bin/homelab daemon
+Restart=always
+RestartSec=5
+# OOMScoreAdjust= so afeta os processos DESTA unit, ou seja, so o proprio
+# homelabd (medido em ~12MB, nunca alvo provavel do OOM killer) -- nao faz
+# nada pelo dockerd nem pelo Caddy, que rodam em cgroups/units separadas.
+# Protecao real para eles: o Caddy ganha oom_score_adj: -500 direto no
+# servico, em deploy/compose.yml; o dockerd precisa de um drop-in de systemd
+# proprio em docker.service, documentado em deploy/README.md.
+OOMScoreAdjust=-500
+RuntimeDirectory=homelab
+RuntimeDirectoryMode=0750
+# homelabd e o unico processo Go do sistema sem limite de memoria (regra do
+# 6.7 do spec: mem_limit/MemoryMax em todo processo). 64M e o mesmo teto usado
+# para os processos Go dentro do Compose; GOMEMLIMIT em ~90% do teto faz o GC
+# trabalhar mais em vez de deixar o heap crescer ate o processo ser morto.
+MemoryMax=64M
+Environment=GOMEMLIMIT=57MiB
+
+[Install]
+WantedBy=multi-user.target

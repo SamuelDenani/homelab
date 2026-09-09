@@ -74,6 +74,31 @@ compartilhadas onde tudo foi medido.
 
 **O primeiro `free -m` no hardware substitui esta tabela.**
 
+### Medição real na VM (2026-09-09), com o stack de pé
+
+Ainda não é o Pi, mas já não é extrapolação. Com caddy, zot, o canário de saúde, o `homelabd`
+e o dnsmasq rodando:
+
+| Componente | Previsto | Medido |
+|---|---:|---:|
+| dockerd | 100 | **98** |
+| containerd | *(contado junto com dockerd)* | **44** |
+| homelabd | 15 | **12** |
+| dnsmasq | 1 | **1** |
+| Caddy | 16 | **16** |
+| zot-minimal | 22 | **26** |
+| **`free -m` used, stack completo** | ~447 | **473** |
+| **`free -m` available** | ~503 | **498** |
+
+O erro que importa: **a previsão tratava `dockerd + containerd` como um item de 100MB, e eles
+são 98 + 44 = 142MB.** O número do cético media o `dockerd` sozinho com zero containers, e o
+containerd nunca foi contado à parte. É um desvio de 42MB no maior item fixo do orçamento —
+exatamente a classe de erro que o aviso de procedência antecipava.
+
+O total salvou: 473 medidos contra 447 previstos, 6% de erro, porque os outros itens vieram
+abaixo. Mas a folga real para os serviços do usuário é **~498MB**, não os ~503 previstos, e no
+Pi ela será menor — o SO do Pi OS Lite não é o mesmo da VM.
+
 ## 4. Decisões de arquitetura
 
 | Decisão | Escolha | Motivo |
@@ -292,7 +317,7 @@ version: 1
 homelab:
   domain: denanis.lan
   registry: registry.denanis.lan
-  lan_cidrs: [192.168.0.0/16, 10.0.0.0/8, 127.0.0.0/8]
+  lan_cidrs: [192.168.0.0/16, 10.0.0.0/8, 127.0.0.0/8, ::1/128]
   auto_apply: true
 
 roles:
@@ -664,6 +689,23 @@ instalada uma vez por dispositivo.
 O portal responde em `denanis.lan` e `portal.denanis.lan`, e `/login` **não** fica atrás do
 forward-auth, pelo motivo óbvio.
 
+**A allowlist é de CIDRs IPv4, e isso é uma restrição deliberada com uma condição atrelada.**
+Verificado empiricamente contra um Caddy real: uma requisição vinda de `[::1]` toma 403,
+porque nenhum dos CIDRs listados é IPv6. Numa rede doméstica com IPv6 — o padrão em fibra no
+Brasil — isso bloquearia todo cliente que chegasse por IPv6.
+
+A condição que torna a restrição segura: **o dnsmasq publica apenas registro `A`, nunca
+`AAAA`**. Sem AAAA, o cliente resolve `*.denanis.lan` para o IPv4 do host e conecta por IPv4,
+e a allowlist basta. `::1/128` entra na lista apenas para sondas locais e healthcheck.
+
+Uma allowlist IPv6 completa não é viável: endereços globais vêm de um prefixo delegado pelo
+provedor, que muda. Só `fe80::/10` e `fc00::/7` seriam estáveis, e não cobrem o caso real.
+Por isso a escolha é evitar IPv6 no caminho, não tentar enumerá-lo.
+
+**Consequência a não esquecer:** adicionar um registro AAAA sem estender `lan_cidrs` faria
+todo cliente IPv6 tomar 403 em silêncio. O passo de end-to-end que verifica isso existe
+justamente para a restrição ser testada em vez de lembrada.
+
 ## 8. Falhas
 
 | O que quebra | O que acontece |
@@ -683,7 +725,7 @@ homelab inteiro no ar. Um supervisor tradicional derrubaria tudo junto.
 ## 9. Ambiente de desenvolvimento
 
 ```bash
-limactl start --name=pihome --vm-type=vz --cpus=4 --memory=1 --disk=16 \
+limactl start --name=pios --vm-type=vz --cpus=4 --memory=1 --disk=16 \
   --mount-type=virtiofs --tty=false template://debian-13
 ```
 
@@ -772,7 +814,11 @@ serviço piloto.
 **Fica de fora — decisão, não esquecimento:** `homelab.exposure: public` (recusado no apply com
 erro explicativo) · token de CLI (definido no design, não implementado) · SOPS · edição de config
 pela web · Tailscale · blue-green e rollback automático · busca em histórico longo de log · barra
-injetada no topo dos serviços · 2FA, reset de senha e auto-cadastro.
+injetada no topo dos serviços · 2FA, reset de senha e auto-cadastro · rastreio de pico de memória
+por container e os avisos de 80% do limite (§6.7) — implementar de verdade exige parsear
+`mem_limit` de cada `compose.Service` e um laço de polling de `docker stats`, escopo de Marco 2;
+um protótipo (`MemoryTracker`) foi escrito e removido no Marco 1 porque nada o instanciava e os
+testes verdes davam a impressão contrária.
 
 ## 12. Marcos de implementação
 
@@ -844,6 +890,30 @@ rede; Firefox com DoH ignora o DNS local; RDNSS por IPv6 pode contornar a option
 *Mitigação:* **nunca** anunciar um DNS secundário público junto — clientes não fazem failover
 ordenado, e metade das consultas a `portal.denanis.lan` iria para o resolver público e voltaria
 NXDOMAIN.
+
+**R10 — IPv6 contorna a allowlist de IP por baixo.** A allowlist do Caddy é de CIDRs IPv4;
+verificado empiricamente que `[::1]` toma 403. A mitigação é o dnsmasq publicar só `A`, o que
+força os clientes a IPv4. O risco não é o 403 — é o inverso: se um dia alguém adicionar um
+AAAA, ou se um cliente descobrir o IPv6 do host por outro caminho e o Caddy estiver escutando
+em `::`, a proteção que parecia existir some ou passa a barrar todo mundo. *Mitigação:* o
+passo de end-to-end que afirma o comportamento IPv6, mais a nota em §7.4.
+
+**R11 — O Docker reescreve o IP de origem do tráfego local, e a allowlist não o vê.** Medido
+na VM: uma requisição do próprio host para uma porta publicada chega ao Caddy com origem
+`172.18.0.1`, o gateway da bridge, não `127.0.0.1`. Com a allowlist estrita, tudo que roda no
+próprio Pi e fala com um serviço pelo proxy toma 403 — healthcheck, script local, `homelabctl`.
+Cliente remoto não é afetado, porque o DNAT do Docker preserva o IP de origem de quem vem de
+fora. *Mitigação:* `deploy/homelab.yml` inclui `172.16.0.0/12` com o porquê no comentário.
+**Vale confirmar:** admitir a faixa da bridge significa aceitar que qualquer container alcança
+qualquer serviço `private` pelo proxy. A postura estrita é remover a faixa e aceitar que nada
+rodando no Pi alcança serviço pelo proxy.
+
+**R12 — O bloco catch-all não devolve 421 sobre HTTPS, e isso é mais forte que o previsto.**
+Medido: um host desconhecido não completa nem o handshake TLS, porque `tls internal` só emite
+certificado para os nomes presentes na configuração e não há emissão sob demanda. O erro é de
+SSL, não HTTP. A propriedade que importa — host desconhecido não chega em backend — é satisfeita
+de forma mais forte do que o 421 previsto no §7.4, que segue valendo para tráfego que chegue com
+SNI de um nome conhecido mas Host divergente.
 
 ## 14. Checklist de bootstrap do Pi
 

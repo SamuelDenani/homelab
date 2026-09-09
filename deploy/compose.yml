@@ -1,0 +1,48 @@
+networks:
+  net_portal:
+  net_registry:
+
+volumes:
+  caddy-data:
+  zot-data:
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    restart: always
+    ports: ["80:80", "443:443"]
+    networks: [net_portal, net_registry]
+    volumes:
+      # Diretorio, nunca o arquivo: bind mount de arquivo amarra o inode, e o
+      # Apply instala por rename. Montando o arquivo, o container congelaria na
+      # config antiga e tanto o apply quanto o reload continuariam reportando
+      # sucesso. Subdiretorio, nao /etc/homelab inteiro, porque o secrets.yml
+      # mora la e nao pode ficar visivel dentro do container.
+      - /etc/homelab/caddy:/etc/caddy:ro
+      - caddy-data:/data
+    mem_limit: 64m
+    # R5: sem swap, o OOM killer mira a maior RSS, nao o servico que vazou. O
+    # Caddy e o proxy inteiro da casa (TLS, allowlist, forward-auth) e vale a
+    # pena protege-lo especificamente. Ver deploy/homelabd.service para por
+    # que OOMScoreAdjust= de uma unit systemd nao alcanca este processo, e
+    # deploy/README.md para o drop-in equivalente no dockerd.
+    oom_score_adj: -500
+
+  zot:
+    image: ghcr.io/project-zot/zot-minimal-linux-arm64:latest
+    restart: always
+    networks: [net_registry]
+    volumes:
+      - zot-data:/var/lib/registry
+      - /etc/homelab/zot-config.json:/etc/zot/config.json:ro
+    mem_limit: 64m
+    labels:
+      # internal, nao private+auth:none: o 6.5 do spec exige DUAS condicoes
+      # para dispensar autenticacao -- politica genuinamente locacional E
+      # servico somente-leitura. Um registry OCI nao e somente-leitura: e o
+      # alvo de escrita do `image import` e do `docker push`. Nada precisa
+      # alcanca-lo por HTTPS em Marco 1 -- o passo de ida-e-volta de imagem do
+      # e2e fala com ele pela porta 5000 publicada pelo overlay de dev, nunca
+      # pelo Caddy -- entao internal (sem homelab.auth/roles/port/title, que
+      # so fazem sentido para um servico roteado) e a zona correta.
+      homelab.exposure: internal

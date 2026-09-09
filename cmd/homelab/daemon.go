@@ -1,0 +1,177 @@
+package main
+
+import (
+	"context"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime/debug"
+	"syscall"
+	"time"
+
+	"github.com/fsnotify/fsnotify"
+
+	"homelab/internal/api"
+	"homelab/internal/config"
+	"homelab/internal/dockerevents"
+	"homelab/internal/paths"
+)
+
+const debounce = 2 * time.Second
+
+func runDaemon(dev bool) error {
+	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	applier := newApplier(dev)
+	state := newDockerState(applier, log)
+
+	// api.Listen and srv.Serve run before the boot apply below, on purpose: a
+	// service that never becomes healthy makes `docker compose up --wait`
+	// block for the whole --wait-timeout, and if the socket only came up
+	// after that call returned, `homelab status`/`homelab logs` — exactly the
+	// tools an operator needs to diagnose a stuck boot — would be unavailable
+	// for the entire outage. Starting the API first costs nothing on the
+	// happy path and means the diagnosis path never depends on the apply it
+	// might need to diagnose.
+	l, err := api.Listen(paths.Socket)
+	if err != nil {
+		return err
+	}
+	// The Handler must be set explicitly here: a bare http.Server{} has a nil
+	// Handler and falls back to http.DefaultServeMux, silently serving the
+	// wrong mux.
+	srv := &http.Server{Handler: api.NewServer(state, log)}
+	go func() { _ = srv.Serve(l) }()
+	defer srv.Close()
+
+	if _, err := applier.Apply(ctx); err != nil {
+		// A bad file at boot must not stop the daemon: it logs and keeps
+		// serving, so the operator can fix the file and have it picked up.
+		log.Error("apply inicial falhou", "erro", err)
+	}
+
+	watcher := &dockerevents.Watcher{
+		Restarter: dockerevents.CLIRestarter{},
+		Backoff:   dockerevents.Backoff{Min: time.Second, Max: 30 * time.Second},
+		Log:       log,
+	}
+	go watchEventsWithRetry(ctx, watcher, log, dockerevents.Watch)
+
+	fsw, err := fsnotify.NewWatcher()
+	if err != nil {
+		return err
+	}
+	defer fsw.Close()
+	if err := fsw.Add(paths.EtcDir); err != nil {
+		return err
+	}
+
+	var timer *time.Timer
+	for {
+		select {
+		case <-ctx.Done():
+			log.Info("encerrando")
+			return nil
+		case ev := <-fsw.Events:
+			base := filepath.Base(ev.Name)
+			if base != "compose.yml" && base != "compose.dev.yml" &&
+				base != "homelab.yml" && base != "secrets.yml" {
+				continue
+			}
+			if timer != nil {
+				timer.Stop()
+			}
+			timer = time.AfterFunc(debounce, func() {
+				// A panic in one apply cycle must not take down the daemon: the
+				// event watcher (and with it the unhealthy restart) and the API
+				// server live in this same process. Same policy as the failed
+				// boot apply — log loudly, keep serving.
+				defer func() {
+					if r := recover(); r != nil {
+						log.Error("panico no ciclo de apply, daemon segue no ar",
+							"panico", r, "stack", string(debug.Stack()))
+					}
+				}()
+				// The identity is reloaded on every fired event, not cached at
+				// boot: an operator who flips auto_apply in homelab.yml must see
+				// it take effect on the next file change, not have to restart
+				// the daemon to turn the automatism off.
+				if shouldSkipAutoApply(log, config.LoadIdentity) {
+					return
+				}
+				if _, err := applier.Apply(ctx); err != nil {
+					log.Error("apply falhou, a configuracao anterior segue rodando", "erro", err)
+					return
+				}
+				log.Info("apply concluido")
+			})
+		case err := <-fsw.Errors:
+			log.Error("watcher de arquivo", "erro", err)
+		}
+	}
+}
+
+// watchFn matches dockerevents.Watch's signature. A seam so
+// watchEventsWithRetry can be tested without a real `docker events`
+// subprocess.
+type watchFn func(context.Context, *dockerevents.Watcher) error
+
+// watchEventsWithRetry keeps the Docker event stream open for the lifetime of
+// the daemon. A single call to watch (normally dockerevents.Watch) is only
+// one attempt: anything that ends the stream — a scanner error (ErrTooLong,
+// dockerd restarting mid-read), or `docker events` exiting on its own with
+// status 0, which is just as fatal here as a scanner error since nothing
+// else reads the stream — must be retried, or the unhealthy-restart path
+// (the entire reason this package exists) stays silently off for the rest of
+// the process's life while the daemon, the API and `docker compose` all keep
+// looking healthy. Only ctx being done ends this loop for good.
+func watchEventsWithRetry(ctx context.Context, w *dockerevents.Watcher, log *slog.Logger, watch watchFn) {
+	for attempt := 0; ; attempt++ {
+		err := watch(ctx, w)
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			log.Error("stream de eventos do docker parou, tentando reconectar",
+				"tentativa", attempt+1, "erro", err)
+		} else {
+			// docker events exited cleanly (status 0). No caller keeps reading
+			// after that either, so treat it exactly like an error: retry.
+			log.Warn("stream de eventos do docker encerrou sozinho sem erro, tentando reconectar",
+				"tentativa", attempt+1)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(w.Backoff.After(attempt)):
+		}
+	}
+}
+
+// shouldSkipAutoApply reports whether a file-triggered apply must be skipped
+// because homelab.yml has auto_apply: false. It logs at INFO when it does,
+// so a change that was seen and deliberately ignored looks different in the
+// journal from a change nothing noticed at all.
+//
+// It fails open — returns false, meaning "do not skip" — when the identity
+// file cannot be loaded at all: this function has no good way to decide what
+// auto_apply should mean for a homelab.yml that will not even parse, and
+// silently swallowing the file change here would hide the problem in a
+// different way than the one this function exists to fix. Applier.Apply
+// reloads the identity itself right after and reports that same error
+// through its normal, visible path instead.
+func shouldSkipAutoApply(log *slog.Logger, loadIdentity func(string) (*config.Identity, error)) bool {
+	id, err := loadIdentity(paths.IdentityFile)
+	if err != nil {
+		return false
+	}
+	if id.AutoApply {
+		return false
+	}
+	log.Info("mudanca detectada mas auto_apply=false, ignorando: rode `homelabctl apply` para aplicar manualmente")
+	return true
+}

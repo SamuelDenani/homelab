@@ -1,0 +1,21 @@
+# Gerado por homelabd. Nao edite: suas mudancas serao sobrescritas.
+
+{
+	auto_https disable_redirects
+}
+
+:443 {
+	tls internal
+	respond "host desconhecido" 421
+}
+
+painel.denanis.lan {
+	tls internal
+	@fora not remote_ip 192.168.0.0/16 10.0.0.0/8
+	route {
+		request_header -X-Homelab-User
+		request_header -X-Homelab-Roles
+		respond @fora 403
+		reverse_proxy painel:8080
+	}
+}

@@ -6,7 +6,7 @@
 
 **Architecture:** Um binário Go único (`homelab`) que roda como daemon (`homelabd`) via systemd no host, com acesso ao socket do Docker. Ele nunca parseia YAML de Compose: executa `docker compose config --format json` e valida o resultado. A partir da config validada, gera um Caddyfile e aplica o estado com `docker compose up -d --wait`. O mesmo binário expõe subcomandos de CLI (`homelabctl`).
 
-**Tech Stack:** Go 1.24 · `gopkg.in/yaml.v3` · Docker Engine SDK (`github.com/docker/docker/client`) · Docker Compose v2 · Caddy 2 · zot · dnsmasq · Lima (VM Debian 13 arm64)
+**Tech Stack:** Go 1.24 · `gopkg.in/yaml.v3` · `github.com/fsnotify/fsnotify` · Docker e Docker Compose v2 por subprocesso (sem SDK) · Caddy 2 · zot · dnsmasq · Lima (VM Debian 13 arm64)
 
 **Spec:** `docs/superpowers/specs/2026-09-09-homelab-design.md`
 
@@ -23,6 +23,7 @@
 - **Nome de serviço reservado:** `portal`.
 - **Falha fechada:** qualquer erro de validação recusa o apply inteiro; a config anterior segue rodando.
 - **Idioma:** mensagens de erro e log voltadas ao usuário em português do Brasil. Identificadores e comentários de código em inglês.
+- **Sem SDK do Docker.** Toda conversa com o Docker e o Compose é por subprocesso (`docker ...`), que já era o padrão do resto do desenho. Dependências do módulo: apenas `gopkg.in/yaml.v3` e `github.com/fsnotify/fsnotify`.
 - **Todo teste que precisa de Docker leva a tag de build `integration`** e só roda com `go test -tags=integration`.
 
 ---
@@ -30,7 +31,7 @@
 ### Task 1: Esqueleto do repositório e a VM de desenvolvimento
 
 **Files:**
-- Create: `go.mod`, `Makefile`, `.gitignore` (já existe — modificar), `dev/lima-pihome.yaml`, `dev/setup-vm.sh`, `internal/paths/paths.go`
+- Create: `go.mod`, `Makefile`, `.gitignore` (já existe — modificar), `dev/lima-pios.yaml`, `dev/setup-vm.sh`, `internal/paths/paths.go`
 - Test: `internal/paths/paths_test.go`
 
 **Interfaces:**
@@ -163,10 +164,10 @@ Create `dev/setup-vm.sh`:
 # inteira, e --platform linux/amd64 roda em silencio via Rosetta.
 set -euo pipefail
 
-limactl start --name=pihome --vm-type=vz --cpus=4 --memory=1 --disk=16 \
+limactl start --name=pios --vm-type=vz --cpus=4 --memory=1 --disk=16 \
   --mount-type=virtiofs --tty=false template://debian-13
 
-limactl shell pihome -- sudo bash -euo pipefail <<'REMOTE'
+limactl shell pios -- sudo bash -euo pipefail <<'REMOTE'
 apt-get update
 apt-get install -y ca-certificates curl dnsmasq
 install -m 0755 -d /etc/apt/keyrings
@@ -195,9 +196,9 @@ chmod 0700 /run/homelab/secrets
 REMOTE
 
 echo "VM pronta. Verificacao de fidelidade:"
-limactl shell pihome -- free -m
-limactl shell pihome -- sh -c 'cat /sys/fs/cgroup/cgroup.controllers'
-limactl shell pihome -- docker run --rm --memory 128m alpine cat /sys/fs/cgroup/memory.max
+limactl shell pios -- free -m
+limactl shell pios -- sh -c 'cat /sys/fs/cgroup/cgroup.controllers'
+limactl shell pios -- docker run --rm --memory 128m alpine cat /sys/fs/cgroup/memory.max
 echo "O ultimo comando DEVE imprimir 134217728. Se imprimir 'max', o limite nao esta sendo aplicado."
 ```
 
@@ -1240,16 +1241,16 @@ var knownLabels = map[string]bool{
 // Managed is a service the homelab routes and shows. Services carrying no
 // homelab.* label at all are infrastructure and never appear here.
 type Managed struct {
-	Name        string
-	Exposure    Exposure
-	Auth        Auth
-	Roles       []string
-	Port        int
-	Title       string
-	Icon        string
-	Description string
-	Networks    []string
-	Reserved    bool // the reserved `portal` service
+	Name        string   `json:"name"`
+	Exposure    Exposure `json:"exposure"`
+	Auth        Auth     `json:"auth"`
+	Roles       []string `json:"roles"`
+	Port        int      `json:"port"`
+	Title       string   `json:"title"`
+	Icon        string   `json:"icon,omitempty"`
+	Description string   `json:"description,omitempty"`
+	Networks    []string `json:"networks"`
+	Reserved    bool     `json:"reserved"` // the reserved `portal` service
 }
 
 // Validate reports every problem it finds, not just the first, so one edit
@@ -1327,6 +1328,7 @@ func validateService(s Service, id *config.Identity, caddyNets []string, devMode
 	case ExposureInternal, ExposurePrivate:
 		m.Exposure = e
 	case ExposurePublic:
+		m.Exposure = e // sem isto a checagem composta com auth: none vira codigo morto
 		fail("%s: `public` ainda nao e suportado. Falta dominio publico, tunel ou port forward, certificado real e rate limiting", labelExposure)
 	case "":
 		fail("%s e obrigatoria", labelExposure)
@@ -1663,7 +1665,7 @@ Expected: cinco arquivos em `testdata/golden/`. Leia o `auth-session` e confirme
 
 Run:
 ```bash
-limactl shell pihome -- docker run --rm \
+limactl shell pios -- docker run --rm \
   -v "$PWD/internal/caddy/testdata/golden:/g:ro" \
   caddy:2-alpine caddy validate --config /g/auth-session.caddyfile --adapter caddyfile
 ```
@@ -1674,7 +1676,7 @@ Expected: `Valid configuration`. Se o Caddy reclamar de ordem de diretiva ou de 
 Run:
 ```bash
 for f in auth-none portal marco-1 internal; do
-  limactl shell pihome -- docker run --rm \
+  limactl shell pios -- docker run --rm \
     -v "$PWD/internal/caddy/testdata/golden:/g:ro" \
     caddy:2-alpine caddy validate --config /g/$f.caddyfile --adapter caddyfile
 done
@@ -1914,6 +1916,12 @@ type Applier struct {
 	Runner             Runner
 	WriteFile          func(name string, data []byte, perm os.FileMode) error
 
+	// SecretsDir is where secrets are materialized. It is a field, not the
+	// paths constant, because Materialize deletes anything in that directory
+	// that the config does not ask for: a test pointed at the real
+	// /run/homelab/secrets would destroy live secrets.
+	SecretsDir string
+
 	// seams for testing
 	resolve  func(context.Context, []string) (*compose.Config, error)
 	identity func(string) (*config.Identity, error)
@@ -1927,6 +1935,7 @@ func New(files []string, devMode, includeForwardAuth bool, runner Runner) *Appli
 		IncludeForwardAuth: includeForwardAuth,
 		PortalUpstream:     "portal:8080",
 		Runner:             runner,
+		SecretsDir:         paths.SecretsDir,
 		WriteFile:          os.WriteFile,
 		resolve:            compose.Resolve,
 		identity:           config.LoadIdentity,
@@ -1967,15 +1976,19 @@ func (a *Applier) Apply(ctx context.Context) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Materialize before validating: Compose needs the files to exist to
-	// resolve `secrets:` sources, and materialization itself catches a secret
-	// referenced by compose.yml but missing from secrets.yml.
-	if err := secrets.Materialize(paths.SecretsDir, cfg.Secrets); err != nil {
+	res, err := a.validateResolved(id, cfg)
+	if err != nil {
 		return nil, err
 	}
 
-	res, err := a.Validate(ctx)
-	if err != nil {
+	// Materialize only after validation passed. An earlier draft did it first,
+	// arguing Compose needed the files to resolve `secrets:` sources — measured
+	// and false: `docker compose config` resolves them fine while the files are
+	// missing, and only `docker compose up` needs them. Doing it first meant a
+	// compose.yml with an unrelated label error would still write and DELETE
+	// real files under SecretsDir, which in production is the directory mounted
+	// into running containers — while the error said "nada foi alterado".
+	if err := secrets.Materialize(a.SecretsDir, cfg.Secrets); err != nil {
 		return nil, err
 	}
 	if err := a.WriteFile(paths.CaddyFile, []byte(res.Caddyfile), 0o644); err != nil {
@@ -2197,7 +2210,7 @@ func TestInvalidGeneratedCaddyfileIsNotInstalled(t *testing.T) {
 
 - [ ] **Step 6: Rodar os dois conjuntos**
 
-Run: `go test ./internal/apply/ && limactl shell pihome -- sh -c 'go test -tags=integration ./internal/apply/'`
+Run: `go test ./internal/apply/ && limactl shell pios -- sh -c 'go test -tags=integration ./internal/apply/'`
 Expected: PASS nos dois.
 
 - [ ] **Step 7: Commit**
@@ -2440,11 +2453,9 @@ func (m *MemoryTracker) Peak(service string) uint64 {
 Run: `go test ./internal/dockerevents/ -v`
 Expected: PASS
 
-- [ ] **Step 5: Escrever o adaptador do SDK do Docker**
+- [ ] **Step 5: Escrever o adaptador de CLI do Docker**
 
-```bash
-go get github.com/docker/docker/client
-```
+Sem SDK. O `homelabd` já fala com o Docker por subprocesso em todo lugar (`docker compose config`, `docker compose up`, `caddy validate`, `regctl`); um cliente tipado seria a única exceção, custaria ~15 módulos transitivos e engordaria o binário estático que vai rodar num box de 1GB. O `docker events --format '{{json .}}'` é um stream de JSON por linha, que é exatamente o que o watcher precisa.
 
 Create `internal/dockerevents/docker.go`:
 
@@ -2452,70 +2463,87 @@ Create `internal/dockerevents/docker.go`:
 package dockerevents
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
+	"fmt"
 	"log/slog"
-
-	"github.com/docker/docker/api/types/events"
-	"github.com/docker/docker/api/types/filters"
-	"github.com/docker/docker/client"
+	"os/exec"
 
 	"homelab/internal/paths"
 )
 
-type DockerRestarter struct{ Cli *client.Client }
+// CLIRestarter restarts through the docker CLI. The whole control plane talks
+// to Docker by subprocess; a typed client would be the only exception.
+type CLIRestarter struct{}
 
-func (d DockerRestarter) Restart(ctx context.Context, id string) error {
-	return d.Cli.ContainerRestart(ctx, id, containerStopOptions())
+func (CLIRestarter) Restart(ctx context.Context, containerID string) error {
+	cmd := exec.CommandContext(ctx, "docker", "restart", containerID)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("docker restart %s: %w\n%s", containerID, err, out)
+	}
+	return nil
+}
+
+// event mirrors the shape of `docker events --format '{{json .}}'`.
+type event struct {
+	Action string `json:"Action"`
+	Actor  struct {
+		ID         string            `json:"ID"`
+		Attributes map[string]string `json:"Attributes"`
+	} `json:"Actor"`
 }
 
 // Watch blocks until ctx is cancelled, feeding health_status events to w.
-func Watch(ctx context.Context, cli *client.Client, w *Watcher, log *slog.Logger) error {
-	f := filters.NewArgs()
-	f.Add("type", "container")
-	f.Add("event", "health_status")
-	f.Add("label", "com.docker.compose.project="+paths.ComposeProject)
+func Watch(ctx context.Context, w *Watcher, log *slog.Logger) error {
+	cmd := exec.CommandContext(ctx, "docker", "events",
+		"--format", "{{json .}}",
+		"--filter", "type=container",
+		"--filter", "event=health_status",
+		"--filter", "label=com.docker.compose.project="+paths.ComposeProject,
+	)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("iniciando `docker events`: %w", err)
+	}
+	defer func() { _ = cmd.Process.Kill() }()
 
-	msgs, errs := cli.Events(ctx, events.ListOptions{Filters: f})
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case err := <-errs:
-			return err
-		case msg := <-msgs:
-			service := msg.Actor.Attributes["com.docker.compose.service"]
-			switch msg.Action {
-			case "health_status: unhealthy":
-				if err := w.OnUnhealthy(ctx, msg.Actor.ID, service); err != nil {
-					log.Error("falha ao reiniciar", "servico", service, "erro", err)
-				}
-			case "health_status: healthy":
-				w.ResetAttempts(service)
+	scanner := bufio.NewScanner(stdout)
+	for scanner.Scan() {
+		var ev event
+		if err := json.Unmarshal(scanner.Bytes(), &ev); err != nil {
+			log.Warn("evento do Docker ilegivel", "linha", scanner.Text())
+			continue
+		}
+		service := ev.Actor.Attributes["com.docker.compose.service"]
+		switch ev.Action {
+		case "health_status: unhealthy":
+			if err := w.OnUnhealthy(ctx, ev.Actor.ID, service); err != nil {
+				log.Error("falha ao reiniciar", "servico", service, "erro", err)
 			}
+		case "health_status: healthy":
+			w.ResetAttempts(service)
 		}
 	}
+	if err := scanner.Err(); err != nil && ctx.Err() == nil {
+		return fmt.Errorf("lendo o stream de eventos: %w", err)
+	}
+	return ctx.Err()
 }
-```
-
-Add `internal/dockerevents/stopopts.go`:
-
-```go
-package dockerevents
-
-import "github.com/docker/docker/api/types/container"
-
-func containerStopOptions() container.StopOptions { return container.StopOptions{} }
 ```
 
 - [ ] **Step 6: Verificar que compila e que os testes seguem passando**
 
-Run: `go build ./... && go test ./...`
-Expected: sem erro. Se o SDK reclamar de assinatura (`events.ListOptions`, `msg.Action`), consulte `go doc github.com/docker/docker/api/types/events` na versão baixada e ajuste — a API do SDK mudou entre versões maiores.
+Run: `go build ./... && go test ./internal/dockerevents/ -v`
+Expected: PASS. Os testes unitários do `Watcher`, do `Backoff` e do `MemoryTracker` são lógica pura e não tocam o Docker — o adaptador só é exercitado no end-to-end da Task 13.
 
 - [ ] **Step 7: Commit**
 
 ```bash
-git add internal/dockerevents go.mod go.sum
+git add internal/dockerevents
 git commit -m "feat: restart de unhealthy com backoff e rastreio de pico de memoria"
 ```
 
@@ -2533,7 +2561,7 @@ git commit -m "feat: restart de unhealthy com backoff e rastreio de pico de memo
   - `type State interface { Services() []compose.Managed; Status(name string) (Status, error); Logs(ctx context.Context, name string, tail int, follow bool) (io.ReadCloser, error); Restart(ctx, name string) error; Redeploy(ctx, name string) error }`
   - `type Status struct { Name, State, Health string; MemoryPeak uint64; MemoryLimit uint64 }`
   - `func NewServer(state State, log *slog.Logger) http.Handler`
-  - `func Listen(socketPath string, h http.Handler) (net.Listener, error)` — cria o socket com modo `0660`
+  - `func Listen(socketPath string) (net.Listener, error)` — cria o socket com modo `0660`. **Nao** recebe handler: quem serve e o chamador, com `http.Server{Handler: ...}`
 
 - [ ] **Step 1: Escrever os testes que falham**
 
@@ -2787,7 +2815,9 @@ func writeErr(w http.ResponseWriter, err error) {
 }
 
 // Listen creates the unix socket, replacing a stale one from a previous run.
-func Listen(socketPath string, h http.Handler) (net.Listener, error) {
+// It does not serve: the caller owns the http.Server, so the handler is set
+// there. Taking a handler here and ignoring it would be a trap.
+func Listen(socketPath string) (net.Listener, error) {
 	if err := os.Remove(socketPath); err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
@@ -3247,7 +3277,7 @@ func runStatus() error {
 	}
 	defer resp.Body.Close()
 	var services []struct {
-		Name string `json:"Name"`
+		Name string `json:"name"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&services); err != nil {
 		return err
@@ -3327,7 +3357,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/docker/docker/client"
 	"github.com/fsnotify/fsnotify"
 
 	"homelab/internal/api"
@@ -3342,12 +3371,6 @@ func runDaemon(dev bool) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
-	if err != nil {
-		return err
-	}
-	defer cli.Close()
-
 	applier := newApplier(dev)
 
 	if _, err := applier.Apply(ctx); err != nil {
@@ -3357,22 +3380,24 @@ func runDaemon(dev bool) error {
 	}
 
 	watcher := &dockerevents.Watcher{
-		Restarter: dockerevents.DockerRestarter{Cli: cli},
+		Restarter: dockerevents.CLIRestarter{},
 		Backoff:   dockerevents.Backoff{Min: time.Second, Max: 30 * time.Second},
 		Log:       log,
 	}
 	go func() {
-		if err := dockerevents.Watch(ctx, cli, watcher, log); err != nil && ctx.Err() == nil {
+		if err := dockerevents.Watch(ctx, watcher, log); err != nil && ctx.Err() == nil {
 			log.Error("stream de eventos encerrou", "erro", err)
 		}
 	}()
 
-	state := newDockerState(cli, applier, log)
-	l, err := api.Listen(paths.Socket, api.NewServer(state, log))
+	state := newDockerState(applier, log)
+	l, err := api.Listen(paths.Socket)
 	if err != nil {
 		return err
 	}
-	srv := &http.Server{}
+	// O Handler tem que ser setado aqui: um http.Server{} vazio tem Handler nil
+	// e cai no http.DefaultServeMux, servindo o mux errado em silencio.
+	srv := &http.Server{Handler: api.NewServer(state, log)}
 	go func() { _ = srv.Serve(l) }()
 	defer srv.Close()
 
@@ -3416,10 +3441,6 @@ func runDaemon(dev bool) error {
 
 - [ ] **Step 7: Implementar o `State` do daemon**
 
-```bash
-go get github.com/fsnotify/fsnotify
-```
-
 Create `cmd/homelab/state.go`:
 
 ```go
@@ -3427,14 +3448,12 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
+	"os/exec"
 	"strconv"
-
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/filters"
-	"github.com/docker/docker/client"
-	"github.com/docker/docker/pkg/stdcopy"
+	"strings"
 
 	"homelab/internal/api"
 	"homelab/internal/apply"
@@ -3443,88 +3462,95 @@ import (
 )
 
 type dockerState struct {
-	cli     *client.Client
 	applier *apply.Applier
 	log     *slog.Logger
 }
 
-func newDockerState(cli *client.Client, a *apply.Applier, log *slog.Logger) *dockerState {
-	return &dockerState{cli: cli, applier: a, log: log}
+func newDockerState(a *apply.Applier, log *slog.Logger) *dockerState {
+	return &dockerState{applier: a, log: log}
 }
 
 func (d *dockerState) Services() []compose.Managed {
 	res, err := d.applier.Validate(context.Background())
 	if err != nil {
+		d.log.Error("nao consegui resolver a config para listar servicos", "erro", err)
 		return nil
 	}
 	return res.Managed
 }
 
-func (d *dockerState) find(ctx context.Context, name string) (container.Summary, error) {
-	f := filters.NewArgs()
-	f.Add("label", "com.docker.compose.project="+paths.ComposeProject)
-	f.Add("label", "com.docker.compose.service="+name)
-	list, err := d.cli.ContainerList(ctx, container.ListOptions{All: true, Filters: f})
+// find returns the container id Compose created for a service, or ErrNotFound.
+func (d *dockerState) find(ctx context.Context, name string) (string, error) {
+	out, err := exec.CommandContext(ctx, "docker", "ps", "-a", "-q",
+		"--filter", "label=com.docker.compose.project="+paths.ComposeProject,
+		"--filter", "label=com.docker.compose.service="+name,
+	).Output()
 	if err != nil {
-		return container.Summary{}, err
+		return "", fmt.Errorf("docker ps: %w", err)
 	}
-	if len(list) == 0 {
-		return container.Summary{}, api.ErrNotFound
+	id := strings.TrimSpace(string(out))
+	if id == "" {
+		return "", api.ErrNotFound
 	}
-	return list[0], nil
+	if i := strings.IndexByte(id, '\n'); i >= 0 {
+		id = id[:i]
+	}
+	return id, nil
 }
 
 func (d *dockerState) Status(name string) (api.Status, error) {
 	ctx := context.Background()
-	c, err := d.find(ctx, name)
+	id, err := d.find(ctx, name)
 	if err != nil {
 		return api.Status{}, err
 	}
-	insp, err := d.cli.ContainerInspect(ctx, c.ID)
+	const format = "{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}|{{.HostConfig.Memory}}"
+	out, err := exec.CommandContext(ctx, "docker", "inspect", id, "--format", format).Output()
 	if err != nil {
-		return api.Status{}, err
+		return api.Status{}, fmt.Errorf("docker inspect %s: %w", name, err)
 	}
-	st := api.Status{Name: name, State: insp.State.Status}
-	if insp.State.Health != nil {
-		st.Health = insp.State.Health.Status
+	parts := strings.SplitN(strings.TrimSpace(string(out)), "|", 3)
+	if len(parts) != 3 {
+		return api.Status{}, fmt.Errorf("saida inesperada de docker inspect: %q", out)
 	}
-	st.MemoryLimit = uint64(insp.HostConfig.Memory)
-	return st, nil
+	limit, _ := strconv.ParseUint(parts[2], 10, 64)
+	return api.Status{Name: name, State: parts[0], Health: parts[1], MemoryLimit: limit}, nil
 }
 
-// Logs demultiplexes the Docker stream: without a TTY, stdout and stderr come
-// interleaved behind an 8-byte frame header, so the raw stream is unreadable.
+// Logs streams through the docker CLI, which already demultiplexes stdout and
+// stderr — the Engine API would deliver them interleaved behind an 8-byte
+// frame header, needing stdcopy to be readable.
 func (d *dockerState) Logs(ctx context.Context, name string, tail int, follow bool) (io.ReadCloser, error) {
-	c, err := d.find(ctx, name)
+	id, err := d.find(ctx, name)
 	if err != nil {
 		return nil, err
 	}
-	tailArg := "all"
-	if tail > 0 {
-		tailArg = strconv.Itoa(tail)
+	args := []string{"logs", "--tail", strconv.Itoa(tail)}
+	if follow {
+		args = append(args, "--follow")
 	}
-	rc, err := d.cli.ContainerLogs(ctx, c.ID, container.LogsOptions{
-		ShowStdout: true, ShowStderr: true, Follow: follow,
-		Tail: tailArg, Timestamps: false,
-	})
-	if err != nil {
-		return nil, err
-	}
+	args = append(args, id)
+
+	cmd := exec.CommandContext(ctx, "docker", args...)
 	pr, pw := io.Pipe()
-	go func() {
-		_, err := stdcopy.StdCopy(pw, pw, rc)
-		rc.Close()
-		pw.CloseWithError(err)
-	}()
+	cmd.Stdout, cmd.Stderr = pw, pw
+	if err := cmd.Start(); err != nil {
+		pw.Close()
+		return nil, fmt.Errorf("docker logs %s: %w", name, err)
+	}
+	go func() { pw.CloseWithError(cmd.Wait()) }()
 	return pr, nil
 }
 
 func (d *dockerState) Restart(ctx context.Context, name string) error {
-	c, err := d.find(ctx, name)
+	id, err := d.find(ctx, name)
 	if err != nil {
 		return err
 	}
-	return d.cli.ContainerRestart(ctx, c.ID, container.StopOptions{})
+	if out, err := exec.CommandContext(ctx, "docker", "restart", id).CombinedOutput(); err != nil {
+		return fmt.Errorf("docker restart %s: %w\n%s", name, err, out)
+	}
+	return nil
 }
 
 func (d *dockerState) Redeploy(ctx context.Context, name string) error {
@@ -3614,7 +3640,7 @@ version: 1
 homelab:
   domain: denanis.lan
   registry: registry.denanis.lan
-  lan_cidrs: [192.168.0.0/16, 10.0.0.0/8, 127.0.0.0/8]
+  lan_cidrs: [192.168.0.0/16, 10.0.0.0/8, 127.0.0.0/8, ::1/128]
   auto_apply: true
 
 roles:
@@ -3689,6 +3715,11 @@ address=/denanis.lan/192.168.1.50
 # Nunca anuncie um resolver publico como secundario: clientes nao fazem failover
 # ordenado, e metade das consultas a portal.denanis.lan iria para o publico e
 # voltaria NXDOMAIN.
+#
+# SO registro A, nunca AAAA. A allowlist de IP do Caddy e de CIDRs IPv4 —
+# verificado que uma requisicao de [::1] toma 403. Sem AAAA o cliente resolve
+# para o IPv4 do host e conecta por IPv4, e a allowlist basta. Adicionar um AAAA
+# sem estender lan_cidrs faria todo cliente IPv6 tomar 403 em silencio.
 ```
 
 - [ ] **Step 2: Escrever o teste end-to-end**
@@ -3742,6 +3773,14 @@ code=$(curl -sk -o /dev/null -w '%{http_code}' -H 'Host: zot.denanis.lan' \
   -H 'X-Forwarded-For: 203.0.113.1' https://127.0.0.1/v2/)
 echo "  (nota: X-Forwarded-For nao muda remote_ip; este passo confirma que a allowlist usa o IP real, entao 200 aqui e o esperado: $code)"
 
+echo "8b. IPv6 nao contorna nem quebra a allowlist"
+# A allowlist e de CIDRs IPv4. A protecao so vale porque o dnsmasq publica apenas
+# A, forcando os clientes a IPv4. Estes dois passos travam essa restricao em teste
+# em vez de deixa-la como algo a lembrar.
+getent ahostsv6 zot.denanis.lan >/dev/null 2>&1 && fail "dnsmasq esta devolvendo AAAA: todo cliente IPv6 tomaria 403"
+code=$(curl -sk -o /dev/null -w '%{http_code}' -H 'Host: zot.denanis.lan' 'https://[::1]/v2/' 2>/dev/null || echo 000)
+[ "$code" = "403" ] || [ "$code" = "000" ] || fail "requisicao IPv6 devolveu $code, esperava 403 ou falha de conexao"
+
 echo "9. o socket do homelabd responde"
 curl -s --unix-socket /run/homelab/homelabd.sock http://homelabd/services | grep -q zot || fail "API nao listou o zot"
 
@@ -3758,12 +3797,12 @@ echo "TODOS OS PASSOS PASSARAM"
 Run:
 ```bash
 make build
-limactl copy bin/homelab pihome:/tmp/homelab
+limactl copy bin/homelab pios:/tmp/homelab
 limactl copy deploy/compose.yml deploy/compose.dev.yml deploy/homelab.yml \
-  deploy/zot-config.json pihome:/tmp/
-limactl copy deploy/homelabd.service pihome:/tmp/
-limactl copy test/e2e_test.sh pihome:/tmp/
-limactl shell pihome -- sudo bash -euo pipefail -c '
+  deploy/zot-config.json pios:/tmp/
+limactl copy deploy/homelabd.service pios:/tmp/
+limactl copy test/e2e_test.sh pios:/tmp/
+limactl shell pios -- sudo bash -euo pipefail -c '
   install -m 0755 /tmp/homelab /usr/local/bin/homelab
   install -m 0644 /tmp/compose.yml /tmp/compose.dev.yml /tmp/homelab.yml /tmp/zot-config.json /etc/homelab/
   install -m 0644 /tmp/homelabd.service /etc/systemd/system/
@@ -3778,9 +3817,9 @@ Expected: sem erro.
 
 Run:
 ```bash
-limactl copy deploy/secrets.example.yml pihome:/tmp/
-limactl copy deploy/dnsmasq-homelab.conf pihome:/tmp/
-limactl shell pihome -- sudo bash -euo pipefail -c '
+limactl copy deploy/secrets.example.yml pios:/tmp/
+limactl copy deploy/dnsmasq-homelab.conf pios:/tmp/
+limactl shell pios -- sudo bash -euo pipefail -c '
   install -m 0600 /tmp/secrets.example.yml /etc/homelab/secrets.yml
   IP=$(ip -4 -o addr show scope global | head -1 | awk "{print \$4}" | cut -d/ -f1)
   sed "s/192.168.1.50/$IP/" /tmp/dnsmasq-homelab.conf > /etc/dnsmasq.d/homelab.conf
@@ -3792,17 +3831,17 @@ Expected: imprime o IP da VM.
 
 - [ ] **Step 5: Rodar o teste end-to-end**
 
-Run: `limactl shell pihome -- sudo bash /tmp/e2e_test.sh`
+Run: `limactl shell pios -- sudo bash /tmp/e2e_test.sh`
 Expected: `TODOS OS PASSOS PASSARAM`. Se o passo 3 falhar, a falha fechada da validação está quebrada e é o bug mais grave possível aqui — pare e conserte antes de seguir.
 
 - [ ] **Step 6: Subir o daemon e verificar o auto_apply**
 
 Run:
 ```bash
-limactl shell pihome -- sudo systemctl enable --now homelabd
-limactl shell pihome -- sudo sh -c 'sed -i "s/Registry/Registry OCI/" /etc/homelab/compose.yml'
+limactl shell pios -- sudo systemctl enable --now homelabd
+limactl shell pios -- sudo sh -c 'sed -i "s/Registry/Registry OCI/" /etc/homelab/compose.yml'
 sleep 5
-limactl shell pihome -- sudo journalctl -u homelabd -n 20 --no-pager
+limactl shell pios -- sudo journalctl -u homelabd -n 20 --no-pager
 ```
 Expected: o log mostra `apply concluido` uns dois segundos depois da edição, sem nenhum comando manual.
 
@@ -3810,9 +3849,9 @@ Expected: o log mostra `apply concluido` uns dois segundos depois da edição, s
 
 Run:
 ```bash
-limactl shell pihome -- free -m
-limactl shell pihome -- ps -o rss=,comm= -C dockerd,containerd,homelab
-limactl shell pihome -- docker stats --no-stream --format 'table {{.Name}}\t{{.MemUsage}}'
+limactl shell pios -- free -m
+limactl shell pios -- ps -o rss=,comm= -C dockerd,containerd,homelab
+limactl shell pios -- docker stats --no-stream --format 'table {{.Name}}\t{{.MemUsage}}'
 ```
 Expected: anote os valores. Compare com a tabela do §3 do spec e **atualize o spec** se divergirem — este é o primeiro dado medido do projeto, ainda que numa VM.
 

@@ -1,0 +1,55 @@
+# Overlay de desenvolvimento. NUNCA aplicado no Pi: `build:` e recusado fora do
+# modo dev, porque o cartao SD faz um build levar dezenas de minutos.
+#
+# Tambem serve para publicar a porta do zot direto no host quando algo local
+# (ex.: o passo de ida-e-volta de imagem do test/e2e_test.sh) precisa falar
+# com o registry sem passar pelo Caddy/TLS.
+services:
+  zot:
+    ports: ["5000:5000"]
+
+  # Canario de saude, so no overlay de dev. Existe para o end-to-end exercitar o
+  # OnUnhealthy do homelabd, que e codigo NOSSO e a unica razao de o Watch manter
+  # um stream de eventos aberto. Nem o caddy nem o zot declaram healthcheck, entao
+  # sem este servico esse caminho nao teria cobertura nenhuma.
+  #
+  # O comando recria /tmp/ok a cada start, e o healthcheck so olha se ele existe:
+  # apagar o arquivo torna o container unhealthy, o homelabd reinicia, o start
+  # recria o arquivo, e ele volta a ficar healthy. Sem labels homelab.*, entao e
+  # infraestrutura e nao ganha rota.
+  canary:
+    image: alpine:latest
+    restart: always
+    command: sh -c "touch /tmp/ok; sleep 3600"
+    mem_limit: 16m
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/ok"]
+      interval: 3s
+      timeout: 2s
+      retries: 1
+
+  # Sonda de roteamento, so no overlay de dev. Correcao da revisao final de
+  # branch: zot passou a homelab.exposure: internal (deploy/compose.yml, ver
+  # comentario la) porque um registry OCI nao e somente-leitura e por isso
+  # nao atende as duas condicoes do 6.5 para auth: none. Isso significa que o
+  # compose.yml de PRODUCAO nao tem mais nenhum servico roteado pelo Caddy em
+  # Marco 1 -- e sem um, o e2e perderia toda capacidade de provar, contra um
+  # Caddy de verdade (nao so contra o texto gerado, que os golden files de
+  # internal/caddy ja cobrem), que o bloco de site funciona: allowlist de
+  # IP, tls internal, descarte de X-Homelab-* do cliente. Esta sonda existe
+  # leva as labels homelab.* que o zot perdeu, na mesma rede que o caddy
+  # (net_registry, ja declarada em compose.yml).
+  probe:
+    # busybox, nao alpine: o busybox do alpine:latest nao traz o applet httpd
+    # ("sh: httpd: not found", e o container entra em laco de restart). Medido.
+    # O -f mantem em primeiro plano, entao o container nao precisa de sleep.
+    image: busybox:latest
+    restart: always
+    command: sh -c "mkdir -p /www && echo ok > /www/index.html && httpd -f -p 8080 -h /www"
+    networks: [net_registry]
+    mem_limit: 16m
+    labels:
+      homelab.exposure: private
+      homelab.auth: none
+      homelab.port: "8080"
+      homelab.title: Sonda de roteamento (so dev)
