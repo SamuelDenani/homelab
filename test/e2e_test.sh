@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Verificacao end-to-end na VM (ou no Pi). Roda de dentro da maquina alvo,
 # como root, depois que os artefatos de deploy/ ja foram instalados em
-# /etc/homelab e /etc/systemd/system (ver o topo do relatorio da Task 13
-# para os comandos exatos de instalacao).
+# /etc/homelab e /etc/systemd/system (ver deploy/README.md para o
+# procedimento completo de instalacao).
 #
 # Este script e auto-contido de proposito: ele mesmo sobe o homelabd (nao
 # depende de um humano ter rodado `systemctl enable --now homelabd` antes,
@@ -66,7 +66,7 @@ mode=$(stat -c '%a' /run/homelab)
 [ "$mode" = "750" ] || fail "/run/homelab ficou com modo $mode (queria 750) depois do homelabd subir em cima de um /run/homelab que ja existia com $premode. RuntimeDirectoryMode nao corrigiu um diretorio pre-existente -- exatamente o risco que este passo existe para pegar."
 echo "  /run/homelab = 0750, confirmado (mesmo tendo nascido $premode antes do systemd gerenciar)"
 
-wait_for 180 "homelabd.sock aparecer (o apply inicial do daemon roda antes do socket subir)" test -S /run/homelab/homelabd.sock
+wait_for 60 "homelabd.sock aparecer" test -S /run/homelab/homelabd.sock
 echo "  homelabd rodando e servindo o socket"
 
 echo "3. validate aceita a config de deploy"
@@ -93,13 +93,26 @@ cp /tmp/compose.bak /etc/homelab/compose.yml
 # do mesmo projeto se sobrepondo por acidente.
 sleep 3
 
-echo "5. apply (CLI) reconcilia os containers"
-homelab apply || fail "apply falhou"
+echo "5. apply (CLI, com o overlay de dev) reconcilia os containers"
+# --dev, nao um `homelab apply` puro: zot passou a homelab.exposure: internal
+# (correcao do 6.5 -- registry OCI nao e somente-leitura, entao auth: none
+# violava a precondicao), e com isso o compose.yml de producao nao tem mais
+# NENHUM servico roteado pelo Caddy. O overlay de dev traz a sonda de
+# roteamento (deploy/compose.dev.yml) que os passos 6-9 usam para continuar
+# provando o roteamento/allowlist/TLS contra um Caddy de verdade. Isso nao
+# tira cobertura do caminho de producao: o boot do homelabd (passo 2, systemd
+# nao passa --dev) ja rodou um apply SEM overlay antes deste, entao
+# `homelab apply` puro ja foi exercitado. Nenhum arquivo muda entre aqui e o
+# passo 12, entao a sonda e o canario ficam de pe ate la sem disputa com o
+# proprio daemon (que so reaplica quando um arquivo muda).
+homelab --dev apply || fail "apply falhou"
 docker compose -p homelab ps --status running --format '{{.Service}}' | grep -q caddy || fail "caddy nao subiu"
 docker compose -p homelab ps --status running --format '{{.Service}}' | grep -q zot || fail "zot nao subiu"
 
-echo "6. o Caddyfile gerado e valido e tem o catch-all"
+echo "6. o Caddyfile gerado e valido; zot (internal) sem rota, a sonda de dev roteada"
 grep -q ':443 {' /etc/homelab/caddy/Caddyfile || fail "falta o bloco catch-all"
+grep -q 'probe.denanis.lan {' /etc/homelab/caddy/Caddyfile || fail "a sonda de roteamento do overlay de dev nao ganhou bloco de site"
+grep -q 'zot.denanis.lan {' /etc/homelab/caddy/Caddyfile && fail "zot e homelab.exposure: internal desde a correcao do 6.5 (registry OCI nao e somente-leitura) -- nao deveria ganhar bloco de site"
 grep -q 'request_header -X-Homelab-User' /etc/homelab/caddy/Caddyfile || fail "falta descartar header do cliente"
 grep -q 'forward_auth' /etc/homelab/caddy/Caddyfile && fail "Marco 1 nao pode emitir forward_auth"
 
@@ -117,19 +130,28 @@ code=${code:-000}
   fail "host desconhecido devolveu $code: quer falha de TLS (000) ou o catch-all (421), nunca resposta de backend"
 
 # SNI de nome conhecido, Host divergente: aqui o handshake completa e quem tem de
-# barrar e o bloco catch-all.
-code=$(curl -sk --resolve zot.denanis.lan:443:127.0.0.1 -o /dev/null \
-  -w '%{http_code}' -H 'Host: nao-existe.denanis.lan' https://zot.denanis.lan/ 2>/dev/null || true)
+# barrar e o bloco catch-all. Alvo trocado de zot.denanis.lan para
+# probe.denanis.lan: zot e internal agora e nao tem certificado nenhum emitido
+# para o proprio nome (tls internal so emite para nomes presentes na config).
+code=$(curl -sk --resolve probe.denanis.lan:443:127.0.0.1 -o /dev/null \
+  -w '%{http_code}' -H 'Host: nao-existe.denanis.lan' https://probe.denanis.lan/ 2>/dev/null || true)
 code=${code:-000}
 [ "$code" = "421" ] || fail "Host divergente com SNI conhecido devolveu $code, quer 421 do catch-all"
 
-echo "8. o registry responde pelo subdominio"
-# /v2/ neste build do zot devolve 200 com corpo VAZIO (e 405 para HEAD); quem tem
-# corpo garantido e o /v2/_catalog. A assercao original foi escrita contra o
-# comportamento do registry:2. E precisa de --resolve: sem SNI o handshake falha,
-# porque `tls internal` so emite certificado para os nomes da config.
-curl -sk --resolve zot.denanis.lan:443:127.0.0.1 https://zot.denanis.lan/v2/_catalog \
-  | grep -q '"repositories"' || fail "registry nao respondeu pelo subdominio"
+echo "8. zot (internal) alcancavel so dentro da rede do compose; a sonda de dev prova que o Caddy ainda roteia de verdade"
+# zot nao leva mais rota nenhuma (passo 6 ja confere isso no Caddyfile); aqui
+# confirmamos que exposure: internal significa "alcancavel por quem
+# compartilha rede", nao "servico fora do ar" -- o caddy esta em net_registry
+# junto com o zot (deploy/compose.yml).
+docker compose -p homelab exec -T caddy wget -qO- http://zot:5000/v2/_catalog \
+  | grep -q '"repositories"' || fail "zot nao respondeu dentro da rede do compose (net_registry, que o caddy compartilha)"
+# A sonda prova o outro lado: um servico private/auth:none continua sendo
+# proxied de verdade pelo subdominio, com o Caddy real (nao so o texto que os
+# golden files de internal/caddy verificam).
+code=$(curl -sk --resolve probe.denanis.lan:443:127.0.0.1 -o /tmp/e2e-probe-body \
+  -w '%{http_code}' https://probe.denanis.lan/ 2>/dev/null || true)
+[ "$code" = "200" ] || fail "sonda de roteamento (dev) devolveu $code por subdominio, quer 200"
+grep -q ok /tmp/e2e-probe-body || fail "corpo da sonda de roteamento nao veio dela mesma"
 
 echo "8b. IPv6: dnsmasq nunca publica AAAA, e a allowlist so abre ::1/128 (nao LAN IPv6 real)"
 # Duas metades da mesma decisao deliberada -- ver a nota grande em
@@ -177,15 +199,18 @@ else
 fi
 
 echo "9. X-Forwarded-For nao muda o remote_ip que a allowlist usa"
-code=$(curl -sk --resolve zot.denanis.lan:443:127.0.0.1 -o /dev/null -w '%{http_code}' \
-  -H 'X-Forwarded-For: 203.0.113.1' https://zot.denanis.lan/v2/_catalog 2>/dev/null || true)
+# Alvo trocado de zot.denanis.lan para probe.denanis.lan pelo mesmo motivo do
+# passo 7: zot e internal agora e nao tem bloco de site (logo, nao tem
+# allowlist nenhuma para este teste exercitar).
+code=$(curl -sk --resolve probe.denanis.lan:443:127.0.0.1 -o /dev/null -w '%{http_code}' \
+  -H 'X-Forwarded-For: 203.0.113.1' https://probe.denanis.lan/ 2>/dev/null || true)
 code=${code:-000}
 # 203.0.113.1 e TEST-NET-3, nunca esta em lan_cidrs. Se a allowlist confiasse
 # no header, isso daria 403; como o remote_ip real da conexao TCP e
 # 127.0.0.1 (que esta em lan_cidrs), o esperado e 200. Isto tem que ser uma
 # asercao de verdade, nao so uma nota impressa: e o unico jeito de o script
 # pegar uma regressao que passasse a confiar em X-Forwarded-For do cliente.
-[ "$code" = "200" ] || fail "codigo $code, queria 200 -- ou o registry parou de responder, ou (bem mais grave) a allowlist passou a confiar em X-Forwarded-For do cliente"
+[ "$code" = "200" ] || fail "codigo $code, queria 200 -- ou a sonda de roteamento parou de responder, ou (bem mais grave) a allowlist passou a confiar em X-Forwarded-For do cliente"
 
 echo "10. o socket do homelabd responde"
 curl -s --unix-socket /run/homelab/homelabd.sock http://homelabd/services | grep -q zot || fail "API nao listou o zot"
@@ -219,6 +244,27 @@ wait_for 45 "homelabd reiniciar o canario depois de ficar unhealthy" \
 wait_for 30 "canario voltar a healthy depois do restart" \
   sh -c "docker inspect homelab-canary-1 --format '{{.State.Health.Status}}' 2>/dev/null | grep -q healthy"
 echo "  o homelabd detectou unhealthy e reiniciou (StartedAt mudou)"
+
+echo '11b. o watcher RECONECTA: matar o docker events nao pode desligar o restart'
+# Este passo existe porque a versao anterior do daemon chamava dockerevents.Watch
+# uma unica vez: qualquer coisa que derrubasse o stream (apt upgrade docker-ce,
+# editar daemon.json, crash do dockerd) desligava PERMANENTEMENTE o restart de
+# unhealthy, e o sistema seguia parecendo saudavel -- o daemon nao saia, a API
+# respondia, o apply funcionava.
+#
+# A correcao (watchEventsWithRetry) tem tres testes unitarios verdes, mas nenhum
+# deles prova que o runDaemon a CHAMA -- verificado por mutacao: trocar a chamada
+# por um Watch unico nao quebra teste nenhum. Este passo e a unica coisa que
+# verifica a ligacao de verdade.
+pkill -f "docker events" || fail 'nao achei o subprocesso docker events: o watcher nao estava rodando'
+sleep 8   # folga para o backoff de reconexao
+pgrep -f "docker events" >/dev/null || fail "o watcher NAO reconectou: o restart de unhealthy morreu em silencio"
+
+antes=$(docker inspect homelab-canary-1 --format '{{.State.StartedAt}}')
+docker exec homelab-canary-1 rm -f /tmp/ok
+wait_for 45 "homelabd reiniciar o canario DEPOIS da reconexao" \
+  sh -c "[ \"\$(docker inspect homelab-canary-1 --format '{{.State.StartedAt}}')\" != \"$antes\" ]"
+echo "  o watcher reconectou e o restart de unhealthy continua funcionando"
 
 echo "12. auto_apply: editar compose.yml e o daemon aplica sozinho, sem comando manual"
 before=$(journalctl -u homelabd --no-pager -q | grep -c 'apply concluido' || true)
@@ -336,10 +382,12 @@ if [ "$daemon_json_touched" = 1 ]; then
   systemctl restart docker
   sleep 2
   # O restart do dockerd derruba a conexao 'docker events' que
-  # internal/dockerevents.Watch mantem aberta; nada no daemon.go atual
-  # reconecta esse stream sozinho (ver o relatorio desta task). Reinicia o
-  # homelabd para restabelecer o watcher e, de quebra, deixa /run/homelab
-  # limpo de novo para quem for inspecionar a VM depois deste teste.
+  # internal/dockerevents.Watch mantem aberta. cmd/homelab/daemon.go agora
+  # reconecta sozinho com backoff (watchEventsWithRetry), entao isto nao e
+  # mais estritamente necessario para restabelecer o watcher -- mas reinicia
+  # o homelabd de qualquer forma, o que e deterministico (nao depende de
+  # esperar o backoff assentar) e, de quebra, deixa /run/homelab limpo de
+  # novo para quem for inspecionar a VM depois deste teste.
   systemctl restart homelabd || fail "homelabd nao reiniciou depois do restart do docker (causado por este proprio passo 13)"
   wait_for 60 "homelabd.sock voltar depois do restart do docker" test -S /run/homelab/homelabd.sock
 fi

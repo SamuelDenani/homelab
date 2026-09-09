@@ -77,14 +77,16 @@ func TestApplyDoesNotTouchSecretsWhenValidationFails(t *testing.T) {
 	}
 }
 
-// TestApplyWritesCaddyfileBeforeComposeUp exercises the success path of
+// TestApplySuccessPathCallsWriteUpAndReload exercises the success path of
 // Apply end to end (Managed/Caddyfile content, WriteFile called, Up and
-// ReloadCaddy called). Despite its name it does not, by itself, prove any
-// relative order between WriteFile and Runner.Up/ReloadCaddy: fakeRunner.Up
-// and fakeRunner.ReloadCaddy only flip booleans, so this test would still
-// pass if Apply called Runner.Up before WriteFile. TestApplyOrdersWriteThenUpThenRenameThenReload
-// is the test that actually catches an inversion.
-func TestApplyWritesCaddyfileBeforeComposeUp(t *testing.T) {
+// ReloadCaddy called). It does NOT prove any relative order between
+// WriteFile and Runner.Up/ReloadCaddy — an earlier name for this test
+// ("...WritesCaddyfileBeforeComposeUp") claimed exactly that ordering, which
+// was false: fakeRunner.Up and fakeRunner.ReloadCaddy only flip booleans, so
+// this test would still pass if Apply called Runner.Up before WriteFile.
+// TestApplyOrdersWriteThenUpThenRenameThenReload is the test that actually
+// catches an inversion.
+func TestApplySuccessPathCallsWriteUpAndReload(t *testing.T) {
 	r := &fakeRunner{}
 	var order []string
 	a := &Applier{
@@ -161,9 +163,9 @@ func TestApplyPropagatesComposeFailure(t *testing.T) {
 // orderingRunner exists because fakeRunner cannot catch a swapped order
 // between writing the Caddyfile and starting containers: fakeRunner.Up and
 // fakeRunner.ReloadCaddy only flip booleans, so
-// TestApplyWritesCaddyfileBeforeComposeUp still passes even if Apply called
-// Runner.Up before WriteFile, as long as WriteFile ran at some point. This
-// runner records every call it receives into the same order slice the
+// TestApplySuccessPathCallsWriteUpAndReload still passes even if Apply
+// called Runner.Up before WriteFile, as long as WriteFile ran at some point.
+// This runner records every call it receives into the same order slice the
 // WriteFile stub writes into, so the relative order is actually observable.
 type orderingRunner struct {
 	record func(string)

@@ -332,6 +332,38 @@ func TestServicesCollidingOnlyByCaseAreRejected(t *testing.T) {
 	}
 }
 
+// TestAuthNoneStillValidatesCitedRoles closes the gap fixed in this round:
+// homelab.roles used to only be READ (let alone validated) when
+// auth=session, so a nonexistent role cited alongside auth: none passed
+// silently. The label is still not required with auth: none — this only
+// asserts that when it IS present, its content is checked like any other
+// service.
+func TestAuthNoneStillValidatesCitedRoles(t *testing.T) {
+	_, err := Validate(cfg(svc("s", map[string]string{
+		"homelab.exposure": "private", "homelab.auth": "none",
+		"homelab.roles": "fantasma", "homelab.port": "8080", "homelab.title": "S",
+	})), testIdentity(), false)
+	if err == nil || !strings.Contains(err.Error(), "fantasma") {
+		t.Fatalf("erro = %v, quer recusar a role inexistente mesmo com auth: none", err)
+	}
+}
+
+// TestPortalMustShareANetworkWithCaddy closes the other gap: caddy/generate.go
+// always routes a Reserved entry (the portal is never treated as
+// internal-only, unlike every other service), but the reserved-name branch
+// of validateService used to return before the sharesNetwork check — the
+// only routed service without the guard against a guaranteed 502.
+func TestPortalMustShareANetworkWithCaddy(t *testing.T) {
+	c := cfg(Service{
+		Name: "portal", Image: "img:1", Networks: []string{"outra"},
+		Labels: map[string]string{"homelab.port": "8080", "homelab.title": "Portal"},
+	})
+	_, err := Validate(c, testIdentity(), false)
+	if err == nil || !strings.Contains(err.Error(), "rede") {
+		t.Fatalf("erro = %v, quer reclamacao sobre rede compartilhada com o caddy", err)
+	}
+}
+
 func TestEmptyRolesMeansAnyAuthenticatedUser(t *testing.T) {
 	// Vazio e diferente de ausente de proposito: vazio significa "qualquer
 	// usuario autenticado", ausente e erro. Auth continua session, entao o

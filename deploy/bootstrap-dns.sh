@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Libera a porta 53/UDP para o dnsmasq e sobe o dnsmasq.
+# Instala o dnsmasq-homelab.conf com o IP real da maquina, libera a porta
+# 53/UDP para o dnsmasq e sobe o dnsmasq.
 #
 # No Debian 13 (e em qualquer Debian/Ubuntu com systemd-resolved ativo) a
 # porta 53 ja esta ocupada pelo stub listener do systemd-resolved
@@ -28,6 +29,33 @@ set -euo pipefail
 
 [ "$(id -u)" = 0 ] || { echo "rode como root" >&2; exit 1; }
 
+# --- 1. Instala dnsmasq-homelab.conf com o IP real -------------------------
+#
+# O arquivo versionado traz um IP de exemplo (192.168.1.50) de proposito --
+# nunca deve ser instalado literalmente. dnsmasq-homelab.conf precisa estar
+# no mesmo diretorio deste script (e assim que os comandos de instalacao em
+# deploy/README.md copiam os dois juntos), para o script funcionar tanto
+# rodado de um checkout do repositorio (deploy/) quanto de onde os artefatos
+# tiverem sido copiados na maquina alvo.
+script_dir=$(cd "$(dirname "$0")" && pwd)
+conf_src="$script_dir/dnsmasq-homelab.conf"
+if [ ! -f "$conf_src" ]; then
+  echo "nao encontrei $conf_src -- copie dnsmasq-homelab.conf para o mesmo diretorio deste script" >&2
+  exit 1
+fi
+
+ip=$(ip -4 -o addr show scope global | head -1 | awk '{print $4}' | cut -d/ -f1)
+if [ -z "$ip" ]; then
+  echo "nao consegui detectar o IPv4 da maquina (ip -4 -o addr show scope global nao devolveu nada)" >&2
+  exit 1
+fi
+
+mkdir -p /etc/dnsmasq.d
+sed "s/192\.168\.1\.50/$ip/" "$conf_src" > /etc/dnsmasq.d/homelab.conf
+echo "instalado /etc/dnsmasq.d/homelab.conf apontando *.denanis.lan para $ip"
+
+# --- 2. Libera a porta 53 se o systemd-resolved estiver com ela ------------
+
 port53=$(ss -lunp 2>/dev/null | awk '$5 ~ /:53$/' || true)
 
 if [ -z "$port53" ]; then
@@ -48,10 +76,18 @@ elif echo "$port53" | grep -q 'systemd-resolve'; then
   # rede (DHCP, VPN, etc), e um IP fixo aqui quebraria em outra rede.
   up=$(grep -m2 '^nameserver' /run/systemd/resolve/resolv.conf 2>/dev/null | awk '{print $2}' || true)
   if [ -z "$up" ]; then
-    echo "aviso: nao consegui capturar upstream de /run/systemd/resolve/resolv.conf -- dnsmasq vai usar o resolv.conf padrao dele, que pode nao existir mais depois deste script" >&2
-  else
-    { echo no-resolv; for s in $up; do echo "server=$s"; done; } > /etc/dnsmasq.d/upstream.conf
+    # Falha fechada, nao aberta: sem upstream capturado, o dnsmasq subiria
+    # sem nenhum 'server=', e toda resolucao externa morreria assim que
+    # /etc/resolv.conf (abaixo) passasse a apontar para ele mesmo. Este e o
+    # unico ponto deste projeto, cuja regra global e falhar fechado, que
+    # falhava aberto: o script antigo so avisava em stderr e seguia mesmo
+    # assim, apagando /etc/resolv.conf e deixando a maquina inteira sem DNS
+    # com codigo de saida 0 -- exatamente o cenario do R9 (o Pi vira ponto
+    # unico de falha de DNS da casa), so que auto-infligido no bootstrap.
+    echo "erro: nao consegui capturar upstream de /run/systemd/resolve/resolv.conf -- recusando continuar sem mexer em /etc/resolv.conf. Resolva o upstream do systemd-resolved a mao e rode este script de novo" >&2
+    exit 1
   fi
+  { echo no-resolv; for s in $up; do echo "server=$s"; done; } > /etc/dnsmasq.d/upstream.conf
 
   rm -f /etc/resolv.conf
   printf 'nameserver 127.0.0.1\n' > /etc/resolv.conf

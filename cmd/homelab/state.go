@@ -24,13 +24,13 @@ func newDockerState(a *apply.Applier, log *slog.Logger) *dockerState {
 	return &dockerState{applier: a, log: log}
 }
 
-func (d *dockerState) Services() []compose.Managed {
+func (d *dockerState) Services() ([]compose.Managed, error) {
 	res, err := d.applier.Validate(context.Background())
 	if err != nil {
 		d.log.Error("nao consegui resolver a config para listar servicos", "erro", err)
-		return nil
+		return nil, err
 	}
-	return res.Managed
+	return res.Managed, nil
 }
 
 // find returns the container id Compose created for a service, or ErrNotFound.
@@ -58,17 +58,16 @@ func (d *dockerState) Status(name string) (api.Status, error) {
 	if err != nil {
 		return api.Status{}, err
 	}
-	const format = "{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}|{{.HostConfig.Memory}}"
+	const format = "{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}"
 	out, err := exec.CommandContext(ctx, "docker", "inspect", id, "--format", format).Output()
 	if err != nil {
 		return api.Status{}, fmt.Errorf("docker inspect %s: %w", name, err)
 	}
-	parts := strings.SplitN(strings.TrimSpace(string(out)), "|", 3)
-	if len(parts) != 3 {
+	parts := strings.SplitN(strings.TrimSpace(string(out)), "|", 2)
+	if len(parts) != 2 {
 		return api.Status{}, fmt.Errorf("saida inesperada de docker inspect: %q", out)
 	}
-	limit, _ := strconv.ParseUint(parts[2], 10, 64)
-	return api.Status{Name: name, State: parts[0], Health: parts[1], MemoryLimit: limit}, nil
+	return api.Status{Name: name, State: parts[0], Health: parts[1]}, nil
 }
 
 // Logs streams through the docker CLI, which already demultiplexes stdout and

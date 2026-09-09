@@ -1,0 +1,217 @@
+# Instalacao — Marco 1 (plano de controle)
+
+Procedimento completo para levar os artefatos deste diretorio de um checkout
+do repositorio ate um `homelabd` rodando e servindo `compose.yml` roteado por
+subdominio, com TLS. Testado contra a VM de desenvolvimento (`limactl`,
+Debian 13 arm64); os mesmos comandos valem para o Pi trocando `limactl shell
+<vm> --` por `ssh` para a maquina alvo.
+
+Os comandos exatos abaixo foram validados na VM de desenvolvimento (ver
+`.superpowers/sdd/2026-09-09-homelab-marco-1-plano-de-controle/task-13-report.md`
+para o relatorio original). Adapte os nomes de host/VM ao seu ambiente.
+
+**Antes de comecar — os arquivos deste diretorio nao sao todos para uso
+direto em producao:**
+
+- `deploy/homelab.yml` e `deploy/secrets.example.yml` sao **exemplos**,
+  escritos e testados contra a VM de desenvolvimento. O hash bcrypt em
+  `secrets.example.yml` (`$2y$05$troque-isto...`) e um placeholder invalido —
+  gere o seu de verdade (passo 4 abaixo) antes de subir o daemon com ele.
+  `homelab.yml` declara `domain: denanis.lan`, que e a decisao deliberada do
+  §4.3 do spec e nao muda entre VM e Pi; o que muda e o **IP** para o qual
+  esse dominio resolve — `bootstrap-dns.sh` (passo 6) detecta o IP da maquina
+  onde ele roda automaticamente, entao confirme que esta rodando na maquina
+  certa (o Pi, nao a VM) antes de considerar a instalacao valida para
+  producao.
+- `deploy/compose.dev.yml` **nunca** vai para o Pi: `build:` e recusado fora
+  do modo dev, e o overlay existe so para a VM/desenvolvimento (ver §9 do
+  spec).
+
+## 0. Pre-requisitos
+
+- Ferramenta de copia para a maquina alvo (`limactl copy` para a VM de dev,
+  `scp`/`rsync` para o Pi).
+- A maquina alvo com Docker CE instalado (`docker compose` como subcomando,
+  nao o binario `docker-compose` antigo) e systemd.
+- Go no Mac para o build (`go.mod` pede `go 1.24`).
+
+## 1. Build (sempre no Mac — nunca no Pi, ver §2 do spec)
+
+```bash
+go mod tidy   # defensivo, pode ser no-op
+make build    # CGO_ENABLED=0 GOOS=linux GOARCH=arm64, baseline ARMv8.0 (sem GOARM64)
+```
+
+Produz `bin/homelab`. **Nunca** definir `GOARM64` nem compilar com
+`-mcpu=native`: o Cortex-A53 do Pi 3 nao tem LSE atomics nem extensoes de
+criptografia, e um binario compilado para elas roda na VM (Apple Silicon) e
+da `SIGILL` no Pi — esse erro so aparece no hardware real.
+
+## 2. Copiar os artefatos para a maquina alvo
+
+```bash
+HOST=pios   # troque pelo nome da VM (limactl) ou pelo host/IP do Pi (ssh)
+
+limactl copy bin/homelab $HOST:/tmp/homelab
+limactl copy deploy/compose.yml deploy/compose.dev.yml deploy/homelab.yml \
+  deploy/zot-config.json $HOST:/tmp/
+limactl copy deploy/homelabd.service $HOST:/tmp/
+limactl copy deploy/secrets.example.yml $HOST:/tmp/
+limactl copy deploy/dnsmasq-homelab.conf deploy/bootstrap-dns.sh $HOST:/tmp/
+```
+
+(No Pi via `ssh`/`scp`, o equivalente e `scp <arquivos> pi@<host>:/tmp/`.)
+
+## 3. Instalar o binario e a unit
+
+```bash
+limactl shell $HOST -- sudo bash -euo pipefail -c '
+  install -m 0755 /tmp/homelab /usr/local/bin/homelab
+  mkdir -p /etc/homelab
+  install -m 0644 /tmp/compose.yml /tmp/compose.dev.yml /tmp/homelab.yml /tmp/zot-config.json /etc/homelab/
+  install -m 0644 /tmp/homelabd.service /etc/systemd/system/
+  systemctl daemon-reload
+'
+```
+
+`compose.dev.yml` so precisa ir para o Pi se voce pretende usar `homelab
+--dev` la (normalmente nao). Copiar sem usar nao tem custo — `build:` continua
+recusado fora do modo dev.
+
+## 4. Segredos
+
+**Nunca** instale `secrets.example.yml` sem trocar o hash. Gere um hash
+bcrypt de verdade (cost 10, conforme o §7.2 do spec):
+
+```bash
+limactl shell $HOST -- docker run --rm httpd:alpine \
+  htpasswd -nbB -C 10 samuel 'sua-senha-de-verdade' | cut -d: -f2
+```
+
+Edite `secrets.example.yml` localmente trocando o hash de exemplo pelo valor
+acima, copie de novo, e instale com o modo `0600` (a restricao global e
+enforcada em `internal/config/secrets.LoadSecrets`, que recusa qualquer coisa
+mais permissiva):
+
+```bash
+limactl copy secrets.example.yml $HOST:/tmp/secrets.yml   # ja com o hash trocado
+limactl shell $HOST -- sudo install -m 0600 /tmp/secrets.yml /etc/homelab/secrets.yml
+```
+
+## 5. dnsmasq — pacote e allowlist
+
+```bash
+limactl shell $HOST -- sudo bash -euo pipefail -c '
+  apt-get update
+  apt-get install -y dnsmasq
+'
+```
+
+## 6. dnsmasq — wildcard do dominio e liberacao da porta 53
+
+`bootstrap-dns.sh` faz as duas coisas numa chamada so: instala
+`dnsmasq-homelab.conf` em `/etc/dnsmasq.d/homelab.conf` com o IP real da
+maquina (substitui o `192.168.1.50` de exemplo do arquivo versionado,
+detectando o IP como o passo de instalacao do e2e faz), e libera a porta
+53/UDP do `systemd-resolved` se for o caso (idempotente — ver o cabecalho do
+proprio script para os detalhes).
+
+```bash
+limactl shell $HOST -- sudo bash /tmp/bootstrap-dns.sh
+```
+
+Esperado: uma linha `instalado /etc/dnsmasq.d/homelab.conf apontando
+*.denanis.lan para <IP>`, seguida de `porta 53 livre -- nada a liberar` ou
+`systemd-resolved esta ocupando a porta 53 -- liberando` (Debian 13 tem
+`systemd-resolved` ativo por padrao, entao espere a segunda), terminando em
+`dnsmasq no ar na porta 53`.
+
+Se a captura do upstream do `systemd-resolved` falhar, o script agora falha
+fechado (`exit 1`, sem tocar em `/etc/resolv.conf`) em vez de deixar a
+maquina sem DNS externo com codigo de saida 0 — resolva o upstream a mao e
+rode de novo.
+
+## 7. Subir o `homelabd`
+
+```bash
+limactl shell $HOST -- sudo bash -euo pipefail -c '
+  systemctl enable --now homelabd
+  sleep 1
+  systemctl status homelabd --no-pager
+'
+```
+
+Verifique:
+
+```bash
+limactl shell $HOST -- sudo homelab validate
+limactl shell $HOST -- sudo homelab status
+```
+
+Esperado: `validate` lista os servicos gerenciados sem erro (com o
+`compose.yml` deste diretorio, so `zot`, com `homelab.exposure: internal`
+desde a correcao do §6.5 — nao aparece rota nenhuma no Caddyfile em Marco 1
+sem o portal). `status` mostra os containers rodando.
+
+## 8. Mitigacoes de OOM sem swap (R5 do spec)
+
+Tres mitigacoes, tres lugares diferentes — nenhuma substitui as outras:
+
+1. **`homelabd`**: `MemoryMax=64M` + `Environment=GOMEMLIMIT=57MiB` ja estao
+   em `deploy/homelabd.service` (instalado no passo 3).
+2. **Caddy**: `oom_score_adj: -500` ja esta no servico `caddy` de
+   `deploy/compose.yml` (o Compose aceita como chave de servico, sem unit
+   systemd nenhuma envolvida).
+3. **dockerd**: fora do escopo dos artefatos deste repositorio (o `dockerd`
+   roda na sua propria unit `docker.service`, gerenciada pelo pacote
+   `docker-ce`, nao por nos) — mas precisa do mesmo tratamento, porque sem
+   swap o OOM killer mira a maior RSS do sistema, que e o `dockerd`, nao
+   necessariamente o servico que vazou. Instale um drop-in:
+
+   ```bash
+   limactl shell $HOST -- sudo bash -euo pipefail -c '
+     mkdir -p /etc/systemd/system/docker.service.d
+     printf "[Service]\nOOMScoreAdjust=-500\n" > /etc/systemd/system/docker.service.d/oom-score-adj.conf
+     systemctl daemon-reload
+     systemctl restart docker
+   '
+   ```
+
+   `OOMScoreAdjust=` numa unit so afeta os processos daquela unit — por isso
+   ele tem que ser aplicado separadamente ao `homelabd` (unit propria, passo
+   3), ao Caddy (chave de servico no Compose, nao unit systemd) e ao
+   `dockerd` (este drop-in). Um `OOMScoreAdjust=-500` so em
+   `homelabd.service`, como o arquivo original desta task tinha antes da
+   correcao, na pratica so protegia o `homelabd` (~12MB medidos, nunca alvo
+   provavel do OOM killer) e nao fazia nada pelo `dockerd` nem pelo Caddy.
+
+## 9. Verificacao completa
+
+`test/e2e_test.sh` e auto-contido: ele mesmo sobe/gerencia o `homelabd` e
+testa o ciclo inteiro (validate, apply, roteamento, TLS, allowlist, restart
+de unhealthy, `auto_apply`, ida-e-volta de imagem OCI). Rode-o depois dos
+passos acima:
+
+```bash
+limactl copy test/e2e_test.sh $HOST:/tmp/
+limactl shell $HOST -- sudo bash /tmp/e2e_test.sh
+```
+
+Esperado: `TODOS OS PASSOS PASSARAM`, possivelmente com notas de `PULADO`
+explicitas para pre-requisitos de ambiente ausentes (nunca silenciosas — se
+aparecerem, o proprio texto do pulo diz o que investigar).
+
+## 10. Medir o orcamento de memoria real
+
+O §3 do spec e explicito: nenhum numero do orcamento foi medido em Raspberry
+Pi 3 real, e o primeiro `free -m` no hardware o substitui.
+
+```bash
+limactl shell $HOST -- free -m
+limactl shell $HOST -- ps -o rss=,comm= -C dockerd,containerd,homelab
+limactl shell $HOST -- docker stats --no-stream --format 'table {{.Name}}\t{{.MemUsage}}'
+```
+
+No Pi de verdade, rode tambem o checklist completo do §14 do spec (cgroup de
+memoria, `gpu_mem`, `journald` volatil, etc.) antes de considerar a instalacao
+pronta para producao.

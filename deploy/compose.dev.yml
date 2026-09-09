@@ -27,3 +27,31 @@ services:
       interval: 3s
       timeout: 2s
       retries: 1
+
+  # Sonda de roteamento, so no overlay de dev. Correcao da revisao final de
+  # branch: zot passou a homelab.exposure: internal (deploy/compose.yml, ver
+  # comentario la) porque um registry OCI nao e somente-leitura e por isso
+  # nao atende as duas condicoes do 6.5 para auth: none. Isso significa que o
+  # compose.yml de PRODUCAO nao tem mais nenhum servico roteado pelo Caddy em
+  # Marco 1 -- e sem um, o e2e perderia toda capacidade de provar, contra um
+  # Caddy de verdade (nao so contra o texto gerado, que os golden files de
+  # internal/caddy ja cobrem), que o bloco de site funciona: allowlist de
+  # IP, tls internal, descarte de X-Homelab-* do cliente. Esta sonda existe
+  # so para isso. Serve um index.html trivial via busybox httpd (sem -f: ele
+  # daemoniza sozinho, e o "sleep 3600" seguinte mantem o container de pe) e
+  # leva as labels homelab.* que o zot perdeu, na mesma rede que o caddy
+  # (net_registry, ja declarada em compose.yml).
+  probe:
+    # busybox, nao alpine: o busybox do alpine:latest nao traz o applet httpd
+    # ("sh: httpd: not found", e o container entra em laco de restart). Medido.
+    # O -f mantem em primeiro plano, entao o container nao precisa de sleep.
+    image: busybox:latest
+    restart: always
+    command: sh -c "mkdir -p /www && echo ok > /www/index.html && httpd -f -p 8080 -h /www"
+    networks: [net_registry]
+    mem_limit: 16m
+    labels:
+      homelab.exposure: private
+      homelab.auth: none
+      homelab.port: "8080"
+      homelab.title: Sonda de roteamento (so dev)

@@ -65,12 +65,11 @@ type Watcher struct {
 //
 // The caller (Watch, in docker.go) dispatches this concurrently per event so
 // that one service's backoff does not stall the reading of every other
-// service's events — the scenario this matters most for is exactly what
-// MemoryTracker exists to catch: memory pressure taking down several
-// services at once. Concurrent dispatch means a service already backing off
-// can receive a second unhealthy event before the first finishes; the
-// inflight guard below drops that second call instead of racing a second
-// restart of the same container.
+// service's events — the scenario this matters most for is memory pressure
+// taking down several services at once. Concurrent dispatch means a service
+// already backing off can receive a second unhealthy event before the first
+// finishes; the inflight guard below drops that second call instead of
+// racing a second restart of the same container.
 func (w *Watcher) OnUnhealthy(ctx context.Context, containerID, service string) error {
 	w.mu.Lock()
 	if w.inflight == nil {
@@ -119,41 +118,4 @@ func (w *Watcher) ResetAttempts(service string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	delete(w.attempts, service)
-}
-
-const memoryWarnRatio = 0.8
-
-// MemoryTracker samples container memory. Sampling can miss a spike between
-// polls: it exists to turn a too-tight limit into a visible warning, not to
-// be an accurate profiler.
-type MemoryTracker struct {
-	mu    sync.Mutex
-	peaks map[string]uint64
-}
-
-// Observe records a usage sample for service and reports whether usage has
-// crossed 80% of limit. A limit of zero means the memory cgroup is disabled
-// (the default on a stock Raspberry Pi OS image) — every container would
-// otherwise report 100% of a zero limit, so a zero limit never warns.
-func (m *MemoryTracker) Observe(service string, usage, limit uint64) (warn bool) {
-	m.mu.Lock()
-	if m.peaks == nil {
-		m.peaks = map[string]uint64{}
-	}
-	if usage > m.peaks[service] {
-		m.peaks[service] = usage
-	}
-	m.mu.Unlock()
-
-	if limit == 0 {
-		return false
-	}
-	return float64(usage) >= memoryWarnRatio*float64(limit)
-}
-
-// Peak returns the highest usage ever observed for service.
-func (m *MemoryTracker) Peak(service string) uint64 {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.peaks[service]
 }

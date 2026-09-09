@@ -57,6 +57,14 @@ func runStatus() error {
 		return fmt.Errorf("o homelabd nao esta respondendo em %s: %w", paths.Socket, err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		// A quebra na config (label com typo, role inexistente) tem que
+		// aparecer aqui como erro de verdade: sem isso, o operador via socket
+		// recebia tela vazia e exit 0 justamente no momento em que o
+		// diagnostico mais importa.
+		b, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(b)))
+	}
 	var services []struct {
 		Name string `json:"name"`
 	}

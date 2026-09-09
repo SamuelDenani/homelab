@@ -22,18 +22,16 @@ import (
 var ErrNotFound = errors.New("servico nao encontrado")
 
 type Status struct {
-	Name        string `json:"name"`
-	State       string `json:"state"`
-	Health      string `json:"health"`
-	MemoryPeak  uint64 `json:"memory_peak"`
-	MemoryLimit uint64 `json:"memory_limit"`
+	Name   string `json:"name"`
+	State  string `json:"state"`
+	Health string `json:"health"`
 }
 
 // State is everything the API needs from the rest of homelabd. It is an
 // interface, not a concrete type, so tests can fake it without a real Docker
 // socket.
 type State interface {
-	Services() []compose.Managed
+	Services() ([]compose.Managed, error)
 	Status(name string) (Status, error)
 	Logs(ctx context.Context, name string, tail int, follow bool) (io.ReadCloser, error)
 	Restart(ctx context.Context, name string) error
@@ -49,7 +47,17 @@ func NewServer(state State, log *slog.Logger) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /services", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, state.Services())
+		// Services re-resolves the config from disk (it calls
+		// applier.Validate). A broken compose.yml/homelab.yml must surface as
+		// a real error here, not as an empty 200: an operator who just typo'd
+		// a label needs `homelab status` to say so, especially since that is
+		// precisely the moment the diagnosis matters most.
+		services, err := state.Services()
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, services)
 	})
 
 	mux.HandleFunc("GET /services/{name}/status", func(w http.ResponseWriter, r *http.Request) {

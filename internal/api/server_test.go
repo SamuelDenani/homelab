@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -17,14 +18,14 @@ type fakeState struct {
 	restarted, redeployed string
 }
 
-func (f *fakeState) Services() []compose.Managed {
-	return []compose.Managed{{Name: "relatorios", Title: "Relatorios", Port: 8080}}
+func (f *fakeState) Services() ([]compose.Managed, error) {
+	return []compose.Managed{{Name: "relatorios", Title: "Relatorios", Port: 8080}}, nil
 }
 func (f *fakeState) Status(name string) (Status, error) {
 	if name != "relatorios" {
 		return Status{}, ErrNotFound
 	}
-	return Status{Name: name, State: "running", Health: "healthy", MemoryPeak: 42}, nil
+	return Status{Name: name, State: "running", Health: "healthy"}, nil
 }
 func (f *fakeState) Logs(_ context.Context, name string, _ int, _ bool) (io.ReadCloser, error) {
 	if name != "relatorios" {
@@ -111,5 +112,32 @@ func TestThereIsNoExecRoute(t *testing.T) {
 		if rec := do(t, h, http.MethodPost, p); rec.Code != http.StatusNotFound {
 			t.Errorf("%s devolveu %d, quer 404", p, rec.Code)
 		}
+	}
+}
+
+// erroringServicesState embeds fakeState so every other method keeps working
+// as before, and overrides only Services to fail — the shape of a broken
+// compose.yml/homelab.yml, where dockerState.Services() re-resolves the
+// config from disk and the resolve fails.
+type erroringServicesState struct{ fakeState }
+
+func (e *erroringServicesState) Services() ([]compose.Managed, error) {
+	return nil, errors.New("configuracao invalida: servico X: homelab.port e obrigatoria")
+}
+
+// TestListServicesPropagatesResolveErrorAs500 is the fix for a real bug: with
+// Services() returning only a slice, a broken config made the handler serve
+// `null` with HTTP 200. The CLI decoded that into an empty slice and printed
+// nothing with exit 0 — silence at exactly the moment an operator who just
+// broke a label needs the loudest possible signal. A real error must reach
+// the client as a real error.
+func TestListServicesPropagatesResolveErrorAs500(t *testing.T) {
+	h := NewServer(&erroringServicesState{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	rec := do(t, h, http.MethodGet, "/services")
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("codigo = %d, quer 500: config quebrada nao pode virar lista vazia com 200", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "homelab.port") {
+		t.Errorf("corpo = %q, quer conter a mensagem de erro original", rec.Body.String())
 	}
 }

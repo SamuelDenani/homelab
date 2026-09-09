@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log/slog"
 	"os/exec"
 
 	"homelab/internal/paths"
@@ -39,10 +38,18 @@ type event struct {
 	} `json:"Actor"`
 }
 
-// Watch blocks until ctx is cancelled, feeding health_status events for the
-// homelab compose project to w: unhealthy containers get restarted through
-// w.OnUnhealthy, and containers that report healthy again have their backoff
-// cleared through w.ResetAttempts.
+// Watch blocks until ctx is cancelled OR the `docker events` stream ends for
+// any other reason (subprocess exit, scanner error), feeding health_status
+// events for the homelab compose project to w: unhealthy containers get
+// restarted through w.OnUnhealthy, and containers that report healthy again
+// have their backoff cleared through w.ResetAttempts.
+//
+// Watch itself does not reconnect: a single call is exactly one attempt at
+// the stream. The caller (runDaemon, in cmd/homelab/daemon.go) is
+// responsible for calling Watch again after any non-ctx return — including a
+// nil error, which here means `docker events` exited on its own with status
+// 0, a condition just as fatal to the unhealthy-restart path as a scanner
+// error, since nothing is left reading the stream either way.
 //
 // It runs `docker events` as a subprocess rather than a typed SDK client —
 // see CLIRestarter's doc comment for why. Cancelling ctx makes
@@ -51,7 +58,7 @@ type event struct {
 // with cmd.Wait so a daemon that reconnects after a stream error does not
 // accumulate zombie processes or leak the exec package's context-watchdog
 // goroutine, both of which matter on a box with 1GB of RAM.
-func Watch(ctx context.Context, w *Watcher, log *slog.Logger) error {
+func Watch(ctx context.Context, w *Watcher) error {
 	cmd := exec.CommandContext(ctx, "docker", "events",
 		"--format", "{{json .}}",
 		"--filter", "type=container",
@@ -78,23 +85,23 @@ func Watch(ctx context.Context, w *Watcher, log *slog.Logger) error {
 	for scanner.Scan() {
 		var ev event
 		if err := json.Unmarshal(scanner.Bytes(), &ev); err != nil {
-			log.Warn("evento do Docker ilegivel", "linha", scanner.Text())
+			w.Log.Warn("evento do Docker ilegivel", "linha", scanner.Text())
 			continue
 		}
 		service := ev.Actor.Attributes["com.docker.compose.service"]
 		switch ev.Action {
 		case "health_status: unhealthy":
-			// Em goroutine para que o backoff de um servico nao bloqueie a
-			// leitura dos eventos dos outros. Num incidente correlacionado —
-			// varios servicos caindo juntos por pressao de memoria, que e o
-			// cenario que esta task existe para tratar — a versao serial
-			// atrasaria o restart dos demais em ate Max. OnUnhealthy tem sua
-			// propria trava por servico (inflight), entao um segundo evento
-			// unhealthy do mesmo container antes do primeiro terminar nao
-			// dispara um restart concorrente.
+			// Dispatched in a goroutine so one service's backoff does not
+			// block reading the other services' events. In a correlated
+			// incident — several services going unhealthy together under
+			// memory pressure, exactly the scenario this package exists to
+			// handle — a serial version would delay the others' restart by
+			// up to Max. OnUnhealthy has its own per-service lock (inflight),
+			// so a second unhealthy event for the same container before the
+			// first finishes does not trigger a concurrent restart.
 			go func(id, svc string) {
 				if err := w.OnUnhealthy(ctx, id, svc); err != nil {
-					log.Error("falha ao reiniciar", "servico", svc, "erro", err)
+					w.Log.Error("falha ao reiniciar", "servico", svc, "erro", err)
 				}
 			}(ev.Actor.ID, service)
 		case "health_status: healthy":
@@ -115,7 +122,10 @@ func Watch(ctx context.Context, w *Watcher, log *slog.Logger) error {
 		return ctx.Err()
 	}
 	if scanErr != nil {
-		return fmt.Errorf("stream de eventos do docker morreu, restart automatico de unhealthy suspenso ate reconectar: %w", scanErr)
+		// This message must not claim anything about reconnection: Watch
+		// itself never retries, and whether the caller does is the caller's
+		// business, not something this error should promise or deny.
+		return fmt.Errorf("stream de eventos do docker morreu: %w", scanErr)
 	}
 	if waitErr != nil {
 		return fmt.Errorf("`docker events` encerrou sozinho: %w\n%s", waitErr, stderr.String())

@@ -73,8 +73,11 @@ func TestParseCollectsTopLevelSecrets(t *testing.T) {
 func TestNetworksAreSorted(t *testing.T) {
 	// Go randomiza a iteracao de mapa, entao uma implementacao sem ordenacao
 	// so falharia de vez em quando. Parsear repetidamente transforma isso num
-	// detector confiavel: os golden files do gerador de Caddyfile dependem de
-	// esta ordem ser estavel.
+	// detector confiavel: quem depende desta ordem ser estavel e o JSON de
+	// GET /services e a mensagem de erro de labels.go quando um servico nao
+	// compartilha rede com o caddy -- caddy.Generate nunca le
+	// Managed.Networks, e nenhum golden file do gerador de Caddyfile contem
+	// nome de rede.
 	want := []string{"net_alpha", "net_portal", "net_relatorios"}
 	for i := 0; i < 50; i++ {
 		c := loadFixture(t)

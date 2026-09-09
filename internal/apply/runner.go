@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 
+	"homelab/internal/compose"
 	"homelab/internal/paths"
 )
 
@@ -18,13 +19,19 @@ func (ExecRunner) Up(ctx context.Context, files []string) error {
 	for _, f := range files {
 		args = append(args, "-f", f)
 	}
-	args = append(args, "up", "-d", "--wait", "--remove-orphans")
+	// --wait-timeout has no default: without it, --wait blocks forever on a
+	// service that never becomes healthy. Neither caddy nor zot declares a
+	// healthcheck today, so this is latent in Marco 1 — it bites the moment
+	// Marco 2's pilot service adds one, and the symptom would be the worst
+	// kind: boot stuck AND homelab status/logs unavailable to explain why
+	// (mitigated separately by starting the API before this call runs).
+	args = append(args, "up", "-d", "--wait", "--wait-timeout", "120", "--remove-orphans")
 	return run(ctx, "docker", args...)
 }
 
 func (ExecRunner) ReloadCaddy(ctx context.Context) error {
 	return run(ctx, "docker", "compose", "-p", paths.ComposeProject,
-		"exec", "-T", "caddy", "caddy", "reload", "--config", "/etc/caddy/Caddyfile")
+		"exec", "-T", compose.CaddyService, "caddy", "reload", "--config", "/etc/caddy/Caddyfile")
 }
 
 // ValidateCaddyfile refuses a generated file before it can be installed. A bug

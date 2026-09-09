@@ -88,9 +88,10 @@ func Validate(c *Config, id *config.Identity, devMode bool) ([]Managed, error) {
 			managed = append(managed, m)
 		}
 	}
-	// Nomes que diferem so na caixa produzem hosts distintos no Caddyfile mas
-	// colidem em runtime: matching de Host HTTP e case-insensitive. O caddy
-	// validate aceita os dois blocos, entao so uma checagem cruzada pega isso.
+	// Names that differ only in case produce distinct-looking hosts in the
+	// Caddyfile but collide at runtime: HTTP Host matching is
+	// case-insensitive. caddy validate accepts both blocks, so only a
+	// cross-check here catches it.
 	seen := map[string]string{}
 	for _, m := range managed {
 		if m.Exposure == ExposureInternal {
@@ -155,6 +156,10 @@ func validateService(s Service, id *config.Identity, caddyNets []string, devMode
 		}
 		m.Port, m.Title = requirePortAndTitle(s, fail)
 		m.Icon, m.Description = s.Labels[labelIcon], s.Labels[labelDescription]
+		if !sharesNetwork(s.Networks, caddyNets) {
+			fail("tem rota mas nao compartilha rede com o servico %q (redes do servico: %v, redes do caddy: %v). O resultado em runtime seria 502",
+				CaddyService, s.Networks, caddyNets)
+		}
 		return m, errs
 	}
 
@@ -196,11 +201,15 @@ func validateService(s Service, id *config.Identity, caddyNets []string, devMode
 	m.Port, m.Title = requirePortAndTitle(s, fail)
 	m.Icon, m.Description = s.Labels[labelIcon], s.Labels[labelDescription]
 
-	if m.Auth == AuthSession {
-		v, ok := s.Labels[labelRoles]
-		if !ok {
-			fail("%s e obrigatoria quando %s=session", labelRoles, labelAuth)
-		} else if v != "" {
+	// homelab.roles is only REQUIRED when auth=session (the label rules in
+	// §6.3 say so explicitly: "sim, salvo internal e auth: none"), but if the
+	// label is present its content is validated regardless of auth — a
+	// nonexistent role must never pass quietly just because auth: none also
+	// happens to be set. An earlier version gated both requiredness and
+	// content-checking behind auth=session, which let a typo'd or
+	// nonexistent role through unnoticed on any auth: none service.
+	if v, ok := s.Labels[labelRoles]; ok {
+		if v != "" {
 			for _, r := range strings.Split(v, ",") {
 				r = strings.TrimSpace(r)
 				if _, exists := id.Roles[r]; !exists {
@@ -209,6 +218,8 @@ func validateService(s Service, id *config.Identity, caddyNets []string, devMode
 				m.Roles = append(m.Roles, r)
 			}
 		}
+	} else if m.Auth == AuthSession {
+		fail("%s e obrigatoria quando %s=session", labelRoles, labelAuth)
 	}
 
 	if !sharesNetwork(s.Networks, caddyNets) {

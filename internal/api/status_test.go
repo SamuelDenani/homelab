@@ -27,7 +27,7 @@ func TestStatusSuccess(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	want := Status{Name: "relatorios", State: "running", Health: "healthy", MemoryPeak: 42}
+	want := Status{Name: "relatorios", State: "running", Health: "healthy"}
 	if got != want {
 		t.Errorf("status = %+v, quer %+v", got, want)
 	}

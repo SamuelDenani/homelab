@@ -814,7 +814,11 @@ serviço piloto.
 **Fica de fora — decisão, não esquecimento:** `homelab.exposure: public` (recusado no apply com
 erro explicativo) · token de CLI (definido no design, não implementado) · SOPS · edição de config
 pela web · Tailscale · blue-green e rollback automático · busca em histórico longo de log · barra
-injetada no topo dos serviços · 2FA, reset de senha e auto-cadastro.
+injetada no topo dos serviços · 2FA, reset de senha e auto-cadastro · rastreio de pico de memória
+por container e os avisos de 80% do limite (§6.7) — implementar de verdade exige parsear
+`mem_limit` de cada `compose.Service` e um laço de polling de `docker stats`, escopo de Marco 2;
+um protótipo (`MemoryTracker`) foi escrito e removido no Marco 1 porque nada o instanciava e os
+testes verdes davam a impressão contrária.
 
 ## 12. Marcos de implementação
 

@@ -177,8 +177,8 @@ func TestOnUnhealthyIgnoresASecondEventForTheSameServiceInFlight(t *testing.T) {
 // concurrent dispatch itself works — three different services back off in
 // parallel, not one after another — which is what protects a correlated
 // incident (several services going unhealthy together under memory
-// pressure, exactly what MemoryTracker exists to catch) from having the
-// second and third service's restart queued behind the first's backoff.
+// pressure) from having the second and third service's restart queued
+// behind the first's backoff.
 func TestOnUnhealthyForOneServiceDoesNotBlockAnother(t *testing.T) {
 	// O backoff de um servico nao pode atrasar o de outro.
 	r := &fakeRestarter{}
@@ -195,44 +195,5 @@ func TestOnUnhealthyForOneServiceDoesNotBlockAnother(t *testing.T) {
 	}
 	if len(r.calls) != 3 {
 		t.Errorf("chamadas = %d, quer 3", len(r.calls))
-	}
-}
-
-func TestMemoryTrackerWarnsAboveEightyPercent(t *testing.T) {
-	m := &MemoryTracker{}
-	if warn := m.Observe("s", 50, 100); warn {
-		t.Error("50% nao deveria avisar")
-	}
-	if warn := m.Observe("s", 81, 100); !warn {
-		t.Error("81% deveria avisar — limite baixo demais tem que virar aviso, nao crash misterioso")
-	}
-}
-
-// TestMemoryTrackerWarnsAtExactlyEightyPercent pins the boundary itself. The
-// 50%/81% cases above both stay on the same side of 80% whether the
-// comparison is ">" or ">=", so neither one would catch that mutation; this
-// test forces the threshold to be inclusive.
-func TestMemoryTrackerWarnsAtExactlyEightyPercent(t *testing.T) {
-	m := &MemoryTracker{}
-	if warn := m.Observe("s", 80, 100); !warn {
-		t.Error("80% exatos devem contar como aviso: o limiar e >= 80%, nao so estritamente acima")
-	}
-}
-
-func TestMemoryTrackerKeepsThePeak(t *testing.T) {
-	m := &MemoryTracker{}
-	m.Observe("s", 90, 100)
-	m.Observe("s", 10, 100)
-	if got := m.Peak("s"); got != 90 {
-		t.Errorf("Peak = %d, quer 90: amostragem periodica so serve se guardar o maximo", got)
-	}
-}
-
-func TestMemoryTrackerIgnoresZeroLimit(t *testing.T) {
-	// No Pi OS de fabrica o cgroup de memoria vem desligado e o limite chega
-	// como zero. Avisar 100% para todo container seria ruido inutil.
-	m := &MemoryTracker{}
-	if warn := m.Observe("s", 500, 0); warn {
-		t.Error("limite zero nao deve gerar aviso")
 	}
 }

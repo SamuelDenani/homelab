@@ -51,9 +51,10 @@ func dispatch(args []string) error {
 		fmt.Print(usage())
 		return nil
 	}
-	// A flag global so vale antes do subcomando. Varrer args inteiro engoliria
-	// um `--dev` que fosse argumento legitimo de um subcomando, e o erro
-	// resultante nao teria relacao com a causa.
+	// The global flag only counts before the subcommand. Sweeping the whole
+	// args slice would swallow a `--dev` that was actually a legitimate
+	// argument of some subcommand, and the resulting error would have no
+	// relation to the real cause.
 	dev := false
 	for len(args) > 0 && args[0] == "--dev" {
 		dev = true
