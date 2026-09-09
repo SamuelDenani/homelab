@@ -16,6 +16,7 @@ import (
 	"homelab/internal/compose"
 	"homelab/internal/config"
 	"homelab/internal/paths"
+	"homelab/internal/portalview"
 )
 
 type Runner interface {
@@ -68,6 +69,11 @@ type Applier struct {
 	// pointed at the real path would fight the running daemon.
 	CaddyFile string
 
+	// PortalView is where the resolved view for the portal is installed. A
+	// field, like CaddyFile and SecretsDir, so a test never fights the
+	// running daemon over the real path.
+	PortalView string
+
 	// mu serializes Apply against itself. The daemon calls it from two
 	// independent goroutines: the debounce timer and the API's Redeploy
 	// handler. Waiting is the right behavior here - the second caller then
@@ -93,6 +99,7 @@ func New(files []string, devMode, includeForwardAuth bool, runner Runner) *Appli
 		SecretsDir:         paths.SecretsDir,
 		LockFile:           paths.ApplyLock,
 		CaddyFile:          paths.CaddyFile,
+		PortalView:         paths.PortalView,
 		resolve:            compose.Resolve,
 		identity:           config.LoadIdentity,
 		secrets:            config.LoadSecrets,
@@ -264,6 +271,17 @@ func (a *Applier) Apply(ctx context.Context) (*Result, error) {
 	}
 	if err := a.Runner.ReloadCaddy(ctx); err != nil {
 		return nil, fmt.Errorf("recarregando o caddy: %w", err)
+	}
+
+	// Written last, and only on success: the view describes what is routed and
+	// serving. Writing it earlier would let the sidebar announce a service that
+	// the apply then failed to bring up.
+	view, err := portalview.Build(id, secrets, res.Managed)
+	if err != nil {
+		return nil, fmt.Errorf("montando a view do portal: %w", err)
+	}
+	if err := portalview.Write(a.PortalView, view); err != nil {
+		return nil, fmt.Errorf("escrevendo a view do portal: %w", err)
 	}
 	return res, nil
 }
