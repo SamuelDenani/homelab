@@ -237,7 +237,7 @@ func TestDecoyHashUsesTheSameCostAsRealHashes(t *testing.T) {
 	}
 }
 
-// TestSafeRedirect fecha o D2 e os Achados C, H e I chamando safeRedirect
+// TestSafeRedirect fecha o D2 e os Achados C, H, I e J chamando safeRedirect
 // direto, sem servidor HTTP nem bcrypt — a versao anterior desta tabela
 // vivia dentro de TestLoginRedirectGuardsAgainstOpenRedirect, e cada um dos
 // 12 casos pagava um login de verdade so para chegar na mesma logica pura.
@@ -259,33 +259,43 @@ func TestDecoyHashUsesTheSameCostAsRealHashes(t *testing.T) {
 //
 // Achado I: um rotulo vazio por causa de um ponto de abertura
 // (".denanis.lan") nao pode contar como subdominio valido.
+//
+// Achado J: a metade H so cobria o HOST vindo maiusculo; o DOMINIO (o
+// segundo argumento de safeRedirect, tirado de v.Domain) tambem pode chegar
+// maiusculo — validHostname em internal/config/identity.go aceita A-Z em
+// homelab.domain, entao "Denanis.LAN" e uma configuracao valida de verdade,
+// nao um caso hipotetico. Sem dobrar esse lado, TODO redirect entre
+// subdominios quebraria para quem tiver uma letra maiuscula no dominio do
+// homelab.yml — exatamente o bug que H corrigiu do outro lado, reintroduzido
+// por uma letra maiuscula num arquivo de config.
 func TestSafeRedirect(t *testing.T) {
-	const dominio = "denanis.lan"
 	casos := []struct {
-		nome, dest, quer string
+		nome, dest, dominio, quer string
 	}{
-		{"protocolo-relativo", "//evil.example.com", "/"},
-		{"barra-invertida", "/\\evil.example.com", "/"},
-		{"url-absoluta", "https://evil.example.com", "/"},
-		{"vazia", "", "/"},
-		{"caminho-legitimo", "/diag", "/diag"},
-		{"dominio-exato-https", "https://denanis.lan/painel", "https://denanis.lan/painel"},
-		{"subdominio-direto-https", "https://zot.denanis.lan/algo", "https://zot.denanis.lan/algo"},
-		{"subdominio-de-dois-niveis-rejeitado", "https://a.b.denanis.lan/x", "/"},
-		{"sosia-sem-fronteira-de-ponto", "https://evildenanis.lan/x", "/"},
-		{"sosia-como-prefixo-de-outro-dominio", "https://denanis.lan.evil.com/x", "/"},
-		{"esquema-http-nao-https", "http://denanis.lan/x", "/"},
-		{"userinfo-no-host", "https://usuario:senha@denanis.lan/x", "/"},
-		{"subdominio-maiusculo", "https://ZOT.denanis.lan/x", "https://ZOT.denanis.lan/x"},
-		{"dominio-maiusculo-no-final", "https://zot.DENANIS.LAN/x", "https://zot.DENANIS.LAN/x"},
-		{"dominio-exato-maiusculo", "https://Denanis.lan/diag", "https://Denanis.lan/diag"},
-		{"rotulo-vazio-com-ponto-de-abertura", "https://.denanis.lan/x", "/"},
+		{"protocolo-relativo", "//evil.example.com", "denanis.lan", "/"},
+		{"barra-invertida", "/\\evil.example.com", "denanis.lan", "/"},
+		{"url-absoluta", "https://evil.example.com", "denanis.lan", "/"},
+		{"vazia", "", "denanis.lan", "/"},
+		{"caminho-legitimo", "/diag", "denanis.lan", "/diag"},
+		{"dominio-exato-https", "https://denanis.lan/painel", "denanis.lan", "https://denanis.lan/painel"},
+		{"subdominio-direto-https", "https://zot.denanis.lan/algo", "denanis.lan", "https://zot.denanis.lan/algo"},
+		{"subdominio-de-dois-niveis-rejeitado", "https://a.b.denanis.lan/x", "denanis.lan", "/"},
+		{"sosia-sem-fronteira-de-ponto", "https://evildenanis.lan/x", "denanis.lan", "/"},
+		{"sosia-como-prefixo-de-outro-dominio", "https://denanis.lan.evil.com/x", "denanis.lan", "/"},
+		{"esquema-http-nao-https", "http://denanis.lan/x", "denanis.lan", "/"},
+		{"userinfo-no-host", "https://usuario:senha@denanis.lan/x", "denanis.lan", "/"},
+		{"subdominio-maiusculo", "https://ZOT.denanis.lan/x", "denanis.lan", "https://ZOT.denanis.lan/x"},
+		{"dominio-maiusculo-no-final", "https://zot.DENANIS.LAN/x", "denanis.lan", "https://zot.DENANIS.LAN/x"},
+		{"dominio-exato-maiusculo", "https://Denanis.lan/diag", "denanis.lan", "https://Denanis.lan/diag"},
+		{"rotulo-vazio-com-ponto-de-abertura", "https://.denanis.lan/x", "denanis.lan", "/"},
+		{"subdominio-com-dominio-de-config-maiusculo", "https://zot.denanis.lan/x", "Denanis.LAN", "https://zot.denanis.lan/x"},
+		{"dominio-exato-com-dominio-de-config-maiusculo", "https://denanis.lan/painel", "Denanis.LAN", "https://denanis.lan/painel"},
 	}
 	for _, c := range casos {
 		t.Run(c.nome, func(t *testing.T) {
-			got := safeRedirect(c.dest, dominio)
+			got := safeRedirect(c.dest, c.dominio)
 			if got != c.quer {
-				t.Errorf("safeRedirect(%q, %q) = %q, quer %q", c.dest, dominio, got, c.quer)
+				t.Errorf("safeRedirect(%q, %q) = %q, quer %q", c.dest, c.dominio, got, c.quer)
 			}
 		})
 	}
@@ -293,11 +303,15 @@ func TestSafeRedirect(t *testing.T) {
 
 // TestLoginRedirectGuardsAgainstOpenRedirect confere, de ponta a ponta, que
 // loginSubmit de fato usa safeRedirect com o dominio tirado da view e poe o
-// resultado no cabecalho Location — a logica de validacao em si (D2, C, H,
-// I) ja esta coberta exaustivamente e sem bcrypt por TestSafeRedirect. So
-// dois casos aqui (um de rejeicao, um de sucesso) bastam para provar a
-// fiacao, sem pagar um login de verdade por cada uma das dezesseis
-// combinacoes.
+// resultado no cabecalho Location. TestSafeRedirect e a autoridade sobre o
+// COMPORTAMENTO de safeRedirect (D2, C, H, I, J) — ela chama a funcao direto
+// e nao precisa de bcrypt nem de servidor HTTP, entao e ali que um caso novo
+// de validacao de redirect deve entrar. Este teste aqui so prova a FIACAO:
+// que loginSubmit realmente chama safeRedirect e realmente usa o resultado
+// no Location. Dois casos (um de rejeicao, um de sucesso) bastam para isso;
+// nao adicione as outras dezesseis combinacoes aqui de volta — isso so
+// reintroduziria o custo de bcrypt por caso que a divisao das duas tabelas
+// existe para evitar, sem cobrir nada que TestSafeRedirect ja nao cubra.
 func TestLoginRedirectGuardsAgainstOpenRedirect(t *testing.T) {
 	casos := []struct {
 		nome, dest, quer string

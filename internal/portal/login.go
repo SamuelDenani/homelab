@@ -154,11 +154,17 @@ func safeRedirect(dest, domain string) string {
 // empty label from a leading dot ("[.]denanis.lan" has label "" and is
 // rejected, not treated as a subdomain).
 //
-// Both sides are lowercased before any comparison — DNS names are
-// case-insensitive, and a browser may send Host in any casing, which Caddy
-// then carries straight into the redirect. Folding only the suffix check
-// and leaving the exact-match path on the original case would still miss a
-// domain sent as "Denanis.lan", so the whole comparison is folded up front.
+// Both sides are lowercased before any comparison, and both sides need it
+// independently: host comes from the request (a browser can send Host in
+// any casing, which Caddy carries straight into the redirect), and domain
+// comes from homelab.yml's homelab.domain — validHostname in
+// internal/config/identity.go explicitly accepts A-Z in every label, so
+// "domain: Denanis.LAN" is a configuration the control plane validates and
+// passes through unchanged, not something this function can assume is
+// already lowercase. Folding only the suffix check and leaving the
+// exact-match path on the original case would still miss a domain sent as
+// "Denanis.lan", so the whole comparison is folded up front, both sides,
+// before either branch runs.
 func isPortalHost(host, domain string) bool {
 	host = strings.ToLower(host)
 	domain = strings.ToLower(domain)
