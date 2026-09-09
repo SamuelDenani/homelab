@@ -1,0 +1,15 @@
+# segredos — nunca versionar
+secrets.yml
+secrets.*.yml
+.env
+.env.*
+!.env.example
+
+# artefatos de build
+/bin/
+/dist/
+*.tar
+*.oci.tar
+
+# estado de runtime
+/run/
