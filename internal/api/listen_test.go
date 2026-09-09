@@ -17,13 +17,17 @@ import (
 // security requirement — "cria o socket com modo 0660" — completely
 // unverified. These tests close that gap.
 
-// shortTempDir returns a temp directory with a short path. t.TempDir() uses
-// macOS's TMPDIR, which produces paths around 112 bytes and overflows the
-// 104-byte sun_path limit for AF_UNIX addresses on macOS — a test built on
-// t.TempDir() would pass on Linux (108-byte limit, and t.TempDir() lands
-// under /tmp there) and fail on macOS. /tmp itself is short on both.
+// shortTempDir devolve um diretorio temporario com caminho curto o bastante
+// para um socket unix. O t.TempDir() do Go usa o TMPDIR do macOS, que produz
+// caminhos de ~112 bytes e estoura o limite de 104 do sun_path. Preferimos o
+// TMPDIR quando ele cabe, e so caimos em /tmp quando nao cabe — assim nao
+// quebramos em ambiente onde /tmp nao e gravavel.
 func shortTempDir(t *testing.T) string {
 	t.Helper()
+	const maxSocketPath = 100 // margem sobre o limite de 104 do sun_path
+	if dir := t.TempDir(); len(dir)+len("/homelabd.sock") <= maxSocketPath {
+		return dir
+	}
 	dir, err := os.MkdirTemp("/tmp", "hl")
 	if err != nil {
 		t.Fatal(err)
@@ -94,6 +98,12 @@ func TestListenServesOverTheSocket(t *testing.T) {
 	httpSrv := &http.Server{Handler: h}
 	srvErrs := make(chan error, 1)
 	go func() { srvErrs <- httpSrv.Serve(l) }()
+	// l.Close() below only stops new Accepts; it does not touch the
+	// connection already accepted for the request this test makes, so that
+	// connection's server-side conn.serve() goroutine would otherwise survive
+	// the test blocked on Read. httpSrv.Close() force-closes every connection
+	// the server is still tracking, accepted or not.
+	defer httpSrv.Close()
 
 	client := http.Client{
 		Transport: &http.Transport{
@@ -103,6 +113,10 @@ func TestListenServesOverTheSocket(t *testing.T) {
 			},
 		},
 	}
+	// Symmetric to httpSrv.Close() above: after the response body is drained,
+	// the client keeps the connection idle in the Transport's pool for reuse,
+	// which leaves persistConn's readLoop/writeLoop goroutines running.
+	defer client.CloseIdleConnections()
 
 	resp, err := client.Get("http://unix/services")
 	if err != nil {
