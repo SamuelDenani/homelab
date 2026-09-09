@@ -48,16 +48,16 @@ var knownLabels = map[string]bool{
 // Managed is a service the homelab routes and shows. Services carrying no
 // homelab.* label at all are infrastructure and never appear here.
 type Managed struct {
-	Name        string
-	Exposure    Exposure
-	Auth        Auth
-	Roles       []string
-	Port        int
-	Title       string
-	Icon        string
-	Description string
-	Networks    []string
-	Reserved    bool // the reserved `portal` service
+	Name        string   `json:"name"`
+	Exposure    Exposure `json:"exposure"`
+	Auth        Auth     `json:"auth"`
+	Roles       []string `json:"roles"`
+	Port        int      `json:"port"`
+	Title       string   `json:"title"`
+	Icon        string   `json:"icon,omitempty"`
+	Description string   `json:"description,omitempty"`
+	Networks    []string `json:"networks"`
+	Reserved    bool     `json:"reserved"` // the reserved `portal` service
 }
 
 // Validate reports every problem it finds, not just the first, so one edit
