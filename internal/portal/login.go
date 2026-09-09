@@ -3,6 +3,7 @@ package portal
 import (
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"golang.org/x/crypto/bcrypt"
@@ -26,36 +27,47 @@ func (s *Server) renderLogin(w http.ResponseWriter, code int, erro string) {
 }
 
 // clientIP is the address the rate limiter keys on. In production this
-// handler sits behind Caddy, so r.RemoteAddr is always the proxy container's
-// address, never the real client's — keying on it would put every login on
-// the network in one bucket, and a single attacker could lock out every user
-// at once.
-//
-// Caddy's forward_auth sets X-Forwarded-For to its own observation of the
-// peer. This reads the LAST entry deliberately, not the first: if Caddy
-// overwrites the header outright, there is exactly one entry and it is the
-// true peer; if Caddy appends its own view of the peer to whatever arrived,
-// the appended value lands last and any attacker-forged prefix sits before
-// it, never after. Either way the last entry is the proxy's own observation,
-// and a client cannot push a forged address past it — it can only add noise
-// in front.
-func clientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		parts := strings.Split(xff, ",")
-		last := strings.TrimSpace(parts[len(parts)-1])
-		if last != "" {
-			return last
-		}
-	}
+// handler sits behind Caddy, so a request that actually came through Caddy
+// has RemoteAddr set to the proxy container's address — but the portal also
+// listens on a Compose network shared with every other service, where any
+// other container that can reach it directly controls X-Forwarded-For
+// outright: rotate the header for unlimited bcrypt guessing, or pin it to a
+// victim's address to lock that person out. The header is honored only when
+// RemoteAddr itself falls inside s.trustedProxies; an empty list (the zero
+// value of Options.TrustedProxies) trusts nothing, so every request is keyed
+// on its own RemoteAddr.
+func (s *Server) clientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return r.RemoteAddr
+		host = r.RemoteAddr
+	}
+	if !s.isTrustedProxy(host) {
+		return host
+	}
+	if last := lastForwardedFor(r); last != "" {
+		return last
 	}
 	return host
 }
 
+// lastForwardedFor returns the last entry of X-Forwarded-For, or "" when the
+// header is absent or empty. The LAST entry is read deliberately, not the
+// first: a trusted proxy either overwrites the header outright, leaving
+// exactly one entry that is the true peer, or appends its own observation of
+// the peer to whatever arrived, landing that observation last with any
+// forged prefix sitting before it, never after. Either way the last entry is
+// the proxy's own observation, and a forged prefix cannot displace it.
+func lastForwardedFor(r *http.Request) string {
+	xff := r.Header.Get("X-Forwarded-For")
+	if xff == "" {
+		return ""
+	}
+	parts := strings.Split(xff, ",")
+	return strings.TrimSpace(parts[len(parts)-1])
+}
+
 func (s *Server) loginSubmit(w http.ResponseWriter, r *http.Request) {
-	if !s.opts.Limiter.Allow(clientIP(r)) {
+	if !s.opts.Limiter.Allow(s.clientIP(r)) {
 		s.renderLogin(w, http.StatusTooManyRequests, "tentativas demais, espere um pouco")
 		return
 	}
@@ -91,34 +103,74 @@ func (s *Server) loginSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.SetCookie(w, s.cookie(v.Domain, tok, 0))
-	http.Redirect(w, r, safeRedirect(r.URL.Query().Get("redirect")), http.StatusSeeOther)
+	http.Redirect(w, r, safeRedirect(r.URL.Query().Get("redirect"), v.Domain), http.StatusSeeOther)
 }
 
-// safeRedirect only allows same-site paths, never a full URL. dest[0] != '/'
-// rejects an absolute URL like "https://evil.example.com" — but that check
-// alone is not enough: "//evil.example.com" also starts with '/'. It is a
-// protocol-relative URL, and a browser resolves it as absolute, to another
-// host entirely. "/\evil.example.com" is rejected for the same reason: some
-// browsers normalize a leading backslash to a slash, turning it into the
-// same protocol-relative form. Both are caught here alongside the plain
-// absolute-URL case.
-func safeRedirect(dest string) string {
-	if dest == "" || dest[0] != '/' {
+// safeRedirect validates the "redirect" query parameter against domain, the
+// portal's own domain from the view. A same-site path is always allowed
+// (still guarded against the protocol-relative and backslash forms — see
+// D2). An absolute URL is also allowed, but only when it is exactly the kind
+// the proxy's forward-auth flow (a later task) legitimately sends: an
+// unauthenticated request for https://zot.denanis.lan/x arrives here as
+// redirect=https://zot.denanis.lan/x — a different subdomain than the
+// portal itself — so a same-site-path-only guard would strand every user on
+// the portal root instead of where they were going.
+//
+// Parsed with net/url, never string prefixes, so scheme, userinfo and host
+// are each checked as their own field — a host that merely ENDS WITH domain
+// ("evildenanis.lan") or contains it as a prefix of an unrelated domain
+// ("denanis.lan.evil.com") is rejected exactly like any other unrelated
+// host.
+func safeRedirect(dest, domain string) string {
+	if dest == "" {
 		return "/"
 	}
-	if len(dest) > 1 && (dest[1] == '/' || dest[1] == '\\') {
+	if dest[0] == '/' {
+		// Same-site path form. "//evil.example.com" also starts with '/'
+		// but is a protocol-relative URL that a browser resolves as
+		// absolute, to another host; "/\evil.example.com" is the same
+		// trick, since some browsers normalize a leading backslash to a
+		// slash. Both are rejected here.
+		if len(dest) > 1 && (dest[1] == '/' || dest[1] == '\\') {
+			return "/"
+		}
+		return dest
+	}
+
+	u, err := url.Parse(dest)
+	if err != nil || u.Scheme != "https" || u.User != nil {
+		return "/"
+	}
+	if !isPortalHost(u.Hostname(), domain) {
 		return "/"
 	}
 	return dest
 }
 
-func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
-	v := s.view()
-	domain := ""
-	if v != nil {
-		domain = v.Domain
+// isPortalHost reports whether host is domain itself or exactly one label
+// under it ("zot.denanis.lan" under "denanis.lan") — never two labels under
+// it ("a.b.denanis.lan"), and never a lookalike host that merely ends with
+// the same characters without a label boundary ("evildenanis.lan").
+func isPortalHost(host, domain string) bool {
+	if host == domain {
+		return true
 	}
+	label, ok := strings.CutSuffix(host, "."+domain)
+	return ok && label != "" && !strings.Contains(label, ".")
+}
+
+func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
+	domain := s.domain()
+	// The browser's cookie store keys on (name, domain, host-only flag,
+	// path): a domain-scoped cookie and a host-only cookie sharing the same
+	// name are different entries. login always sets the domain-scoped form
+	// when it succeeds (see D4), so that is the entry that matters in the
+	// common case — but logout cannot be sure that is the only form a
+	// client is holding, so it clears the host-only form too.
 	http.SetCookie(w, s.cookie(domain, "", -1))
+	if domain != "" {
+		http.SetCookie(w, s.cookie("", "", -1))
+	}
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
 }
 
@@ -129,9 +181,8 @@ func (s *Server) cookie(domain, value string, maxAge int) *http.Cookie {
 	if domain != "" {
 		// A bare "." is not a valid Domain attribute — it only makes sense as
 		// a prefix on a real domain. Leaving it empty when domain is unknown
-		// (the view is unavailable) means the browser treats this as a
-		// host-only cookie for the current host instead of a malformed one,
-		// so logout can still clear it.
+		// means the browser treats this as a host-only cookie for the
+		// current host instead of a malformed one.
 		d = "." + domain
 	}
 	return &http.Cookie{

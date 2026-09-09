@@ -8,10 +8,12 @@
 package portal
 
 import (
+	"bytes"
 	"embed"
 	"fmt"
 	"html/template"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"sync"
@@ -38,6 +40,16 @@ type Options struct {
 	Sessions *session.Manager
 	Limiter  *Limiter
 	Now      func() time.Time
+
+	// TrustedProxies lists, as CIDRs, the addresses allowed to set
+	// X-Forwarded-For and be believed. The portal sits on a Compose network
+	// shared with every other service, not only behind Caddy — any other
+	// container that can reach it directly would otherwise control the
+	// rate-limiter key by forging the header: rotate it for unlimited
+	// bcrypt guessing, or pin it to a victim's address to lock that person
+	// out. An empty list means trust nothing: every request is keyed on its
+	// own RemoteAddr, never on a header. See clientIP in login.go.
+	TrustedProxies []string
 }
 
 type Server struct {
@@ -55,9 +67,21 @@ type Server struct {
 	// bcrypt's work — which is the exact channel this field exists to close.
 	decoyHash []byte
 
+	// trustedProxies is opts.TrustedProxies, parsed once here so a
+	// malformed CIDR fails the server's construction instead of being
+	// discovered per request inside clientIP.
+	trustedProxies []*net.IPNet
+
 	mu    sync.RWMutex
 	cache *portalview.View
 	mtime time.Time
+	// size is compared alongside mtime in reload. A filesystem's mtime
+	// resolution can be coarser than the time between two writes — two
+	// `homelab apply` runs close together can land inside the same tick —
+	// and a second write that does would otherwise look unchanged to
+	// reload and pin a stale cache, silently swallowing a session_epoch
+	// bump, which is the mechanism sessions are revoked through.
+	size int64
 }
 
 // loadPages builds one template set per page, each pairing layout.html with
@@ -98,14 +122,25 @@ func loadPages(fsys embed.FS) (map[string]*template.Template, error) {
 // condition. It panics instead of rendering a blank body: net/http recovers
 // the panic per request and logs it, which is loud and gets noticed, where a
 // silently empty page would not be.
+//
+// Execution renders into a buffer before anything is written to w. Tasks 8
+// and 9 add data-driven pages, and ExecuteTemplate can fail partway through
+// on bad input; writing straight to w would already have sent the status
+// header and some bytes by the time that happens, turning a render failure
+// into a truncated 200 instead of a real error response.
 func (s *Server) render(w http.ResponseWriter, code int, page string, data any) {
 	t, ok := s.pages[page]
 	if !ok {
 		panic(fmt.Sprintf("portal: pagina desconhecida %q", page))
 	}
+	var buf bytes.Buffer
+	if err := t.ExecuteTemplate(&buf, "layout", data); err != nil {
+		http.Error(w, "erro ao renderizar a pagina", http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(code)
-	_ = t.ExecuteTemplate(w, "layout", data)
+	_, _ = buf.WriteTo(w)
 }
 
 // newServer builds the Server value without wiring HTTP routes, so tests in
@@ -119,6 +154,10 @@ func newServer(opts Options) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("carregando templates: %w", err)
 	}
+	trusted, err := parseTrustedProxies(opts.TrustedProxies)
+	if err != nil {
+		return nil, fmt.Errorf("TrustedProxies invalido: %w", err)
+	}
 	// D1: generated once, here, at construction — never per request. bcrypt
 	// is expensive on purpose, and recomputing the decoy on every login
 	// attempt would burn exactly the CPU budget the rate limiter exists to
@@ -129,7 +168,7 @@ func newServer(opts Options) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("gerando o hash de decoy: %w", err)
 	}
-	s := &Server{opts: opts, pages: pages, decoyHash: decoy}
+	s := &Server{opts: opts, pages: pages, decoyHash: decoy, trustedProxies: trusted}
 	// Fail closed at startup: without a view the portal knows neither who
 	// exists nor what is routed, and serving a login that can never
 	// authenticate is worse than not starting.
@@ -137,6 +176,40 @@ func newServer(opts Options) (*Server, error) {
 		return nil, fmt.Errorf("view do portal indisponivel: %w", err)
 	}
 	return s, nil
+}
+
+// parseTrustedProxies parses every CIDR once, at construction, so a
+// malformed entry in configuration fails the server's startup — the same
+// fail-closed posture as the view check right after this runs — instead of
+// surfacing per request deep inside clientIP.
+func parseTrustedProxies(cidrs []string) ([]*net.IPNet, error) {
+	nets := make([]*net.IPNet, 0, len(cidrs))
+	for _, c := range cidrs {
+		_, n, err := net.ParseCIDR(c)
+		if err != nil {
+			return nil, fmt.Errorf("%q: %w", c, err)
+		}
+		nets = append(nets, n)
+	}
+	return nets, nil
+}
+
+// isTrustedProxy reports whether host — already stripped of any port — is
+// inside one of s.trustedProxies. An empty s.trustedProxies (the zero value
+// of Options.TrustedProxies) always returns false: fail closed, so a
+// deployment that forgets to configure it over-counts distinct clients under
+// one rate-limit key rather than letting anyone on the network forge it.
+func (s *Server) isTrustedProxy(host string) bool {
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	for _, n := range s.trustedProxies {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 func NewServer(opts Options) (http.Handler, error) {
@@ -156,14 +229,14 @@ func (s *Server) routes() http.Handler {
 }
 
 // reload re-reads the view when homelabd has replaced it. Cheap enough to do
-// per request: one Stat, and a parse only when the mtime moved.
+// per request: one Stat, and a parse only when the mtime or the size moved.
 func (s *Server) reload() (*portalview.View, error) {
 	info, err := os.Stat(s.opts.ViewPath)
 	if err != nil {
 		return nil, err
 	}
 	s.mu.RLock()
-	if s.cache != nil && info.ModTime().Equal(s.mtime) {
+	if s.cache != nil && info.ModTime().Equal(s.mtime) && info.Size() == s.size {
 		v := s.cache
 		s.mu.RUnlock()
 		return v, nil
@@ -175,7 +248,7 @@ func (s *Server) reload() (*portalview.View, error) {
 		return nil, err
 	}
 	s.mu.Lock()
-	s.cache, s.mtime = v, info.ModTime()
+	s.cache, s.mtime, s.size = v, info.ModTime(), info.Size()
 	s.mu.Unlock()
 	return v, nil
 }
@@ -191,4 +264,23 @@ func (s *Server) view() *portalview.View {
 		return nil
 	}
 	return v
+}
+
+// domain returns the last known-good domain, even when the current reload
+// attempt fails. logout uses this, never view(): a session cookie was set
+// under a real domain at login time, and it has to be clearable under that
+// same domain even if the view is only momentarily unavailable (disk full,
+// mid-write, deleted) at the moment of logout. reload only ever assigns
+// s.cache on success, so once a server has started — which requires one
+// successful reload, see newServer's fail-closed check — s.cache keeps the
+// last good value forever, regardless of how many later reload attempts
+// fail.
+func (s *Server) domain() string {
+	s.reload() // best effort: pick up a newer domain if the file happens to be readable right now
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.cache == nil {
+		return ""
+	}
+	return s.cache.Domain
 }

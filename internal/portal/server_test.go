@@ -77,6 +77,23 @@ func testServer(t *testing.T, limiter *Limiter) *Server {
 	return s
 }
 
+// testServerWithTrustedProxies e testServer, mas com TrustedProxies
+// configurado — para os testes do Achado D, que precisam de um endereco de
+// verdade confiavel para exercitar a leitura de X-Forwarded-For.
+func testServerWithTrustedProxies(t *testing.T, cidrs []string) *Server {
+	t.Helper()
+	s, err := newServer(Options{
+		ViewPath:       viewFile(t),
+		Sessions:       session.NewManager([]byte(chaveDeTeste), time.Hour),
+		Limiter:        NewLimiter(100, time.Minute),
+		TrustedProxies: cidrs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
 func post(t *testing.T, h http.Handler, path string, form url.Values) *httptest.ResponseRecorder {
 	t.Helper()
 	r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(form.Encode()))
@@ -192,27 +209,44 @@ func TestDecoyHashIsARealBcryptHash(t *testing.T) {
 	}
 }
 
-// TestDecoyHashUsesTheSameCostAsRealHashes fecha a outra metade do D1: a
-// defesa de tempo so funciona se o hash de decoy custar o MESMO bcrypt que
-// um hash de usuario real. Um decoy valido mas mais barato ainda seria mais
-// rapido de rejeitar do que comparar contra um usuario de verdade,
-// reabrindo uma versao mais fraca do mesmo canal de tempo.
+// TestDecoyHashUsesTheSameCostAsRealHashes fecha a outra metade do D1 (e o
+// Achado E da rodada de correcao 1): a defesa de tempo so funciona se o hash
+// de decoy custar o MESMO bcrypt que um hash de usuario real. O custo
+// esperado vem de um hash de verdade tirado da propria fixture (viewFile),
+// via bcrypt.Cost — nao de bcrypt.DefaultCost citado direto. Se o custo dos
+// hashes reais mudar um dia (por exemplo para 12), este teste continua
+// comparando contra o que esta realmente em uso, em vez de ficar verde por
+// acidente enquanto o canal de tempo do D1 reabre em silencio.
 func TestDecoyHashUsesTheSameCostAsRealHashes(t *testing.T) {
 	s := testServer(t, nil)
-	custo, err := bcrypt.Cost(s.decoyHash)
+	v := s.view()
+	if v == nil {
+		t.Fatal("view indisponivel, teste nao tem um hash real para comparar")
+	}
+	hashReal := []byte(v.Users["samuel"].PasswordHash)
+	custoReal, err := bcrypt.Cost(hashReal)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if custo != bcrypt.DefaultCost {
-		t.Errorf("custo do decoy = %d, quer %d (bcrypt.DefaultCost — o mesmo custo dos hashes reais)", custo, bcrypt.DefaultCost)
+	custoDecoy, err := bcrypt.Cost(s.decoyHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if custoDecoy != custoReal {
+		t.Errorf("custo do decoy = %d, custo real (da fixture) = %d — tem que ser igual", custoDecoy, custoReal)
 	}
 }
 
-// TestLoginRedirectGuardsAgainstOpenRedirect fecha o D2: o guard original
-// (dest[0] != '/') deixa passar "//evil.example.com", uma URL
-// protocolo-relativa que comeca com '/' mas que o navegador resolve como
-// absoluta, para outro host. "/\evil.example.com" e a mesma armadilha: alguns
-// navegadores normalizam a barra invertida como se fosse uma barra normal.
+// TestLoginRedirectGuardsAgainstOpenRedirect fecha o D2 e o Achado C
+// (rodada de correcao 1): o guard original (dest[0] != '/') deixa passar
+// "//evil.example.com", uma URL protocolo-relativa que comeca com '/' mas
+// que o navegador resolve como absoluta, para outro host. "/\evil.example.com"
+// e a mesma armadilha: alguns navegadores normalizam a barra invertida como
+// se fosse uma barra normal. O Achado C tambem exige que uma URL absoluta
+// LEGITIMA — o mesmo dominio do portal, ou exatamente um subdominio dele —
+// seja aceita (o forward-auth de uma task futura manda exatamente isso), e
+// que sosias (host que so termina com o dominio, ou que usa o dominio como
+// prefixo de outro) sejam rejeitados mesmo sendo https.
 func TestLoginRedirectGuardsAgainstOpenRedirect(t *testing.T) {
 	casos := []struct {
 		nome, dest, quer string
@@ -222,6 +256,13 @@ func TestLoginRedirectGuardsAgainstOpenRedirect(t *testing.T) {
 		{"url-absoluta", "https://evil.example.com", "/"},
 		{"vazia", "", "/"},
 		{"caminho-legitimo", "/diag", "/diag"},
+		{"dominio-exato-https", "https://denanis.lan/painel", "https://denanis.lan/painel"},
+		{"subdominio-direto-https", "https://zot.denanis.lan/algo", "https://zot.denanis.lan/algo"},
+		{"subdominio-de-dois-niveis-rejeitado", "https://a.b.denanis.lan/x", "/"},
+		{"sosia-sem-fronteira-de-ponto", "https://evildenanis.lan/x", "/"},
+		{"sosia-como-prefixo-de-outro-dominio", "https://denanis.lan.evil.com/x", "/"},
+		{"esquema-http-nao-https", "http://denanis.lan/x", "/"},
+		{"userinfo-no-host", "https://usuario:senha@denanis.lan/x", "/"},
 	}
 	for _, c := range casos {
 		t.Run(c.nome, func(t *testing.T) {
@@ -260,12 +301,15 @@ func TestLoginIsRateLimited(t *testing.T) {
 // Caddy, r.RemoteAddr e sempre o endereco do CONTAINER do proxy, o mesmo para
 // todo mundo. Se o limiter usasse RemoteAddr como chave, dois clientes
 // diferentes por tras do mesmo Caddy dividiriam a mesma cota — um atacante
-// trancaria todo mundo de uma vez so.
+// trancaria todo mundo de uma vez so. TrustedProxies precisa incluir o
+// endereco do "Caddy" simulado (Achado D): sem isso o cabecalho seria
+// ignorado e o teste nem exercitaria o caminho que o D5 corrigiu.
 func TestLoginRateLimitIsKeyedByForwardedForNotProxyAddress(t *testing.T) {
 	h, err := NewServer(Options{
-		ViewPath: viewFile(t),
-		Sessions: session.NewManager([]byte(chaveDeTeste), time.Hour),
-		Limiter:  NewLimiter(1, time.Minute),
+		ViewPath:       viewFile(t),
+		Sessions:       session.NewManager([]byte(chaveDeTeste), time.Hour),
+		Limiter:        NewLimiter(1, time.Minute),
+		TrustedProxies: []string{"10.10.10.10/32"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -292,30 +336,91 @@ func TestLoginRateLimitIsKeyedByForwardedForNotProxyAddress(t *testing.T) {
 	}
 }
 
-// TestClientIPUsesTheLastForwardedForEntry testa clientIP isolado: um so
-// valor no cabecalho, um cabecalho com prefixo forjado pelo cliente (as
-// entradas antes da ultima sao suspeitas, a ultima e sempre a observacao do
-// proprio proxy), e a ausencia total do cabecalho caindo no RemoteAddr.
-func TestClientIPUsesTheLastForwardedForEntry(t *testing.T) {
+// TestLastForwardedForEntryReturnsTheLastValue testa lastForwardedFor
+// isolado da decisao de confianca: um so valor no cabecalho, um cabecalho
+// com prefixo forjado pelo cliente (as entradas antes da ultima sao
+// suspeitas, a ultima e sempre a observacao do proprio proxy), e a ausencia
+// total do cabecalho.
+func TestLastForwardedForEntryReturnsTheLastValue(t *testing.T) {
 	casos := []struct {
-		nome, xff, remoteAddr, quer string
+		nome, xff, quer string
 	}{
-		{"um-valor-so", "203.0.113.9", "10.0.0.5:12345", "203.0.113.9"},
-		{"prefixo-forjado-pelo-cliente", "6.6.6.6, 203.0.113.9", "10.0.0.5:12345", "203.0.113.9"},
-		{"sem-cabecalho-cai-no-remoteaddr", "", "203.0.113.9:54321", "203.0.113.9"},
+		{"um-valor-so", "203.0.113.9", "203.0.113.9"},
+		{"prefixo-forjado-pelo-cliente", "6.6.6.6, 203.0.113.9", "203.0.113.9"},
+		{"sem-cabecalho", "", ""},
 	}
 	for _, c := range casos {
 		t.Run(c.nome, func(t *testing.T) {
 			r := httptest.NewRequest(http.MethodGet, "/login", nil)
-			r.RemoteAddr = c.remoteAddr
 			if c.xff != "" {
 				r.Header.Set("X-Forwarded-For", c.xff)
 			}
-			got := clientIP(r)
+			got := lastForwardedFor(r)
 			if got != c.quer {
-				t.Errorf("clientIP = %q, quer %q", got, c.quer)
+				t.Errorf("lastForwardedFor = %q, quer %q", got, c.quer)
 			}
 		})
+	}
+}
+
+// TestClientIPIgnoresForwardedForFromAnUntrustedAddress fecha o Achado D: o
+// portal fica num Compose network compartilhado, nao so atras do Caddy —
+// qualquer outro container que alcance a porta direto pode mandar
+// X-Forwarded-For. Um endereco fora de TrustedProxies nao pode ter o
+// cabecalho honrado, custe o que custar: rotacionar o cabecalho daria
+// tentativas de bcrypt ilimitadas, e fixar o endereco de uma vitima
+// trancaria essa pessoa fora.
+func TestClientIPIgnoresForwardedForFromAnUntrustedAddress(t *testing.T) {
+	s := testServerWithTrustedProxies(t, []string{"10.0.0.0/8"})
+	r := httptest.NewRequest(http.MethodGet, "/login", nil)
+	r.RemoteAddr = "203.0.113.50:4444" // fora da faixa confiavel
+	r.Header.Set("X-Forwarded-For", "9.9.9.9")
+	got := s.clientIP(r)
+	if got != "203.0.113.50" {
+		t.Errorf("clientIP = %q, quer o RemoteAddr (203.0.113.50) — X-Forwarded-For de um endereco nao confiavel nao pode ser usado", got)
+	}
+}
+
+// TestClientIPHonorsForwardedForFromATrustedAddress confere a outra metade:
+// um endereco de fato dentro de TrustedProxies tem o cabecalho honrado.
+func TestClientIPHonorsForwardedForFromATrustedAddress(t *testing.T) {
+	s := testServerWithTrustedProxies(t, []string{"10.0.0.0/8"})
+	r := httptest.NewRequest(http.MethodGet, "/login", nil)
+	r.RemoteAddr = "10.1.2.3:4444" // dentro da faixa confiavel
+	r.Header.Set("X-Forwarded-For", "203.0.113.9")
+	got := s.clientIP(r)
+	if got != "203.0.113.9" {
+		t.Errorf("clientIP = %q, quer 203.0.113.9 — endereco confiavel deveria ter o X-Forwarded-For honrado", got)
+	}
+}
+
+// TestClientIPWithNoTrustedProxiesIgnoresForwardedForEntirely confere a
+// falha fechada: TrustedProxies vazio (o valor zero de Options) tem que
+// ignorar o cabecalho sempre, mesmo vindo de um endereco que, num sistema
+// configurado, seria confiavel.
+func TestClientIPWithNoTrustedProxiesIgnoresForwardedForEntirely(t *testing.T) {
+	s := testServer(t, nil) // TrustedProxies vazio
+	r := httptest.NewRequest(http.MethodGet, "/login", nil)
+	r.RemoteAddr = "10.1.2.3:4444"
+	r.Header.Set("X-Forwarded-For", "203.0.113.9")
+	got := s.clientIP(r)
+	if got != "10.1.2.3" {
+		t.Errorf("clientIP = %q, quer o RemoteAddr (10.1.2.3) — sem TrustedProxies configurado, nada e confiavel", got)
+	}
+}
+
+// TestNewServerRejectsAMalformedTrustedProxyCIDR confere que um CIDR
+// malformado em TrustedProxies e rejeitado na construcao do servidor, nao
+// descoberto por requisicao dentro de clientIP.
+func TestNewServerRejectsAMalformedTrustedProxyCIDR(t *testing.T) {
+	_, err := NewServer(Options{
+		ViewPath:       viewFile(t),
+		Sessions:       session.NewManager([]byte(chaveDeTeste), time.Hour),
+		Limiter:        NewLimiter(100, time.Minute),
+		TrustedProxies: []string{"isso-nao-e-um-cidr"},
+	})
+	if err == nil {
+		t.Fatal("esperava erro na construcao com um CIDR malformado em TrustedProxies")
 	}
 }
 
@@ -332,13 +437,18 @@ func TestLogoutClearsTheCookie(t *testing.T) {
 	t.Error("logout nao mexeu no cookie")
 }
 
-// TestLogoutClearsTheCookieEvenWhenTheViewIsGone fecha o D4: quando a view
-// fica indisponivel, "Domain: \".\" + domain" vira so "." — um atributo
-// Domain de um caractere so, que nao e um dominio valido. O teste comeca com
-// uma view valida, apaga o arquivo (simulando a view sumir por baixo do
-// portal) e confere que o logout ainda produz um cookie bem formado o
-// suficiente para o navegador de fato limpar.
-func TestLogoutClearsTheCookieEvenWhenTheViewIsGone(t *testing.T) {
+// TestLogoutStillNamesTheDomainWhenTheViewIsGone fecha o Achado A (rodada de
+// correcao 1): se logout so soubesse o dominio pela leitura ATUAL da view,
+// um disco cheio, uma view no meio da escrita, ou o arquivo removido bem na
+// hora do logout faria o cookie que o login setou com Domain=denanis.lan
+// NUNCA ser limpo — so uma entrada host-only DIFERENTE seria apagada (o
+// formato ficaria bem formado, o D4 original ja garantia isso, mas o
+// dominio errado nao limpa a entrada que o navegador de fato tem), e o
+// navegador continuaria mandando a sessao valida para denanis.lan e todo
+// *.denanis.lan ate a view voltar. logout agora usa s.domain(), que guarda
+// o ultimo dominio lido com sucesso, entao continua sabendo o nome certo
+// mesmo com a leitura atual falhando.
+func TestLogoutStillNamesTheDomainWhenTheViewIsGone(t *testing.T) {
 	path := viewFile(t)
 	h, err := NewServer(Options{
 		ViewPath: path,
@@ -353,20 +463,86 @@ func TestLogoutClearsTheCookieEvenWhenTheViewIsGone(t *testing.T) {
 	}
 
 	rec := post(t, h, "/logout", nil)
-	var c *http.Cookie
+	var achouComDominio bool
 	for _, ck := range rec.Result().Cookies() {
-		if ck.Name == CookieName {
-			c = ck
+		if ck.Name != CookieName {
+			continue
+		}
+		if ck.Domain == "." {
+			t.Errorf("Domain = %q — um dominio de um ponto so e invalido", ck.Domain)
+		}
+		if ck.Domain == "denanis.lan" {
+			achouComDominio = true
+			if ck.MaxAge >= 0 {
+				t.Errorf("MaxAge = %d, quer negativo (cookie de exclusao)", ck.MaxAge)
+			}
 		}
 	}
-	if c == nil {
-		t.Fatal("logout nao mexeu no cookie quando a view sumiu")
+	if !achouComDominio {
+		t.Error("logout nao emitiu o cookie de exclusao com Domain=denanis.lan mesmo com a view indisponivel — o dominio conhecido de antes deveria ter sido reaproveitado")
 	}
-	if c.Domain == "." {
-		t.Errorf("Domain = %q — um dominio de um ponto so e invalido, o navegador pode nao limpar o cookie", c.Domain)
+}
+
+// TestLogoutCookieDomainMatchesWhatLoginSet fecha o Achado B: o teste
+// anterior a esta rodada so conferia Domain != "." — "..denanis.lan" ou
+// "null" tambem passariam nessa checagem sem realmente limpar a entrada
+// certa do navegador. Este confere a propriedade que importa de verdade: o
+// Domain do cookie de exclusao tem que ser IGUAL ao que o login setou, e a
+// exclusao tem que vir expressa por um MaxAge negativo.
+func TestLogoutCookieDomainMatchesWhatLoginSet(t *testing.T) {
+	h := srv(t)
+	loginRec := post(t, h, "/login", url.Values{"user": {"samuel"}, "password": {senha}})
+	var domainDoLogin string
+	for _, ck := range loginRec.Result().Cookies() {
+		if ck.Name == CookieName {
+			domainDoLogin = ck.Domain
+		}
 	}
-	if c.MaxAge >= 0 {
-		t.Error("logout nao expirou o cookie quando a view sumiu")
+	if domainDoLogin == "" {
+		t.Fatal("login nao setou Domain no cookie, teste nao tem base de comparacao")
+	}
+
+	logoutRec := post(t, h, "/logout", nil)
+	var achou bool
+	for _, ck := range logoutRec.Result().Cookies() {
+		if ck.Name == CookieName && ck.Domain == domainDoLogin {
+			achou = true
+			if ck.MaxAge >= 0 {
+				t.Errorf("MaxAge = %d, quer negativo (cookie de exclusao)", ck.MaxAge)
+			}
+		}
+	}
+	if !achou {
+		t.Errorf("nenhum cookie do logout tem Domain = %q, o mesmo que o login setou — essa entrada do navegador nunca seria limpa", domainDoLogin)
+	}
+}
+
+// TestLogoutClearsBothTheDomainScopedAndHostOnlyCookieForms fecha a segunda
+// metade do Achado A: o navegador guarda um cookie por (nome, dominio, flag
+// host-only, path) — um cookie com dominio e outro host-only, mesmo com o
+// mesmo nome, sao entradas DIFERENTES. Se o logout so limpar uma forma, a
+// outra, se existir, continua valida.
+func TestLogoutClearsBothTheDomainScopedAndHostOnlyCookieForms(t *testing.T) {
+	rec := post(t, srv(t), "/logout", nil)
+	var temDominio, temHostOnly bool
+	for _, ck := range rec.Result().Cookies() {
+		if ck.Name != CookieName {
+			continue
+		}
+		if ck.MaxAge >= 0 {
+			t.Errorf("cookie com Domain=%q nao foi expirado: MaxAge=%d", ck.Domain, ck.MaxAge)
+		}
+		if ck.Domain == "" {
+			temHostOnly = true
+		} else {
+			temDominio = true
+		}
+	}
+	if !temDominio {
+		t.Error("logout nao emitiu a forma com dominio")
+	}
+	if !temHostOnly {
+		t.Error("logout nao emitiu a forma host-only")
 	}
 }
 
@@ -466,6 +642,64 @@ func TestViewReloadsWhenTheFileChanges(t *testing.T) {
 	}
 }
 
+// TestViewReloadsWhenSizeChangesEvenIfMtimeDoesNot fecha o Achado G (rodada
+// de correcao 1): duas escritas dentro do mesmo tick de mtime nao podem
+// prender uma view velha em cache — um SessionEpoch bumped (o mecanismo de
+// revogacao) tem que valer mesmo que o sistema de arquivos nao tenha
+// resolucao fina o bastante para o mtime mudar entre as duas escritas.
+func TestViewReloadsWhenSizeChangesEvenIfMtimeDoesNot(t *testing.T) {
+	path := viewFile(t)
+	h, err := NewServer(Options{
+		ViewPath: path,
+		Sessions: session.NewManager([]byte(chaveDeTeste), time.Hour),
+		Limiter:  NewLimiter(100, time.Minute),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	infoAntes, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mtimeFixo := infoAntes.ModTime()
+
+	rec := post(t, h, "/login", url.Values{"user": {"samuel"}, "password": {senha}})
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("login antes da troca: codigo = %d, quer 303", rec.Code)
+	}
+
+	novo := &portalview.View{
+		Domain: "denanis.lan",
+		Roles:  map[string]portalview.Role{},
+		Users:  map[string]portalview.User{},
+	}
+	if err := portalview.Write(path, novo); err != nil {
+		t.Fatal(err)
+	}
+	// Crava o mtime de volta ao valor original, simulando duas escritas
+	// dentro do mesmo tick do sistema de arquivos.
+	if err := os.Chtimes(path, mtimeFixo, mtimeFixo); err != nil {
+		t.Fatal(err)
+	}
+
+	infoDepois, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !infoDepois.ModTime().Equal(mtimeFixo) {
+		t.Fatalf("mtime nao ficou igual ao original, teste nao testa o que devia: %v vs %v", infoDepois.ModTime(), mtimeFixo)
+	}
+	if infoDepois.Size() == infoAntes.Size() {
+		t.Fatalf("tamanho nao mudou entre as duas escritas, teste nao tem base de comparacao: %d", infoDepois.Size())
+	}
+
+	rec2 := post(t, h, "/login", url.Values{"user": {"samuel"}, "password": {senha}})
+	if rec2.Code == http.StatusSeeOther {
+		t.Error("login funcionou depois da troca mesmo com o mtime igual — o cache deveria ter percebido pela mudanca de tamanho")
+	}
+}
+
 // TestPageTemplatesDoNotCollide fecha o D6: template.ParseFS num conjunto so
 // faz a ultima definicao de {{define "body"}} vencer, entao login.html mais
 // os arquivos futuros de catalogo e diagnostico (que tambem definem "body")
@@ -526,4 +760,20 @@ func TestRenderPanicsForAnUnknownPage(t *testing.T) {
 	}()
 	rec := httptest.NewRecorder()
 	s.render(rec, http.StatusOK, "pagina-que-nao-existe.html", nil)
+}
+
+// TestRenderDoesNotEmitATruncated200WhenExecutionFails fecha o Achado F
+// (rodada de correcao 1): T8 e T9 acrescentam paginas orientadas a dados, e
+// ExecuteTemplate pode falhar no meio (por exemplo um dado sem os campos que
+// o template pede). Antes, render escrevia o cabecalho de status e comecava
+// a mandar bytes antes de executar o template — uma falha nesse ponto vira
+// um 200 truncado, nao um erro de verdade. render agora executa num buffer
+// primeiro.
+func TestRenderDoesNotEmitATruncated200WhenExecutionFails(t *testing.T) {
+	s := testServer(t, nil)
+	rec := httptest.NewRecorder()
+	s.render(rec, http.StatusOK, "login.html", struct{}{}) // nao tem Title nem Erro
+	if rec.Code == http.StatusOK {
+		t.Errorf("codigo = %d, quer um erro — a execucao do template falhou e nao pode virar 200 truncado", rec.Code)
+	}
 }
