@@ -265,3 +265,73 @@ func TestAFailingServicePoisonsTheWholeApply(t *testing.T) {
 		t.Errorf("got = %v, quer nil: um servico invalido deve derrubar o apply inteiro, nao so a si mesmo", got)
 	}
 }
+
+func TestPortalWithoutPortOrTitleIsRejected(t *testing.T) {
+	// Sem isto, remover requirePortAndTitle do bloco do portal passa na suite
+	// inteira: TestPortalNeedsPortAndTitle so exercita o caminho feliz.
+	for _, c := range []struct {
+		name   string
+		labels map[string]string
+		want   string
+	}{
+		{"sem port", map[string]string{"homelab.title": "Portal"}, "homelab.port"},
+		{"sem title", map[string]string{"homelab.port": "8080"}, "homelab.title"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := Validate(cfg(svc("portal", c.labels)), testIdentity(), false)
+			if err == nil {
+				t.Fatal("esperava erro")
+			}
+			if !strings.Contains(err.Error(), c.want) {
+				t.Errorf("erro = %q, quer conter %q", err, c.want)
+			}
+		})
+	}
+}
+
+func TestInternalStillValidatesAuth(t *testing.T) {
+	// A validacao de auth roda ANTES do retorno antecipado de internal. Mover
+	// esse retorno para cima - um refactor plausivel de agrupamento - tornaria
+	// homelab.auth codigo morto para todo servico internal, sem quebrar nada.
+	_, err := Validate(cfg(svc("postgres", map[string]string{
+		"homelab.exposure": "internal",
+		"homelab.auth":     "talvez",
+	})), testIdentity(), false)
+	if err == nil || !strings.Contains(err.Error(), "talvez") {
+		t.Fatalf("erro = %v, quer recusar auth invalida mesmo em servico internal", err)
+	}
+}
+
+func TestErrorsAreOrderedByServiceName(t *testing.T) {
+	// O spec exige erros agregados ordenados por nome de servico. Com iteracao
+	// de mapa randomizada, sem o sort a ordem varia entre execucoes.
+	c := cfg(svc("zebra", map[string]string{"homelab.exposure": "private"}))
+	c.Services["abelha"] = svc("abelha", map[string]string{"homelab.exposure": "private"})
+	_, err := Validate(c, testIdentity(), false)
+	if err == nil {
+		t.Fatal("esperava erro")
+	}
+	msg := err.Error()
+	if strings.Index(msg, "abelha") > strings.Index(msg, "zebra") {
+		t.Errorf("erros fora de ordem alfabetica:\n%s", msg)
+	}
+}
+
+func TestEmptyRolesMeansAnyAuthenticatedUser(t *testing.T) {
+	// Vazio e diferente de ausente de proposito: vazio significa "qualquer
+	// usuario autenticado", ausente e erro. Auth continua session, entao o
+	// forward_auth ainda exige login - nao e rota aberta.
+	got, err := Validate(cfg(svc("s", map[string]string{
+		"homelab.exposure": "private", "homelab.roles": "",
+		"homelab.port": "8080", "homelab.title": "S",
+	})), testIdentity(), false)
+	if err != nil {
+		t.Fatalf("erro inesperado: %v", err)
+	}
+	if len(got[0].Roles) != 0 {
+		t.Errorf("Roles = %v, quer vazio", got[0].Roles)
+	}
+	if got[0].Auth != AuthSession {
+		t.Errorf("Auth = %q, quer session: vazio nao pode virar auth none por outro caminho", got[0].Auth)
+	}
+}
