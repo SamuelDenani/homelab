@@ -377,8 +377,9 @@ services:
 
 | Label | Obrigatória | Valor |
 |---|---|---|
-| `homelab.exposure` | sim | `internal`, `private` ou `public` |
-| `homelab.roles` | sim, salvo `internal` | Roles separadas por vírgula. String vazia = qualquer usuário autenticado |
+| `homelab.exposure` | sim | `internal`, `private` ou `public`. Responde *de onde* |
+| `homelab.auth` | não | `session` (default) ou `none`. Responde *se exige identidade*. Ver §6.5 |
+| `homelab.roles` | sim, salvo `internal` e `auth: none` | Roles separadas por vírgula. String vazia = qualquer usuário autenticado |
 | `homelab.port` | sim, salvo `internal` | Porta HTTP interna para onde o proxy encaminha |
 | `homelab.title` | sim, salvo `internal` | Nome exibido na sidebar |
 | `homelab.icon` | não | Identificador de ícone na sidebar |
@@ -401,6 +402,9 @@ services:
   portal ao próprio forward-auth poria `/login` num loop de redirecionamento. O portal é o
   serviço que **decide** autenticação, e por isso é o único que a aplica internamente. Ele
   ainda leva `homelab.port` e `homelab.title`, que o Caddyfile e a sidebar consomem.
+- `homelab.auth: none` junto com `homelab.exposure: public` → **recusa, sempre**. Um serviço
+  alcançável da internet sem identidade não tem controle nenhum. Não há caso de uso legítimo,
+  então não há flag para forçar.
 - `build:` presente fora do modo dev → recusa. No Pi nunca se builda (§2), e descobrir isso depois
   de 40 minutos de cartão SD é o pior momento possível.
 
@@ -409,8 +413,8 @@ esquecer as labels não silencia um serviço, mas errá-las não passa desperceb
 
 ### 6.4 Zonas de exposição, redes e segredos
 
-`homelab.exposure` responde **de onde** a requisição pode vir. `homelab.roles` responde **quem**
-pode. São ortogonais e ambos aplicados no Caddy.
+`homelab.exposure` responde **de onde** a requisição pode vir; `homelab.auth` e `homelab.roles`
+respondem **quem** pode. São dimensões ortogonais e todas aplicadas no Caddy.
 
 | Zona | Comportamento |
 |---|---|
@@ -449,7 +453,44 @@ caminho.
 SOPS+age resolveria backup e versionamento de segredo, que é dor real, mas exige chave age no
 Mac e no Pi e `sops` no fluxo de edição. Fica para depois, atrás da mesma etapa de materialização.
 
-### 6.5 Imagens
+### 6.5 Quando dispensar autenticação
+
+`homelab.exposure` e `homelab.auth` são dimensões separadas de propósito, e colá-las foi um erro
+de uma versão anterior deste design. Uma responde *de onde a requisição pode vir*; a outra, *se
+ela precisa dizer quem é*.
+
+**A regra que decide:** a rede expressa política de **lugar**; a autenticação expressa política de
+**pessoa**. Usa-se a que corresponde à política que de fato existe.
+
+- Política *"qualquer um dentro de casa pode ver isso"* — um painel de status, uma página de
+  métricas. A allowlist de IP do `exposure: private` expressa isso **exatamente**. Exigir
+  autenticação por cima não protege nada: cobra um ponto único de falha e uma subrequisição por
+  asset para impor uma regra que não existe.
+- Política *"esta pessoa vê, aquela não"* — o caso do serviço piloto. A rede **não consegue**
+  expressar isso: ela discrimina por faixa de IP, e todo mundo na casa está na mesma faixa.
+
+**`homelab.auth: none` exige as duas condições, não uma:** a política tem de ser genuinamente
+locacional, **e** o serviço tem de ser somente leitura. A segunda condição existe por causa do
+navegador: uma página que o usuário visite pode disparar `fetch` contra o serviço, e essa
+requisição **chega, com IP legítimo da LAN** — a allowlist passa. O CORS impede o atacante de ler
+a resposta, então para conteúdo só de leitura o dano é praticamente nulo; para qualquer coisa que
+mude estado, a operação executa.
+
+**Duas coisas erodem a premissa de inalcançabilidade, e a primeira está no roadmap:**
+
+- **Túnel (Tailscale).** No dia em que entrar, um celular em rede móvel vira cliente da LAN — é
+  justamente o objetivo. Mas isso derruba "a requisição nunca chega", e derruba por **mudança de
+  configuração de rede, não de código**: nenhum serviço é notificado de que sua premissa caiu.
+  Serviços com `auth: none` devem ser reavaliados um a um quando o túnel entrar.
+- **O navegador do próprio usuário**, conforme acima.
+
+**Default é `session`, e a omissão vale como `session`.** Dispensar autenticação é sempre um ato
+explícito e visível no arquivo, por serviço.
+
+Nota: o serviço reservado `portal` (§6.3) não é um caso de `auth: none` — ele aplica autenticação
+internamente, e apenas não é submetido ao próprio `forward_auth`.
+
+### 6.6 Imagens
 
 **Todo serviço referencia uma ref de registry.** Em desenvolvimento, o overlay
 `compose.dev.yml` pode usar `build:` e a imagem local buildada; em produção, nunca.
@@ -471,7 +512,7 @@ duas cópias da camada base, ~32MB desperdiçados no cartão.
 Isso mantém uma única forma de deploy — `docker pull` de uma ref — e ainda casa com o uso real:
 em dev se builda localmente, e a tarball existe para levar imagem ao Pi sem depender de rede boa.
 
-### 6.6 Memória
+### 6.7 Memória
 
 `mem_limit` em todo serviço. **É teto, não reserva**: um serviço limitado a 64m que usa 12m
 consome 12m. O limite existe para pegar vazamento cedo e tornar a vítima do OOM previsível; um
@@ -599,7 +640,9 @@ praticamente todos suportam.
 
 ### 7.4 Roteamento
 
-O `homelabd` gera um bloco de site por serviço com `homelab.exposure: private`:
+O `homelabd` gera um bloco de site por serviço com `homelab.exposure: private`. Com
+`homelab.auth: none`, o bloco sai idêntico **sem a diretiva `forward_auth`** — a allowlist de
+IP permanece, e o portal deixa de estar no caminho daquele serviço:
 
 ```
 relatorios.denanis.lan {
@@ -629,7 +672,7 @@ forward-auth, pelo motivo óbvio.
 | Imagem não resolve | O `compose up` falha naquele serviço; os demais que subiram continuam |
 | Caddyfile gerado inválido | **Não recarrega.** `caddy validate` roda antes: um bug no gerador não pode derrubar o roteamento inteiro |
 | Container não fica saudável | `--wait` retorna erro, container parado preservado para leitura de log |
-| Portal cai | Forward-auth falha, tudo responde 502. Ponto único de falha real, mitigado com `restart: always` e healthcheck |
+| Portal cai | Forward-auth falha e os serviços com `auth: session` respondem 502; os com `auth: none` seguem servindo. Ponto único de falha real, mitigado com `restart: always` e healthcheck |
 | **`homelabd` cai** | **Os containers continuam rodando.** Apenas para de aplicar e de reiniciar `unhealthy`. `Restart=always` no systemd |
 | dockerd cai | Tudo para. `Restart=always`, e manter o cartão com espaço |
 
@@ -695,9 +738,11 @@ exaustivamente e barato.
 
 1. **Validador de labels** — table-driven sobre a saída de `docker compose config`: label
    faltando, valor inválido, typo em prefixo `homelab.`, role inexistente, serviço com rota fora
-   da rede do Caddy, `build:` fora do modo dev. Cada caso com a mensagem de erro esperada.
+   da rede do Caddy, `auth: none` combinado com `exposure: public`, `build:` fora do modo dev. Cada caso com a mensagem de erro esperada.
 2. **Gerador de Caddyfile** — golden files a partir de configs resolvidas, com `caddy validate`
-   rodando sobre a saída.
+   rodando sobre a saída. Um golden por variante: `auth: session`, `auth: none` (sem
+   `forward_auth`, com a allowlist mantida), o serviço reservado `portal`, e `internal` (que
+   não deve gerar bloco nenhum).
 3. **`homelabctl image import`** — tarball local e remota, incluindo `--sha256` divergente, e
    verificação de que o digest sobrevive à importação.
 4. **Materialização de segredos** — permissão `0600`, tmpfs, e que o conteúdo chega em
@@ -721,7 +766,7 @@ forward-auth e allowlist de IP · zot-minimal · `homelabd` (watch, materializa�
 validação, geração do Caddyfile, apply via Compose, stream de eventos, restart de `unhealthy`,
 API em socket unix, `portal.json`) · `homelabctl` incluindo `image import` · portal (SPA, `/login`,
 `/auth/verify`, catálogo com sidebar, aba de Diagnóstico com log ao vivo, status e config
-resolvida, botões de restart e redeploy) · roles e usuários · o app de relatórios semanais como
+resolvida, botões de restart e redeploy) · roles, usuários e `homelab.auth` · o app de relatórios semanais como
 serviço piloto.
 
 **Fica de fora — decisão, não esquecimento:** `homelab.exposure: public` (recusado no apply com
