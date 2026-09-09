@@ -84,9 +84,19 @@ func Watch(ctx context.Context, w *Watcher, log *slog.Logger) error {
 		service := ev.Actor.Attributes["com.docker.compose.service"]
 		switch ev.Action {
 		case "health_status: unhealthy":
-			if err := w.OnUnhealthy(ctx, ev.Actor.ID, service); err != nil {
-				log.Error("falha ao reiniciar", "servico", service, "erro", err)
-			}
+			// Em goroutine para que o backoff de um servico nao bloqueie a
+			// leitura dos eventos dos outros. Num incidente correlacionado —
+			// varios servicos caindo juntos por pressao de memoria, que e o
+			// cenario que esta task existe para tratar — a versao serial
+			// atrasaria o restart dos demais em ate Max. OnUnhealthy tem sua
+			// propria trava por servico (inflight), entao um segundo evento
+			// unhealthy do mesmo container antes do primeiro terminar nao
+			// dispara um restart concorrente.
+			go func(id, svc string) {
+				if err := w.OnUnhealthy(ctx, id, svc); err != nil {
+					log.Error("falha ao reiniciar", "servico", svc, "erro", err)
+				}
+			}(ev.Actor.ID, service)
 		case "health_status: healthy":
 			w.ResetAttempts(service)
 		}

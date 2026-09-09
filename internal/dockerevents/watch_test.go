@@ -7,16 +7,23 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
+// fakeRestarter is shared across goroutines once OnUnhealthy is dispatched
+// concurrently (see docker.go), so calls must be protected or -race flags
+// the append below.
 type fakeRestarter struct {
+	mu    sync.Mutex
 	calls []string
 	err   error
 }
 
 func (f *fakeRestarter) Restart(_ context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.calls = append(f.calls, id)
 	return f.err
 }
@@ -61,6 +68,22 @@ func TestBackoffDoesNotOverflowOnManyAttempts(t *testing.T) {
 		if got := b.After(attempt); got != b.Max {
 			t.Errorf("After(%d) = %v, quer o teto de %v", attempt, got, b.Max)
 		}
+	}
+}
+
+// TestBackoffFailsSafeWhenMinIsNotPositive locks the fail-safe guard added
+// for a misconfigured Backoff{Min: 0, ...}: since d *= 2 never leaves zero,
+// a non-positive Min would otherwise make After return 0 on every attempt
+// forever — a restart loop against the Docker daemon with no wait at all.
+// Nothing else in this file exercises a non-positive Min, so without this
+// test the guard could be deleted silently.
+func TestBackoffFailsSafeWhenMinIsNotPositive(t *testing.T) {
+	b := Backoff{Min: 0, Max: 5 * time.Second}
+	if got := b.After(0); got != b.Max {
+		t.Errorf("After(0) com Min=0 = %v, quer o teto de seguranca %v", got, b.Max)
+	}
+	if got := b.After(3); got != b.Max {
+		t.Errorf("After(3) com Min=0 = %v, quer o teto de seguranca %v", got, b.Max)
 	}
 }
 
@@ -124,6 +147,54 @@ func TestOnUnhealthyBackoffGrowsPerServiceAndResetClearsIt(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), "tentativa=1") {
 		t.Errorf("apos ResetAttempts a contagem devia voltar a tentativa=1, log: %s", buf.String())
+	}
+}
+
+// TestOnUnhealthyIgnoresASecondEventForTheSameServiceInFlight guards the
+// inflight lock added because Watch now dispatches OnUnhealthy in a
+// goroutine per event (docker.go): without the lock, a second unhealthy
+// event for a container already backing off would race a second, concurrent
+// restart of the same container.
+func TestOnUnhealthyIgnoresASecondEventForTheSameServiceInFlight(t *testing.T) {
+	// Sem a trava por servico, despachar em goroutine faria dois eventos
+	// seguidos do mesmo container disparar dois restarts concorrentes.
+	r := &fakeRestarter{}
+	w := &Watcher{Restarter: r, Backoff: Backoff{Min: 50 * time.Millisecond, Max: 50 * time.Millisecond}, Log: discardLogger()}
+	var wg sync.WaitGroup
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); _ = w.OnUnhealthy(context.Background(), "abc", "s") }()
+	}
+	wg.Wait()
+	if len(r.calls) != 1 {
+		t.Errorf("chamadas = %d, quer 1: eventos concorrentes do mesmo servico nao podem duplicar restart", len(r.calls))
+	}
+}
+
+// TestOnUnhealthyForOneServiceDoesNotBlockAnother is the other half of the
+// same fix: the inflight lock alone would only serialize a single service's
+// own events, not free up the reader for OTHER services. This proves the
+// concurrent dispatch itself works — three different services back off in
+// parallel, not one after another — which is what protects a correlated
+// incident (several services going unhealthy together under memory
+// pressure, exactly what MemoryTracker exists to catch) from having the
+// second and third service's restart queued behind the first's backoff.
+func TestOnUnhealthyForOneServiceDoesNotBlockAnother(t *testing.T) {
+	// O backoff de um servico nao pode atrasar o de outro.
+	r := &fakeRestarter{}
+	w := &Watcher{Restarter: r, Backoff: Backoff{Min: 300 * time.Millisecond, Max: 300 * time.Millisecond}, Log: discardLogger()}
+	inicio := time.Now()
+	var wg sync.WaitGroup
+	for _, svc := range []string{"a", "b", "c"} {
+		wg.Add(1)
+		go func(s string) { defer wg.Done(); _ = w.OnUnhealthy(context.Background(), "id-"+s, s) }(svc)
+	}
+	wg.Wait()
+	if d := time.Since(inicio); d > 900*time.Millisecond {
+		t.Errorf("levou %v: os tres backoffs correram em serie em vez de em paralelo", d)
+	}
+	if len(r.calls) != 3 {
+		t.Errorf("chamadas = %d, quer 3", len(r.calls))
 	}
 }
 

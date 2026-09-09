@@ -24,10 +24,16 @@ type Backoff struct {
 	Min, Max time.Duration
 }
 
-// After returns the wait before the (attempt+1)-th restart try: Min on the
-// first attempt (attempt == 0), doubling each subsequent attempt, capped at
-// Max.
+// After returns the wait before the (attempt+1)-th restart try: it starts at
+// Min, doubles each subsequent attempt, and the result is always capped at
+// Max (including when Max < Min).
 func (b Backoff) After(attempt int) time.Duration {
+	if b.Min <= 0 {
+		// d *= 2 never leaves zero, so a non-positive Min would return 0 on
+		// every attempt forever — a tight restart loop with no wait at all.
+		// Fail to the safe side instead: back off the full Max.
+		return b.Max
+	}
 	d := b.Min
 	for i := 0; i < attempt; i++ {
 		d *= 2
@@ -49,20 +55,46 @@ type Watcher struct {
 
 	mu       sync.Mutex
 	attempts map[string]int
+	inflight map[string]bool
 }
 
 // OnUnhealthy waits out the backoff for this service's current attempt count
 // and then restarts the container. It is the only place in the control plane
 // that reacts to a container going unhealthy — Docker and Compose only watch
 // exit codes.
+//
+// The caller (Watch, in docker.go) dispatches this concurrently per event so
+// that one service's backoff does not stall the reading of every other
+// service's events — the scenario this matters most for is exactly what
+// MemoryTracker exists to catch: memory pressure taking down several
+// services at once. Concurrent dispatch means a service already backing off
+// can receive a second unhealthy event before the first finishes; the
+// inflight guard below drops that second call instead of racing a second
+// restart of the same container.
 func (w *Watcher) OnUnhealthy(ctx context.Context, containerID, service string) error {
 	w.mu.Lock()
+	if w.inflight == nil {
+		w.inflight = map[string]bool{}
+	}
+	if w.inflight[service] {
+		// Already backing off this service; a second event must not queue a
+		// concurrent restart of the same container.
+		w.mu.Unlock()
+		return nil
+	}
+	w.inflight[service] = true
 	if w.attempts == nil {
 		w.attempts = map[string]int{}
 	}
 	n := w.attempts[service]
 	w.attempts[service] = n + 1
 	w.mu.Unlock()
+
+	defer func() {
+		w.mu.Lock()
+		delete(w.inflight, service)
+		w.mu.Unlock()
+	}()
 
 	wait := w.Backoff.After(n)
 	w.Log.Warn("servico unhealthy, reiniciando",
