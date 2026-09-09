@@ -1,0 +1,10 @@
+# Gerado por homelabd. Nao edite: suas mudancas serao sobrescritas.
+
+{
+	auto_https disable_redirects
+}
+
+:443 {
+	tls internal
+	respond "host desconhecido" 421
+}
