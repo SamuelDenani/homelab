@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"syscall"
 	"time"
 
@@ -80,6 +81,16 @@ func runDaemon(dev bool) error {
 				timer.Stop()
 			}
 			timer = time.AfterFunc(debounce, func() {
+				// A panic in one apply cycle must not take down the daemon: the
+				// event watcher (and with it the unhealthy restart) and the API
+				// server live in this same process. Same policy as the failed
+				// boot apply — log loudly, keep serving.
+				defer func() {
+					if r := recover(); r != nil {
+						log.Error("panico no ciclo de apply, daemon segue no ar",
+							"panico", r, "stack", string(debug.Stack()))
+					}
+				}()
 				if _, err := applier.Apply(ctx); err != nil {
 					log.Error("apply falhou, a configuracao anterior segue rodando", "erro", err)
 					return
