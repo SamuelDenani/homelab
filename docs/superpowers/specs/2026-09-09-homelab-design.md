@@ -51,7 +51,7 @@ O default de `gpu_mem` em modelos de 1GB é 76MB; baixar para 16 no `config.txt`
 | journald volátil (`RuntimeMaxUse=32M`, teto imposto) | 32 |
 | dnsmasq (apt, no host) | 1 |
 | Caddy (proxy + TLS + CA interna, mesmo processo) | 16 |
-| portal (Go: SPA + login + forward-auth) | 15 |
+| portal (Go: HTML embutido + login + forward-auth) | 15 |
 | homelabd (Go, binário systemd no host) | 15 |
 | zot-minimal (registry OCI) | 22 |
 | page cache reservado | 120 |
@@ -105,7 +105,7 @@ Pi ela será menor — o SO do Pi OS Lite não é o mesmo da VM.
 |---|---|---|
 | Definição de serviço | **Docker Compose**, com metadado em label | Ver §4.1 |
 | Linguagem do servidor | **Go** | 9,1MB medidos para binário com SDK do Docker + HTTP, contra 45,5MB de um Node 22 vazio e 29,8MB de Python com docker-py. Binário estático, cross-compila do Mac, e o SDK oficial do Docker é em Go |
-| Front | **SPA estática** | Buildada no Mac, servida como arquivo. Custo de RAM zero. SSR seria um processo vivo permanente para entregar um portal que lista links |
+| Front | **Go templates + HTMX, embutidos no binário** | Sem passo de build, sem `node_modules`, nada que envelheça. O binário serve o HTML com `embed`, e o HTMX (um script de ~14KB) cobre o que o portal precisa: trocar de aba, filtrar a sidebar e receber o log ao vivo por SSE. Um toolchain de front num homelab mantido por uma pessoa é passivo de manutenção, e aqui ele não compraria quase nada — o portal é uma lista de links mais um stream de log. Custo de RAM continua desprezível: o HTML sai do próprio processo que já existe |
 | Proxy + TLS | **Caddy 2** com `tls internal` | 16MB com proxy e CA no mesmo processo. Traefik não emite certificado — exigiria step-ca junto, totalizando 68MB de RAM e 421MB de cartão contra 16MB e 85MB |
 | Auth | **Serviço próprio em Go**, fundido ao portal | Requisito central é role por serviço. tinyauth (6,9MB) **não tem grupos para usuário local** — só lista literal de usernames por app — logo não atende. Authelia tem RBAC nativo mas custa 53–61MB ociosos e tem pico de memória acionável por não-autenticado (risco R2). Serviço próprio: 1,3MB |
 | Control plane | **Binário Go no host, via systemd** | Dispensa container, shim e socket-proxy. Destrava o stream `GET /events` do Docker |
@@ -203,7 +203,7 @@ raiz continua a mesma, então nenhum dispositivo precisa reinstalar nada.
    DNS ──────:53─────▶│                                    │                │
                       │   docker compose -p homelab ───────┼─────────────   │
                       │     ├─ caddy       proxy + TLS + forward-auth       │
-                      │     ├─ portal      SPA + /login + /auth/verify      │
+                      │     ├─ portal      HTML + /login + /auth/verify     │
                       │     ├─ zot         registry OCI                     │
                       │     └─ relatorios-semanais         ← piloto         │
                       └─────────────────────────────────────────────────────┘
@@ -215,7 +215,7 @@ raiz continua a mesma, então nenhum dispositivo precisa reinstalar nada.
 
 **`caddy`** — proxy, terminação TLS, CA interna, e o ponto onde o forward-auth acontece.
 
-**`portal`** — binário Go que serve a SPA estática, `/login`, o endpoint `/auth/verify` do
+**`portal`** — binário Go que serve o HTML embutido, `/login`, o endpoint `/auth/verify` do
 forward-auth, o catálogo e a aba de Diagnóstico.
 
 **`zot-minimal`** — registry OCI local.
@@ -806,7 +806,7 @@ Desenvolvimento por TDD: teste antes da implementação em cada unidade acima.
 **Entra:** VM Lima e checklist de bootstrap · dnsmasq com wildcard · Caddy com `tls internal`,
 forward-auth e allowlist de IP · zot-minimal · `homelabd` (watch, materialização de segredos,
 validação, geração do Caddyfile, apply via Compose, stream de eventos, restart de `unhealthy`,
-API em socket unix, `portal.json`) · `homelabctl` incluindo `image import` · portal (SPA, `/login`,
+API em socket unix, `portal.json`) · `homelabctl` incluindo `image import` · portal (HTML embutido, `/login`,
 `/auth/verify`, catálogo com sidebar, aba de Diagnóstico com log ao vivo, status e config
 resolvida, botões de restart e redeploy) · roles, usuários e `homelab.auth` · o app de relatórios semanais como
 serviço piloto.
