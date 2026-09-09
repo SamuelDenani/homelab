@@ -98,6 +98,35 @@ func TestMaterializeWritesNothingWhenAnyNameIsMissing(t *testing.T) {
 	}
 }
 
+func TestMaterializeCreatesTheParentDirectoryAt0750(t *testing.T) {
+	// /run/homelab so existe depois que o systemd sobe o homelabd. Um
+	// `homelab apply` manual durante o bootstrap e o primeiro comando que o
+	// operador digita, e MkdirAll aplicaria o mesmo modo a pai e filho se nao
+	// fosse feito em duas chamadas - trancando irmaos como portal.json e o
+	// socket da API atras de um 0700 que o operador nunca escolheu.
+	base := t.TempDir()
+	dir := filepath.Join(base, "homelab", "secrets")
+	if err := (Secrets{"tok": "abc"}).Materialize(dir, []string{"tok"}); err != nil {
+		t.Fatalf("Materialize falhou com o pai ausente: %v", err)
+	}
+
+	parent, err := os.Stat(filepath.Dir(dir))
+	if err != nil {
+		t.Fatalf("diretorio pai nao foi criado: %v", err)
+	}
+	if perm := parent.Mode().Perm(); perm != 0o750 {
+		t.Errorf("modo do pai = %04o, quer 0750 (igual ao RuntimeDirectoryMode)", perm)
+	}
+
+	leaf, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("diretorio de segredos nao foi criado: %v", err)
+	}
+	if perm := leaf.Mode().Perm(); perm != 0o700 {
+		t.Errorf("modo do diretorio de segredos = %04o, quer 0700", perm)
+	}
+}
+
 func TestLoadSecretsRejectsEmptyValue(t *testing.T) {
 	// `tok:` with no value decodes to an empty string without erroring. In a
 	// secrets file, that is a security bug by omission.

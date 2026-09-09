@@ -58,6 +58,22 @@ func (s Secrets) Resolve(ref SecretRef) (string, error) {
 // stops existing on disk. Only secrets the Compose file references are written;
 // user password hashes never touch the filesystem.
 func (s Secrets) Materialize(dir string, names []string) error {
+	// RuntimeDirectory only exists once systemd has started homelabd, and
+	// MkdirAll applies the same mode to every directory it has to create,
+	// parent included. A manual `homelab apply` during bootstrap - before the
+	// service was ever enabled - is the first command an operator runs, so
+	// this call can be the one that creates /run/homelab itself.
+	//
+	// The parent is created 0750 on purpose, matching RuntimeDirectoryMode in
+	// homelabd.service: siblings another process has to reach - portal.json,
+	// the API socket - must not end up behind a 0700 the operator never
+	// chose. Only the secrets directory itself, created next, stays 0700:
+	// nothing but this process needs to read what's in it.
+	if parent := filepath.Dir(dir); parent != "" && parent != "." {
+		if err := os.MkdirAll(parent, 0o750); err != nil {
+			return fmt.Errorf("criando %s: %w", parent, err)
+		}
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("criando %s: %w", dir, err)
 	}

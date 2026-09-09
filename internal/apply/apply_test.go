@@ -401,3 +401,24 @@ func TestApplyRefusesWhenAnotherProcessHoldsTheLock(t *testing.T) {
 		t.Fatalf("erro = %v, quer recusar por lock de outro processo", err)
 	}
 }
+
+func TestLockApplyCreatesTheParentDirectory(t *testing.T) {
+	// /run/homelab so existe depois que o systemd sobe o homelabd. Um
+	// `homelab apply` manual durante o bootstrap e o primeiro comando que o
+	// operador digita, e O_CREATE nao cria diretorio pai.
+	base := t.TempDir()
+	lock := filepath.Join(base, "homelab", "apply.lock")
+	unlock, err := lockApply(lock)
+	if err != nil {
+		t.Fatalf("lockApply falhou com o pai ausente: %v", err)
+	}
+	defer unlock()
+
+	info, err := os.Stat(filepath.Dir(lock))
+	if err != nil {
+		t.Fatalf("diretorio pai nao foi criado: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o750 {
+		t.Errorf("modo do pai = %04o, quer 0750 (igual ao RuntimeDirectoryMode)", perm)
+	}
+}

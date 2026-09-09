@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 	"syscall"
 
@@ -132,6 +133,21 @@ func (a *Applier) Validate(ctx context.Context) (*Result, error) {
 // cannot see it. Failing fast beats blocking: whoever typed the command wants
 // to know the daemon is mid-apply, not hang.
 func lockApply(path string) (func(), error) {
+	// RuntimeDirectory only exists once systemd has started homelabd, and
+	// O_CREATE does not create parent directories. A manual `homelab apply`
+	// during bootstrap - before the service was ever enabled - is the first
+	// command an operator runs, and it would otherwise fail with a bare ENOENT
+	// that says nothing about the cause.
+	//
+	// 0750 on purpose, matching RuntimeDirectoryMode in homelabd.service: if
+	// this call is the one that creates /run/homelab, siblings that another
+	// process has to reach - portal.json, the API socket - must not end up
+	// behind a 0700 the operator never chose.
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			return nil, fmt.Errorf("criando %s: %w", dir, err)
+		}
+	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("abrindo o lock de apply %s: %w", path, err)
