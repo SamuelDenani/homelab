@@ -13,3 +13,6 @@ secrets.*.yml
 
 # estado de runtime
 /run/
+
+# copia solta do binario, criada ao instalar na VM
+/homelab
