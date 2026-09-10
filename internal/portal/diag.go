@@ -371,7 +371,6 @@ func (s *Server) logs(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	flusher, _ := w.(http.Flusher)
 	rc := http.NewResponseController(w)
 
 	// Fixed-size buffer, read-escape-write-flush per chunk: at no point does
@@ -419,8 +418,27 @@ func (s *Server) logs(w http.ResponseWriter, r *http.Request) {
 				// that simply stopped producing output.
 				return
 			}
-			if flusher != nil {
-				flusher.Flush()
+			// rc.Flush(), never a raw w.(http.Flusher) type assertion: cmd/portal
+			// wraps every handler's ResponseWriter in its own statusWriter
+			// (withAccessLog, cmd/portal/main.go), and a type assertion sees only
+			// the concrete type sitting directly in the interface value -- it
+			// does not look past a wrapper the way http.ResponseController does
+			// (it follows an optional Unwrap() http.ResponseWriter method).
+			// Before statusWriter grew that method, w.(http.Flusher) here
+			// silently yielded false in production, forever: nothing ever
+			// flushed, so a quiet container's tail sat in net/http's own buffer
+			// until it filled (roughly 2KB) instead of reaching the browser as
+			// each chunk arrived. Tolerated the same way SetWriteDeadline's
+			// error is tolerated just above: http.ErrNotSupported means this
+			// particular connection cannot flush (httptest.ResponseRecorder in
+			// this package's own tests has no Unwrap chain to walk and no
+			// FlushError, so it hits this case too, though it happens to
+			// implement Flush() directly and never reaches ErrNotSupported) --
+			// proceed without one. Any OTHER error means the connection is in a
+			// state this handler no longer understands, and ends the stream
+			// exactly like a failed write does.
+			if err := rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+				return
 			}
 		}
 		if rerr != nil {

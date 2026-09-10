@@ -79,15 +79,61 @@ func wantsHTML(r *http.Request) bool {
 // returnURL's redirect target. Both DenyNoSession responses — the 302
 // Location header and the 401's X-Homelab-Login header — point at this
 // exact same URL; only the delivery mechanism differs by audience.
+//
+// This is an absolute URL (scheme and host included), unlike
+// sessionUser's own redirect to /login in catalog.go: verify runs for a
+// request arriving on a DIFFERENT host (the service the proxy is fronting),
+// so a bare "/login" would resolve, in the browser, against that service's
+// own origin instead of the portal's. Both call sites still funnel their
+// destination through loginQuery, below, so there is exactly one place that
+// assembles a "/login?redirect=..." query string.
 func loginRedirectURL(r *http.Request, domain string) string {
 	u := url.URL{
 		Scheme:   "https",
 		Host:     domain,
 		Path:     "/login",
-		RawQuery: url.Values{"redirect": {returnURL(r, domain)}}.Encode(),
+		RawQuery: loginQuery(returnURL(r, domain)),
 	}
 	return u.String()
 }
+
+// loginQuery builds the "redirect=" query string /login expects, from dest —
+// the exact value loginSubmit (login.go) later hands to safeRedirect. Both
+// places in this package that send a browser to /login (loginRedirectURL,
+// just above, and sessionUser in catalog.go) funnel their destination
+// through this one function, so there is exactly one implementation of "how
+// does /login's redirect parameter get built" — not two that can silently
+// disagree, which is exactly what had happened before this fix: sessionUser
+// used to redirect to a bare "/login" with no destination at all, so a
+// session that expired while the user was on /diag sent them back to the
+// catalog root after re-authenticating instead of back to /diag, while
+// verify's redirect (this function) always preserved it.
+func loginQuery(dest string) string {
+	return url.Values{"redirect": {dest}}.Encode()
+}
+
+// HeaderUser and HeaderRoles are the two identity headers verify sets on a
+// request it allows through (the Allow case in verify, below). They are
+// exported -- not just local string literals -- specifically so
+// internal/caddy/generate_test.go can assert, mechanically, that its own
+// identityHeaders (the headers Caddy strips from the client and copies from
+// forward_auth's response — internal/caddy/generate.go) never falls behind
+// this package's actual behavior. See IdentityHeaders and that test's
+// comment: identityHeaders' completeness is the whole system's central
+// security claim (anyone who can forge one of these headers is admin), and
+// before that test existed only a comment enforced it.
+const (
+	HeaderUser  = "X-Homelab-User"
+	HeaderRoles = "X-Homelab-Roles"
+)
+
+// IdentityHeaders lists every header verify sets when it allows a request
+// through. Deliberately NOT including X-Homelab-Login here: verify only ever
+// sets that on a 401 going straight back to the client, never on an Allow
+// response forward_auth's copy_headers would move into the proxied request —
+// see internal/caddy/generate.go's own comment on identityHeaders for the
+// other half of this reasoning.
+var IdentityHeaders = []string{HeaderUser, HeaderRoles}
 
 // verify is what the proxy calls before letting any request through. 200
 // means allow, and the identity headers it sets here are the only ones a
@@ -103,6 +149,13 @@ func loginRedirectURL(r *http.Request, domain string) string {
 // change or a revocation (bumping session_epoch) takes effect on the very
 // next request instead of the next login.
 func (s *Server) verify(w http.ResponseWriter, r *http.Request) {
+	// Set on every outcome (allow, redirect, 401, 403, 503), before any of
+	// them write a status: this response decides or carries identity on
+	// every call, so a cache or an intermediary must never reuse it for a
+	// different request, and a browser must never guess its Content-Type
+	// from sniffed content instead of what this handler actually declares.
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	v := s.view()
 	if v == nil {
 		// No view means we know neither who exists nor what is routed.
@@ -149,7 +202,7 @@ func (s *Server) verify(w http.ResponseWriter, r *http.Request) {
 		// X-Homelab-User is what "identity known" means here, independent
 		// of how many roles that identity has.
 		if user != "" {
-			w.Header().Set("X-Homelab-User", user)
+			w.Header().Set(HeaderUser, user)
 			// Comma-joined: a role name containing a comma would silently
 			// split into two roles on the far side of this header. Role
 			// names are operator input from homelab.yml, not attacker
@@ -161,7 +214,7 @@ func (s *Server) verify(w http.ResponseWriter, r *http.Request) {
 			// endpoint is not the right place to reject a configuration
 			// problem that internal/config should catch at `homelab apply`
 			// time instead.
-			w.Header().Set("X-Homelab-Roles", strings.Join(roles, ","))
+			w.Header().Set(HeaderRoles, strings.Join(roles, ","))
 		}
 		w.WriteHeader(http.StatusOK)
 	case authz.DenyNoSession:

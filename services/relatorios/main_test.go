@@ -398,6 +398,27 @@ func TestLogRequisicaoOmiteUsuarioQuandoHeaderAusente(t *testing.T) {
 	}
 }
 
+// TestStatusRecorderUnwrapExposesTheRealResponseWriter fecha, por simetria,
+// a metade do Achado 1 da revisao final que se aplica a este servico:
+// cmd/portal/main.go's statusWriter (o wrapper irmao deste, em outro
+// processo) ficava sem um metodo Unwrap, e isso desligava, em silencio,
+// tanto o flush quanto o deadline deslizante de qualquer handler que
+// chamasse http.NewResponseController atraves dele -- exatamente o que
+// aconteceu com o stream de log de /diag/logs (internal/portal/diag.go).
+// Este servico nao serve stream nenhum hoje (ver o comentario do Unwrap em
+// main.go), entao nao ha um handler de producao para expor a lacuna -- mas
+// o metodo em si e testavel isolado, sem precisar de um handler que
+// estraga: Unwrap tem que devolver exatamente o ResponseWriter original que
+// entrou no wrapper, para que http.ResponseController consiga atravessar
+// este wrapper no dia em que este servico ganhar uma resposta em stream.
+func TestStatusRecorderUnwrapExposesTheRealResponseWriter(t *testing.T) {
+	var w http.ResponseWriter = httptest.NewRecorder()
+	rec := &statusRecorder{ResponseWriter: w}
+	if got := rec.Unwrap(); got != w {
+		t.Errorf("Unwrap() = %v, quer o ResponseWriter original embrulhado (%v)", got, w)
+	}
+}
+
 func TestLogRequisicaoRegistraUsuarioQuandoHeaderPresente(t *testing.T) {
 	h, buf := srvComLog(t)
 	r := httptest.NewRequest(http.MethodGet, "/", nil)

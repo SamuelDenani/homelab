@@ -35,20 +35,35 @@ func (s *Server) sessionUser(w http.ResponseWriter, r *http.Request) (v *portalv
 	}
 	c, err := r.Cookie(CookieName)
 	if err != nil {
-		http.Redirect(w, r, "/login", http.StatusFound)
+		s.redirectToLogin(w, r)
 		return nil, "", 0, false
 	}
 	user, epoch, err = s.opts.Sessions.Verify(c.Value)
 	if err != nil {
-		http.Redirect(w, r, "/login", http.StatusFound)
+		s.redirectToLogin(w, r)
 		return nil, "", 0, false
 	}
 	u, exists := v.Users[user]
 	if !exists || u.SessionEpoch != epoch {
-		http.Redirect(w, r, "/login", http.StatusFound)
+		s.redirectToLogin(w, r)
 		return nil, "", 0, false
 	}
 	return v, user, epoch, true
+}
+
+// redirectToLogin sends the browser to /login, carrying the CURRENT
+// request's own URL as the redirect target — unlike verify.go's
+// loginRedirectURL, this runs for a request that is already ON the portal
+// (catalog, diag, the log stream), so a same-site path is enough; there is
+// no other host to reconstruct the way verify's returnURL has to. Before
+// this existed, every caller of sessionUser sent an expired or missing
+// session to a bare "/login", which lost the destination entirely: a
+// session that expired while the user was reading /diag landed them back on
+// the catalog root after re-authenticating, not back on /diag. loginQuery
+// (verify.go) is the same query-building verify itself uses, so both of this
+// package's "send them to login" paths agree on exactly one implementation.
+func (s *Server) redirectToLogin(w http.ResponseWriter, r *http.Request) {
+	http.Redirect(w, r, "/login?"+loginQuery(r.URL.RequestURI()), http.StatusFound)
 }
 
 // visibleServices runs the exact same authorization decision the proxy runs
@@ -76,6 +91,12 @@ func (s *Server) catalog(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// Identity content, one user's own: a cache or a browser's
+	// back-forward store must never replay it for someone else on the
+	// same machine, and nosniff keeps a browser from ever guessing this
+	// HTML is something other than what it says it is.
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	s.render(w, http.StatusOK, "catalog.html", catalogData{
 		Title:    "ferramentas",
 		Dominio:  v.Domain,

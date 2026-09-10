@@ -23,6 +23,14 @@ func (s *Server) loginForm(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) renderLogin(w http.ResponseWriter, code int, erro string) {
+	// Every response this page can produce carries a password field (or is
+	// one submission away from having just carried one): a cache or a
+	// browser's back-forward store must never replay it, and nosniff keeps
+	// a browser from ever guessing this HTML is something other than what
+	// it says it is. renderLogin is the one choke point every GET /login
+	// and POST /login response passes through, success or failure alike.
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	s.render(w, code, "login.html", pageData{Title: "entrar", Erro: erro})
 }
 
@@ -102,7 +110,17 @@ func (s *Server) loginSubmit(w http.ResponseWriter, r *http.Request) {
 		s.renderLogin(w, http.StatusInternalServerError, "nao consegui abrir a sessao")
 		return
 	}
-	http.SetCookie(w, s.cookie(v.Domain, tok, 0))
+	// MaxAge matches the session's own TTL (session.Manager.TTL — sessionTTL,
+	// 7 days, in cmd/portal/main.go). This was an oversight, not a decision:
+	// a literal 0 here makes MaxAge unset, which is Set-Cookie's syntax for
+	// "no Max-Age attribute at all" — a browser-session cookie, gone the
+	// moment the browser closes, regardless of how much of the week-long TTL
+	// the token underneath it still has left. Nothing else in this codebase
+	// argues for that: the TTL exists to bound how long a token is good for,
+	// session_epoch exists to revoke it early, and both assume the token
+	// outlives a single browser session, not that closing a tab is itself a
+	// logout.
+	http.SetCookie(w, s.cookie(v.Domain, tok, int(s.opts.Sessions.TTL.Seconds())))
 	http.Redirect(w, r, safeRedirect(r.URL.Query().Get("redirect"), v.Domain), http.StatusSeeOther)
 }
 

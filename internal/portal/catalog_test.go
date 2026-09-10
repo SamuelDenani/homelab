@@ -36,6 +36,20 @@ func TestCatalogRedirectsAnonymousToLogin(t *testing.T) {
 	}
 }
 
+// TestCatalogCarriesNoStoreAndNosniff fecha o Achado 6 da revisao final: o
+// catalogo mostra a identidade e as roles do usuario logado, e nao pode ser
+// guardado por um cache compartilhado nem sofrer sniffing de tipo de
+// conteudo.
+func TestCatalogCarriesNoStoreAndNosniff(t *testing.T) {
+	rec := get(t, srv(t), "/", sessionCookie(t, "fulano", 1))
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q, quer no-store", got)
+	}
+	if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Errorf("X-Content-Type-Options = %q, quer nosniff", got)
+	}
+}
+
 func TestCatalogShowsOnlyWhatTheRoleReaches(t *testing.T) {
 	// fulano tem a role casa: alcanca o zot, nao alcanca midias.
 	rec := get(t, srv(t), "/", sessionCookie(t, "fulano", 1))

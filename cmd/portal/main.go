@@ -80,6 +80,24 @@ func (w *statusWriter) WriteHeader(code int) {
 	w.ResponseWriter.WriteHeader(code)
 }
 
+// Unwrap exposes the wrapped http.ResponseWriter so http.ResponseController
+// can see past this wrapper to the real connection underneath. Without this,
+// ResponseController's own lookup (a type switch on http.ResponseWriter,
+// falling back to an optional Unwrap() http.ResponseWriter method) stops at
+// statusWriter -- which implements neither Flusher nor the deadline setters
+// itself -- and every call through it fails with http.ErrNotSupported, even
+// though the real *http.response one layer down supports all of them fine.
+// That is exactly what silently defeated internal/portal/diag.go's log
+// stream once withAccessLog started wrapping every handler: no flush ever
+// reached the client, and the sliding write deadline that is supposed to
+// reap a stalled reader never armed. A bare type assertion (w.(http.Flusher))
+// would NOT be fixed by this alone -- Go's type assertions do not traverse
+// Unwrap, only http.ResponseController does -- which is why diag.go also had
+// to move off that assertion and onto http.NewResponseController(w).Flush().
+func (w *statusWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 // withAccessLog logs one line per request: method, path, remote address,
 // status and duration. This is the only logging added to the portal's
 // request path by this task — see the task-10 report for what is

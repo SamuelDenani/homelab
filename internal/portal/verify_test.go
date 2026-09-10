@@ -51,6 +51,28 @@ func TestVerifyAllowsAndInjectsIdentity(t *testing.T) {
 	}
 }
 
+// TestVerifyCarriesNoStoreAndNosniffOnEveryOutcome fecha o Achado 6 da
+// revisao final: /auth/verify decide ou carrega identidade em toda
+// resposta -- inclusive quando nega -- e nenhuma delas pode ser guardada por
+// um cache compartilhado nem sofrer sniffing de tipo de conteudo. Os
+// headers sao setados no topo de verify() (verify.go), antes de qualquer
+// ramo escrever um status, entao um caso de allow e um de deny bastam para
+// provar que os dois ramos principais herdam o mesmo tratamento.
+func TestVerifyCarriesNoStoreAndNosniffOnEveryOutcome(t *testing.T) {
+	casos := map[string]*httptest.ResponseRecorder{
+		"allow": verifyReq(t, srv(t), "zot.denanis.lan", sessionCookie(t, "fulano", 1), nil),
+		"deny":  verifyReq(t, srv(t), "midias.denanis.lan", sessionCookie(t, "fulano", 1), nil),
+	}
+	for nome, rec := range casos {
+		if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Errorf("%s: Cache-Control = %q, quer no-store", nome, got)
+		}
+		if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Errorf("%s: X-Content-Type-Options = %q, quer nosniff", nome, got)
+		}
+	}
+}
+
 func TestVerifyForbidsWithoutTheRole(t *testing.T) {
 	rec := verifyReq(t, srv(t), "midias.denanis.lan", sessionCookie(t, "fulano", 1), nil)
 	if rec.Code != http.StatusForbidden {

@@ -102,6 +102,26 @@ func (w *statusRecorder) Write(b []byte) (int, error) {
 	return w.ResponseWriter.Write(b)
 }
 
+// Unwrap exposes the wrapped http.ResponseWriter to http.ResponseController.
+// Harmless as a no-op today: this service serves no streams, http.ServeContent
+// (the download handler, below) does its own thing entirely through the
+// http.ResponseWriter interface, and nothing here ever reaches for a Flusher
+// or a per-write deadline. It is added anyway, for symmetry with
+// cmd/portal's statusWriter (cmd/portal/main.go) and as a preemptive fix: a
+// review of that wrapper found that wrapping a ResponseWriter without an
+// Unwrap method silently breaks http.ResponseController for any handler
+// underneath it -- Flush and the deadline setters all report
+// http.ErrNotSupported instead of reaching the real connection, because a
+// type switch (which is how ResponseController finds them) does not see past
+// a wrapper the way a type assertion superficially might. That defect went
+// unnoticed in cmd/portal for a whole review cycle because nothing there
+// streamed a response at the time. The day this service grows a streaming
+// response of its own (a live tail, a chunked report generator), this method
+// is what stops that exact defect from repeating here.
+func (w *statusRecorder) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 // logMiddleware logs exactly one line per request, after the handler
 // finishes, so the pilot's request pattern is visible in `docker logs`
 // without any individual handler needing to know about logging. Before

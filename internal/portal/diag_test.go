@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -34,6 +35,33 @@ func TestDiagRequiresSuperuser(t *testing.T) {
 func TestDiagRedirectsAnonymous(t *testing.T) {
 	if rec := get(t, srv(t), "/diag", nil); rec.Code != http.StatusFound {
 		t.Errorf("codigo = %d, quer 302", rec.Code)
+	}
+}
+
+// TestDiagSessionRedirectPreservesTheOriginalDestination fecha o Achado 4 da
+// revisao final: sessionUser (catalog.go) mandava toda sessao ausente,
+// invalida ou revogada para um "/login" nu, sem destino nenhum -- diferente
+// de verify.go, que sempre preserva para onde o usuario ia (ver
+// TestVerifyRedirectPreservesTheOriginalService). Uma sessao que expira
+// enquanto o usuario esta em /diag caia na raiz do catalogo depois de logar
+// de novo, nunca de volta em /diag. redirectToLogin agora usa a URL da
+// PROPRIA requisicao como destino -- nao a de verify.go, que reconstroi um
+// host diferente (o servico atras do proxy): aqui a requisicao ja e no
+// proprio portal.
+func TestDiagSessionRedirectPreservesTheOriginalDestination(t *testing.T) {
+	rec := get(t, srv(t), "/diag", nil)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("codigo = %d, quer 302", rec.Code)
+	}
+	loc, err := url.Parse(rec.Header().Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loc.Path != "/login" {
+		t.Errorf("Location aponta para o caminho %q, quer /login", loc.Path)
+	}
+	if got := loc.Query().Get("redirect"); got != "/diag" {
+		t.Errorf("redirect = %q, quer /diag: uma sessao que expira em /diag tem que voltar para /diag depois do login, nao para a raiz do catalogo", got)
 	}
 }
 

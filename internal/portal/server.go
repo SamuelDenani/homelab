@@ -39,7 +39,6 @@ type Options struct {
 	ViewPath string
 	Sessions *session.Manager
 	Limiter  *Limiter
-	Now      func() time.Time
 
 	// HomelabdSocket is the path to the unix socket homelabd's API
 	// (internal/api) listens on. The diagnostics page (diag.go) is the only
@@ -170,9 +169,6 @@ func (s *Server) render(w http.ResponseWriter, code int, page string, data any) 
 // this package can reach fields like pages and decoyHash directly. NewServer
 // is the public constructor and adds the routing on top.
 func newServer(opts Options) (*Server, error) {
-	if opts.Now == nil {
-		opts.Now = time.Now
-	}
 	pages, err := loadPages(templatesFS)
 	if err != nil {
 		return nil, fmt.Errorf("carregando templates: %w", err)

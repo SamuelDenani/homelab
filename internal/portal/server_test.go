@@ -240,6 +240,71 @@ func TestLoginWithGoodCredentialsSetsTheCookie(t *testing.T) {
 	}
 }
 
+// TestLoginCookieMaxAgeMatchesTheSessionTTL fecha o Achado 5 da revisao
+// final: MaxAge: 0 era um literal fixo, hardcoded -- valor que, no
+// Set-Cookie que sai pela rede, significa "sem atributo Max-Age nenhum", ou
+// seja, um cookie de sessao do NAVEGADOR: fechar a aba desloga o usuario,
+// nao importa quanto reste do TTL de sete dias do token por baixo. Isso foi
+// um descuido, nao uma decisao (ver o comentario em login.go): nada no
+// resto do desenho argumenta por um cookie so-de-sessao. Este teste usa um
+// TTL diferente do default (sessionTTL, definido em cmd/portal/main.go, que
+// este pacote nem importa) de proposito, para nao passar por coincidencia
+// caso o campo MaxAge algum dia fosse preenchido com um numero fixo
+// qualquer em vez de derivado do TTL de verdade.
+func TestLoginCookieMaxAgeMatchesTheSessionTTL(t *testing.T) {
+	ttl := 3 * time.Hour
+	h, err := NewServer(Options{
+		ViewPath: viewFile(t),
+		Sessions: session.NewManager([]byte(chaveDeTeste), ttl),
+		Limiter:  NewLimiter(100, time.Minute),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := post(t, h, "/login", url.Values{"user": {"samuel"}, "password": {senha}})
+	var c *http.Cookie
+	for _, ck := range rec.Result().Cookies() {
+		if ck.Name == CookieName {
+			c = ck
+		}
+	}
+	if c == nil {
+		t.Fatal("cookie de sessao nao foi setado")
+	}
+	if quer := int(ttl.Seconds()); c.MaxAge != quer {
+		t.Errorf("MaxAge = %d, quer %d (o TTL do gerenciador de sessao em segundos): sem isto o cookie vira um cookie de sessao do navegador e o TTL de sete dias fica decorativo", c.MaxAge, quer)
+	}
+}
+
+// TestLoginResponsesCarryNoStoreAndNosniff fecha o Achado 6 da revisao
+// final: a pagina de login carrega um formulario de senha em toda resposta
+// (ou esta a uma submissao de ter carregado uma), e nao pode ser guardada
+// por um cache compartilhado nem sofrer sniffing de tipo de conteudo pelo
+// navegador. GET /login e POST /login com senha errada passam os dois por
+// renderLogin (login.go), o unico choke point das respostas desta pagina --
+// por isso um caso de cada basta para provar que o choke point aplica os
+// dois headers, em vez de precisar cobrir toda combinacao de codigo de
+// resposta.
+func TestLoginResponsesCarryNoStoreAndNosniff(t *testing.T) {
+	checa := func(t *testing.T, rec *httptest.ResponseRecorder) {
+		t.Helper()
+		if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Errorf("Cache-Control = %q, quer no-store", got)
+		}
+		if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Errorf("X-Content-Type-Options = %q, quer nosniff", got)
+		}
+	}
+	t.Run("get", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		srv(t).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/login", nil))
+		checa(t, rec)
+	})
+	t.Run("post-senha-errada", func(t *testing.T) {
+		checa(t, post(t, srv(t), "/login", url.Values{"user": {"samuel"}, "password": {"errada"}}))
+	})
+}
+
 func TestLoginWithWrongPasswordDoesNotSetACookie(t *testing.T) {
 	rec := post(t, srv(t), "/login", url.Values{"user": {"samuel"}, "password": {"errada"}})
 	if rec.Code == http.StatusSeeOther {
