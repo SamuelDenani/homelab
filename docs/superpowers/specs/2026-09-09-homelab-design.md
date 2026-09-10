@@ -554,6 +554,57 @@ O `homelabd` acompanha o pico de memória de cada container e **marca aviso no D
 passar de 80% do limite**, e soma os `mem_limit` declarados reclamando quando o total excede o
 orçamento disponível. Um limite baixo demais aparece como aviso, não como crash misterioso.
 
+### Medição real do teto do `homelabd` (2026-09-10)
+
+**`homelabd` é a exceção à regra de 64m acima, e não por acidente de configuração — por medição.**
+Ele é o único processo Go da casa que shella para o CLI do `docker` (`docker ps`, `docker
+inspect`, `docker logs`, um processo filho de verdade por chamada — `cmd/homelab/state.go`), e
+esses filhos vivem DENTRO do cgroup do `homelabd`, contando contra o mesmo teto que o heap Go
+dele usa. Nenhum dos outros três processos Go (`caddy` é C, mas `portal` e `zot-minimal` contam)
+tem esse custo.
+
+O primeiro incidente real do projeto veio daqui: `/diag` no portal faz fan-out de uma chamada de
+status por serviço gerenciado, cada uma fazendo `homelabd` shellar dois processos `docker`. Cinco
+serviços, cinco chamadas concorrentes, três rajadas seguidas — `MemoryPeak` bateu exatamente nos
+64M de `MemoryMax` e systemd matou a unit por OOM. A correção imediata foi limitar quantos
+shellouts de `docker` o `homelabd` deixa rodar ao mesmo tempo (`maxConcurrentDockerShellouts = 2`,
+`internal/api/server.go`) — mas a medição pós-correção, na mesma VM, mostrou que o teto de 64M em
+si também precisava mudar:
+
+| Concorrência de chamadas | Base (parado) | Pico | % do teto antigo (64M) |
+|---|---:|---:|---:|
+| 1 (serializado, sem paralelismo nenhum) | 33,7MB | 58,7MB | 87% |
+| 2 (o teto novo de shellouts simultâneos) | 36,0MB | 57,9MB | 86% |
+| 5 (a rajada original que derrubou a unit) | 36,7MB | 62,4MB | 93% |
+
+Medido numa VM aarch64 de 1GiB (a mesma que substitui o Pi 3 enquanto o hardware final não chega),
+com cinco serviços gerenciados: `systemctl restart homelabd`, três rodadas de N chamadas
+concorrentes a `GET /services/<nome>/status` por rodada, `systemctl show homelabd -p MemoryPeak`
+lido ao final. Procedência completa e os comandos exatos em
+`.superpowers/sdd/2026-09-09-homelab-marco-2-portal/task-12-report.md`, seção "Teto de memória do
+homelabd".
+
+**A linha que decide é a de concorrência 1.** Mesmo SEM nenhuma sobreposição — um shellout de cada
+vez, nada rodando ao mesmo tempo — o pico já batia 87% do teto. Isso não é um problema de
+concorrência: é `64m` estreito demais para um processo cujo trabalho normal inclui gerar
+subprocessos do CLI do `docker`, do mesmo jeito que a linha "apertado o suficiente... folgado o
+suficiente" acima nunca foi escrita pensando nesse custo. O limite de concorrência (tabela acima,
+linha 2) ajuda — reduz o pico de 93% para 86% na pior rajada — mas não resolve sozinho um teto que
+já estava apertado no caso serializado.
+
+**Decisão: `MemoryMax` do `homelabd` sobe de 64M para 128M, `GOMEMLIMIT` de 57MiB para 115MiB**
+(mesma proporção de ~90% já usada para os processos Compose), em `deploy/homelabd.service`. 128M
+dá ao pico mais alto já medido (62,4MB) quase o dobro de folga (pico em ~49% do teto novo) para
+picos de GC, mais serviços gerenciados no futuro, e chamadas de `docker` mais caras do que as
+medidas até agora — e continua sendo 1/8 da RAM total da máquina. Como `MemoryMax` é teto e não
+reserva, essa mudança não consome nada do orçamento disponível para os serviços do usuário (§3) no
+regime normal: o uso típico medido do `homelabd` (~12-37MB) continua bem abaixo tanto do teto
+antigo quanto do novo — só muda o que acontece na rajada de fan-out, de "mata a unit" para "absorve
+com folga". `GOMEMLIMIT` sobe junto pela mesma razão dada acima para não deixá-lo parado: um alvo
+de GC pensado para um cgroup de 64M, depois que o cgroup real vira 128M, só gera GC mais agressivo
+sem nenhum ganho de segurança — o que realmente ameaça o teto são os processos filhos do `docker`,
+que `GOMEMLIMIT` nem enxerga (ele mira só o heap do próprio processo Go).
+
 ## 7. Fluxos
 
 ### 7.1 Aplicação

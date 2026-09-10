@@ -102,27 +102,58 @@ cp /tmp/compose.bak /etc/homelab/compose.yml
 sleep 3
 
 echo "5. apply (CLI, com o overlay de dev) reconcilia os containers"
-# --dev, nao um `homelab apply` puro: zot passou a homelab.exposure: internal
-# (correcao do 6.5 -- registry OCI nao e somente-leitura, entao auth: none
-# violava a precondicao), e com isso o compose.yml de producao nao tem mais
-# NENHUM servico roteado pelo Caddy. O overlay de dev traz a sonda de
-# roteamento (deploy/compose.dev.yml) que os passos 6-9 usam para continuar
-# provando o roteamento/allowlist/TLS contra um Caddy de verdade. Isso nao
-# tira cobertura do caminho de producao: o boot do homelabd (passo 2, systemd
-# nao passa --dev) ja rodou um apply SEM overlay antes deste, entao
-# `homelab apply` puro ja foi exercitado. Nenhum arquivo muda entre aqui e o
-# passo 12, entao a sonda e o canario ficam de pe ate la sem disputa com o
-# proprio daemon (que so reaplica quando um arquivo muda).
+# --dev, nao um 'homelab apply' puro: zot e private com auth: session desde a
+# Task 11 (o forward-auth existe agora, entao a correcao do 6.5 -- exigir
+# servico somente-leitura para auth: none -- deixou de ser a unica forma de
+# proteger um registro OCI), entao zot GANHA bloco de site em producao pura
+# tambem -- isso NAO e mais o motivo de precisar do overlay. O motivo agora e
+# outro: zot exige sessao, e os passos 6-9 rodam ANTES de qualquer login ser
+# possivel, entao precisam de um servico roteado que NAO exija sessao para
+# continuar provando roteamento/allowlist/TLS isolados do forward-auth -- e
+# isso que a sonda de roteamento (deploy/compose.dev.yml, homelab.auth: none)
+# do overlay de dev fornece. Isso nao tira cobertura do caminho de producao: o
+# boot do homelabd (passo 2, systemd nao passa --dev) ja rodou um apply SEM
+# overlay antes deste, entao 'homelab apply' puro ja foi exercitado -- e ja
+# reconciliou zot roteado e protegido por sessao, o que o passo 3 (validate)
+# confirma sem erro. Nenhum arquivo muda entre aqui e o passo 12, entao a
+# sonda e o canario ficam de pe ate la sem disputa com o proprio daemon (que
+# so reaplica quando um arquivo muda).
 homelab --dev apply || fail "apply falhou"
 docker compose -p homelab ps --status running --format '{{.Service}}' | grep -q caddy || fail "caddy nao subiu"
 docker compose -p homelab ps --status running --format '{{.Service}}' | grep -q zot || fail "zot nao subiu"
 
-echo "6. o Caddyfile gerado e valido; zot (internal) sem rota, a sonda de dev roteada"
+echo "6. o Caddyfile gerado e valido; zot tem forward_auth para o portal; a sonda de dev roteada sem sessao"
+# Assercao do Marco 1 atualizada para o Marco 2 (ver "Assercoes do Marco 1
+# atualizadas" no relatorio desta task). zot deixou de ser
+# homelab.exposure: internal na Task 11: agora e private, auth: session,
+# roles: admin -- o forward-auth existe de verdade, entao a precondicao do
+# 6.5 (servico somente-leitura para dispensar autenticacao) deixou de ser a
+# unica forma de proteger um registro OCI que aceita escrita. Isso significa
+# que zot GANHA bloco de site agora, e esse bloco tem que trazer forward_auth
+# apontando para o portal -- a asercao antiga (zot nunca pode ter bloco de
+# site) media exatamente o oposto do que o sistema faz hoje.
 grep -q ':443 {' /etc/homelab/caddy/Caddyfile || fail "falta o bloco catch-all"
 grep -q 'probe.denanis.lan {' /etc/homelab/caddy/Caddyfile || fail "a sonda de roteamento do overlay de dev nao ganhou bloco de site"
-grep -q 'zot.denanis.lan {' /etc/homelab/caddy/Caddyfile && fail "zot e homelab.exposure: internal desde a correcao do 6.5 (registry OCI nao e somente-leitura) -- nao deveria ganhar bloco de site"
 grep -q 'request_header -X-Homelab-User' /etc/homelab/caddy/Caddyfile || fail "falta descartar header do cliente"
-grep -q 'forward_auth' /etc/homelab/caddy/Caddyfile && fail "Marco 1 nao pode emitir forward_auth"
+
+# Isolado por sed (do 'zot.denanis.lan {' ate a chave de fechamento do
+# BLOCO DE SITE, sem indentacao -- a chave que fecha 'route {' tem uma tab
+# na frente e nao bate com esse padrao) para a asercao de forward_auth valer
+# so para o bloco de zot, nao para o arquivo inteiro: o overlay de dev tem
+# outro servico auth: session (eco, da Task 12), e um grep sem escopo
+# passaria mesmo que o forward_auth de zot estivesse ausente, contanto que o
+# de eco existisse em algum lugar do arquivo.
+zot_block=$(sed -n '/^zot\.denanis\.lan {$/,/^}$/p' /etc/homelab/caddy/Caddyfile)
+[ -n "$zot_block" ] || fail "zot nao ganhou bloco de site no Caddyfile gerado -- zot e private com auth: session desde a Task 11, deveria ter rota"
+echo "$zot_block" | grep -q 'forward_auth portal:8080' || fail "o bloco de zot.denanis.lan nao tem forward_auth apontando para portal:8080 -- zot e auth: session, o gerador deveria ter ligado o proxy ao portal para ele. Bloco: $zot_block"
+
+# A sonda de roteamento e auth: none de proposito -- o oposto tem que ser
+# verdade no bloco DELA: nenhum forward_auth, ou um servico auth: none
+# passaria a exigir sessao por acidente.
+probe_block=$(sed -n '/^probe\.denanis\.lan {$/,/^}$/p' /etc/homelab/caddy/Caddyfile)
+[ -n "$probe_block" ] || fail "nao consegui isolar o bloco de site de probe.denanis.lan no Caddyfile gerado"
+echo "$probe_block" | grep -q 'forward_auth' && fail "a sonda de roteamento (auth: none) ganhou forward_auth no bloco dela -- um servico auth: none nao deveria exigir sessao. Bloco: $probe_block"
+echo "  zot roteado com forward_auth para o portal (auth: session); a sonda de dev roteada sem forward_auth (auth: none)"
 
 echo "7. host desconhecido nao chega em backend"
 # Medido: um host desconhecido nao completa nem o handshake TLS, porque o
@@ -138,21 +169,48 @@ code=${code:-000}
   fail "host desconhecido devolveu $code: quer falha de TLS (000) ou o catch-all (421), nunca resposta de backend"
 
 # SNI de nome conhecido, Host divergente: aqui o handshake completa e quem tem de
-# barrar e o bloco catch-all. Alvo trocado de zot.denanis.lan para
-# probe.denanis.lan: zot e internal agora e nao tem certificado nenhum emitido
-# para o proprio nome (tls internal so emite para nomes presentes na config).
+# barrar e o bloco catch-all. Alvo mantido em probe.denanis.lan, nao movido de
+# volta para zot.denanis.lan, mesmo que zot tenha ganhado bloco de site (e
+# portanto certificado) de novo na Task 11 -- ver "Assercoes do Marco 1
+# atualizadas" no relatorio desta task. Nao e mais porque zot carece de
+# certificado (tem, agora): e que este teste e sobre o bloco catch-all barrar
+# por Host divergente, um mecanismo de roteamento HTTP puro que decide ANTES
+# de qualquer directive de dentro do bloco de um site rodar (forward_auth
+# incluido) -- usar a sonda (auth: none) so mantem o alvo simples e sem
+# nenhuma variavel de sessao no meio, nao muda o que este teste prova. Um 421
+# em zot.denanis.lan provaria exatamente a mesma coisa, pelo mesmo motivo.
 code=$(curl -sk --resolve probe.denanis.lan:443:127.0.0.1 -o /dev/null \
   -w '%{http_code}' -H 'Host: nao-existe.denanis.lan' https://probe.denanis.lan/ 2>/dev/null || true)
 code=${code:-000}
 [ "$code" = "421" ] || fail "Host divergente com SNI conhecido devolveu $code, quer 421 do catch-all"
 
-echo "8. zot (internal) alcancavel so dentro da rede do compose; a sonda de dev prova que o Caddy ainda roteia de verdade"
-# zot nao leva mais rota nenhuma (passo 6 ja confere isso no Caddyfile); aqui
-# confirmamos que exposure: internal significa "alcancavel por quem
-# compartilha rede", nao "servico fora do ar" -- o caddy esta em net_registry
-# junto com o zot (deploy/compose.yml).
+echo "8. zot alcancavel dentro da rede do compose; pelo proxy, so com sessao; a sonda de dev roteada sem sessao"
+# Titulo e corpo atualizados para o Marco 2 (ver "Assercoes do Marco 1
+# atualizadas" no relatorio desta task). zot nao e mais homelab.exposure:
+# internal desde a Task 11 -- e private com auth: session, e ganhou bloco de
+# site (o passo 6 ja confere isso no Caddyfile, com forward_auth para o
+# portal). A checagem de rede abaixo continua valendo por um motivo
+# diferente do original: nao prova mais "exposure: internal", prova que zot
+# de fato respondeu ao pedido do proprio Caddy dentro de net_registry -- um
+# pre-requisito para o reverse_proxy funcionar (sem isto, um zot que nunca
+# subiu passaria pelo passo 6, que so olha o texto do Caddyfile, e so
+# estouraria em 502 aqui).
 docker compose -p homelab exec -T caddy wget -qO- http://zot:5000/v2/_catalog \
   | grep -q '"repositories"' || fail "zot nao respondeu dentro da rede do compose (net_registry, que o caddy compartilha)"
+
+# Novo nesta atualizacao: com zot roteado e auth: session, ha uma asercao bem
+# mais forte disponivel do que so "esta na rede" -- que PELO PROXY, sem
+# sessao, zot fica de fora. A Task 12 ja prova a invariante de propagacao de
+# identidade contra a sonda sintetica 'eco', mas nunca contra um servico de
+# producao de verdade; este passo fecha essa lacuna. Sem Accept: text/html
+# (o caminho padrao do curl, igual a uma CLI/script), o esperado e 401 com
+# X-Homelab-Login -- a mesma negociacao que internal/portal/verify.go faz
+# para qualquer servico auth: session, confirmada aqui contra zot
+# especificamente, nao so contra a sonda 'eco' da Task 12.
+code=$(curl -sk --resolve zot.denanis.lan:443:127.0.0.1 -o /dev/null -w '%{http_code}' \
+  https://zot.denanis.lan/v2/_catalog 2>/dev/null || true)
+[ "${code:-000}" = "401" ] || fail "zot.denanis.lan sem sessao devolveu ${code:-000} pelo proxy, queria 401 -- zot e auth: session desde a Task 11, ninguem sem sessao deveria alcancar o registry pelo proxy"
+
 # A sonda prova o outro lado: um servico private/auth:none continua sendo
 # proxied de verdade pelo subdominio, com o Caddy real (nao so o texto que os
 # golden files de internal/caddy verificam).
@@ -207,9 +265,15 @@ else
 fi
 
 echo "9. X-Forwarded-For nao muda o remote_ip que a allowlist usa"
-# Alvo trocado de zot.denanis.lan para probe.denanis.lan pelo mesmo motivo do
-# passo 7: zot e internal agora e nao tem bloco de site (logo, nao tem
-# allowlist nenhuma para este teste exercitar).
+# Alvo mantido em probe.denanis.lan, nao movido de volta para zot.denanis.lan
+# -- ver "Assercoes do Marco 1 atualizadas" no relatorio desta task. Nao e
+# mais porque zot carece de bloco de site (tem, e allowlist propria, agora):
+# e que usar zot aqui exigiria interpretar DOIS resultados possiveis para o
+# mesmo sucesso -- 401 (passou a allowlist, barrado so por falta de sessao) e
+# 403 (a allowlist confiou no X-Forwarded-For forjado, a regressao real que
+# este passo existe para pegar) -- em vez de um unico 200 limpo. probe e
+# auth: none e mantem este teste medindo so a allowlist, sem misturar com a
+# camada de sessao que a Task 12 ja cobre em outro lugar.
 code=$(curl -sk --resolve probe.denanis.lan:443:127.0.0.1 -o /dev/null -w '%{http_code}' \
   -H 'X-Forwarded-For: 203.0.113.1' https://probe.denanis.lan/ 2>/dev/null || true)
 code=${code:-000}

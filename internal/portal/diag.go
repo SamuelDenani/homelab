@@ -127,6 +127,43 @@ var errHomelabdUnreachable = errors.New("homelabd nao respondeu")
 // nothing at all came back (every call failed, whatever the reason) — never
 // merely because some subset of calls, among others that succeeded, ran
 // out of time.
+// maxConcurrentStatusFetches bounds how many of fetchStatuses's goroutines
+// may be calling homelabd at once, regardless of how many services the view
+// lists.
+//
+// Measured on the reproduction VM: deploy/homelabd.service sets
+// MemoryMax=64M (67,108,864 bytes). Idle, `systemctl show homelabd -p
+// MemoryPeak` already reads 34,881,536. Firing five concurrent GET
+// /services/<name>/status requests at homelabd's socket - exactly what an
+// unbounded fetchStatuses does for a five-service view - three times over,
+// drove MemoryPeak to 67,108,864, the ceiling exactly, and got the unit
+// OOM-killed by systemd. Every one of those calls makes homelabd shell out
+// to the docker CLI (cmd/homelab/state.go: `docker ps -a`, then `docker
+// inspect`), and those subprocesses live in homelabd's own cgroup, not the
+// portal's - an unbounded fan-out here spends a budget this process does
+// not own.
+//
+// 3, not some other small number, because it is the exact concurrency
+// TestFetchStatusesRunsCallsConcurrently already exercises and depends on:
+// it keeps today's common case (a personal homelab with three or fewer
+// services) exactly as concurrent as before this fix, and only changes
+// behavior once a view has MORE services than that - precisely the
+// five-service case that killed the VM. This cap is the portal being a good
+// citizen of homelabd's memory budget; homelabd also caps its own
+// concurrent docker shell-outs independently (see
+// maxConcurrentDockerShellouts in internal/api/server.go), because the
+// portal is not the only possible client of that socket and the daemon is
+// the only party that actually owns the cgroup.
+//
+// Update: MemoryMax has since moved to 128M (deploy/homelabd.service; see
+// that file's comment and task-12-report.md under "Teto de memoria do
+// homelabd") — real VM measurement showed 64M was too tight even without
+// any concurrency at all. This constant is unaffected and did not change:
+// it is about the portal being a good citizen of homelabd's socket, not a
+// value fitted to any specific ceiling, and 3 still keeps
+// TestFetchStatusesRunsCallsConcurrently's existing assumption intact.
+const maxConcurrentStatusFetches = 3
+
 func (s *Server) fetchStatuses(ctx context.Context, services []portalview.Service) (map[string]*api.Status, bool) {
 	type outcome struct {
 		name string
@@ -134,11 +171,28 @@ func (s *Server) fetchStatuses(ctx context.Context, services []portalview.Servic
 		err  error
 	}
 	results := make(chan outcome, len(services))
+	sem := make(chan struct{}, maxConcurrentStatusFetches)
 	var wg sync.WaitGroup
 	for _, svc := range services {
 		wg.Add(1)
 		go func(name string) {
 			defer wg.Done()
+			// Acquire a slot before doing anything else. Waiting here is
+			// bounded by construction, not by a timer: at most
+			// maxConcurrentStatusFetches calls are ever running at once,
+			// and each of those holds its slot for at most its own 3s
+			// budget below (see fetchStatus), so a goroutine can never wait
+			// longer than roughly ceil(len(services)/maxConcurrentStatusFetches)
+			// times that. The ctx.Done() case exists so a goroutine that is
+			// still queued when the page's own request context ends (the
+			// browser navigated away) does not leak instead of exiting.
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				results <- outcome{name: name, err: ctx.Err()}
+				return
+			}
 			callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 			defer cancel()
 			st, err := s.fetchStatus(callCtx, name)

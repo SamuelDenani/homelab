@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -506,6 +507,163 @@ func TestFetchStatusesRunsCallsConcurrently(t *testing.T) {
 		if !strings.Contains(row, "running") {
 			t.Errorf("linha de %q sem o estado esperado:\n%s", nome, row)
 		}
+	}
+}
+
+// roundTripFunc deixa uma funcao comum servir de http.RoundTripper. So este
+// teste usa: troca o transporte real de s.homelabd por um fake que roda
+// inteiramente dentro do processo, sem socket nenhum por baixo (nem um de
+// mentira como fakeHomelabd). Isso importa aqui especificamente: um socket
+// unix de verdade poe uma folga real de agendamento do SO entre "a
+// goroutine discou" e "o handler recebeu a conexao" — folga grande o
+// bastante, como uma versao anterior deste teste provou na pratica (chegou
+// a passar mesmo com o semaforo de fetchStatuses desligado de proposito),
+// para as ultimas chamadas de uma rajada ainda nao terem chegado quando a
+// fase 1 abaixo ja tinha lido o teto e passado a soltar todo mundo —
+// escondendo exatamente a violacao que este teste existe para pegar. Sem
+// socket nenhum, a unica fonte de nao-determinismo que resta e o scheduler
+// do proprio Go, que sempre cede a vez para a proxima goroutine pronta
+// assim que a atual bloqueia em <-release — entao as nServicos chamadas
+// ficam garantidamente presas aqui dentro antes de qualquer uma poder
+// terminar.
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// TestFetchStatusesCapsConcurrencyAtMaxConcurrentStatusFetches e o oposto de
+// TestFetchStatusesRunsCallsConcurrently logo acima: aquele prova que ate
+// maxConcurrentStatusFetches chamadas rodam ao mesmo tempo; este prova que
+// NUNCA rodam mais do que isso, mesmo com mais servicos disparando ao mesmo
+// tempo. 5 servicos e o numero exato que a medicao na VM usou (ver o
+// comentario de maxConcurrentStatusFetches em diag.go: cinco chamadas
+// concorrentes de status, tres vezes seguidas, derrubaram o homelabd por
+// OOM) — este teste prova que, com o limite em vigor, aquelas cinco nunca
+// mais chegam a virar cinco chamadas simultaneas de verdade contra
+// s.homelabd.
+//
+// Sem sleep nenhum: a sincronizacao inteira e por canal, e roundTripFunc
+// (acima) tira o socket real do meio pelo motivo explicado la. A fase 1
+// espera exatamente maxConcurrentStatusFetches chamadas entrarem no fake ao
+// mesmo tempo antes de soltar qualquer uma — as (5 -
+// maxConcurrentStatusFetches) restantes ficam presas no semaforo dentro de
+// fetchStatuses, nem chegam a chamar o RoundTrip, entao nao tem como o pico
+// observado nessa fase passar do teto por coincidencia de escalonamento.
+func TestFetchStatusesCapsConcurrencyAtMaxConcurrentStatusFetches(t *testing.T) {
+	const nServicos = 5 // o numero exato medido na VM que causou o OOM
+	var mu sync.Mutex
+	inflight, pico := 0, 0
+	entered := make(chan struct{}, nServicos)
+	release := make(chan struct{}, nServicos)
+
+	v := diagView()
+	v.Services = nil
+	for i := 0; i < nServicos; i++ {
+		v.Services = append(v.Services, portalview.Service{Name: fmt.Sprintf("s%d", i), Auth: "none"})
+	}
+	p := filepath.Join(t.TempDir(), "portal.json")
+	if err := portalview.Write(p, v); err != nil {
+		t.Fatal(err)
+	}
+	s, err := newServer(Options{
+		ViewPath: p,
+		Sessions: session.NewManager([]byte(chaveDeTeste), time.Hour),
+		Limiter:  NewLimiter(100, time.Minute),
+		// HomelabdSocket fica de fora de proposito: o Transport de
+		// s.homelabd e trocado logo abaixo, e nenhuma discagem de verdade
+		// chega a acontecer.
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.homelabd = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		mu.Lock()
+		inflight++
+		if inflight > pico {
+			pico = inflight
+		}
+		mu.Unlock()
+		entered <- struct{}{}
+		<-release
+		mu.Lock()
+		inflight--
+		mu.Unlock()
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Status:     "200 OK",
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"name":"x","state":"running","health":"ok"}`)),
+		}, nil
+	})}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.fetchStatuses(context.Background(), v.Services)
+	}()
+
+	// Fase 1: espera o teto inteiro de chamadas entrar no fake ao mesmo
+	// tempo, sem soltar nenhuma ainda. Bloqueante, mas nunca trava: o teto
+	// real de qualquer implementacao (certa ou quebrada) so pode ser >= o
+	// pretendido, nunca menor por acidente de um bug de excesso de
+	// concorrencia (a classe que este teste existe para pegar). Nesse
+	// ponto o semaforo dentro de fetchStatuses esta estruturalmente CHEIO:
+	// um canal Go com buffer N nunca aceita o (N+1)-esimo envio sem um
+	// recebimento antes - garantia da linguagem, nao coincidencia de
+	// tempo.
+	for i := 0; i < maxConcurrentStatusFetches; i++ {
+		<-entered
+	}
+	mu.Lock()
+	picoNoTeto := pico
+	mu.Unlock()
+	if picoNoTeto != maxConcurrentStatusFetches {
+		t.Fatalf("pico ao atingir o teto = %d, queria exatamente %d (maxConcurrentStatusFetches): o semaforo nao esta permitindo paralelismo ate o teto", picoNoTeto, maxConcurrentStatusFetches)
+	}
+
+	// Fase 2: as outras (nServicos - maxConcurrentStatusFetches) goroutines
+	// ja foram criadas la em cima por fetchStatuses (ela dispara todas de
+	// uma vez, no mesmo loop, exatamente como faz em producao) - so ainda
+	// nao tiveram a vez do scheduler. Da a elas uma chance exaustiva, sem
+	// relogio de parede nenhum (runtime.Gosched, nao time.Sleep), de
+	// provar que conseguiriam entrar no fake apesar do semaforo cheio.
+	// Numa implementacao correta isso e estruturalmente impossivel (ver o
+	// paragrafo acima) e o loop so termina suas iteracoes sem achar nada;
+	// numa implementacao quebrada as goroutines extras nao tem nenhum
+	// obstaculo entre existir e chamar o fake, entao ceder o processador
+	// centenas de milhares de vezes e mais que suficiente para uma delas
+	// rodar e ser flagrada - confirmado empiricamente rodando este teste
+	// repetidas vezes contra mutacoes de verdade (ver task-12-report.md).
+	violou := false
+	for i := 0; i < 200_000; i++ {
+		select {
+		case <-entered:
+			violou = true
+		default:
+		}
+		runtime.Gosched()
+	}
+	if violou {
+		t.Fatalf("uma chamada extra entrou antes de qualquer vaga ser liberada: o semaforo de fetchStatuses nao esta segurando as chamadas alem do teto de %d", maxConcurrentStatusFetches)
+	}
+	mu.Lock()
+	picoAposEsperar := pico
+	mu.Unlock()
+	if picoAposEsperar != picoNoTeto {
+		t.Fatalf("pico mudou de %d para %d so de dar chance ao scheduler, sem liberar nada: o semaforo nao esta segurando as chamadas alem do teto", picoNoTeto, picoAposEsperar)
+	}
+
+	// Fase 3: libera todo mundo de uma vez; 'release' tem espaco de sobra
+	// para as nServicos chamadas, entao os envios nunca travam.
+	for i := 0; i < nServicos; i++ {
+		release <- struct{}{}
+	}
+	<-done
+
+	mu.Lock()
+	picoFinal := pico
+	mu.Unlock()
+	if picoFinal > maxConcurrentStatusFetches {
+		t.Errorf("pico de chamadas simultaneas contra s.homelabd = %d, nunca podia passar de %d (maxConcurrentStatusFetches): e exatamente essa concorrencia sem limite que derrubou o homelabd por OOM na VM", picoFinal, maxConcurrentStatusFetches)
 	}
 }
 

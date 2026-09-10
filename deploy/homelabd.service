@@ -35,11 +35,45 @@ RuntimeDirectoryMode=0750
 # proprio socket a cada start.
 RuntimeDirectoryPreserve=yes
 # homelabd e o unico processo Go do sistema sem limite de memoria (regra do
-# 6.7 do spec: mem_limit/MemoryMax em todo processo). 64M e o mesmo teto usado
-# para os processos Go dentro do Compose; GOMEMLIMIT em ~90% do teto faz o GC
-# trabalhar mais em vez de deixar o heap crescer ate o processo ser morto.
-MemoryMax=64M
-Environment=GOMEMLIMIT=57MiB
+# 6.7 do spec: mem_limit/MemoryMax em todo processo) -- mas NAO usa o mesmo
+# teto de 64M dos processos Go dentro do Compose (caddy/portal/zot,
+# deploy/compose.yml), e essa diferenca e deliberada, nao uma inconsistencia
+# a corrigir: homelabd e o unico processo Go da casa que shella para o CLI do
+# docker (cmd/homelab/state.go, `docker ps -a` + `docker inspect`, um
+# processo filho de verdade por chamada) e esses filhos vivem DENTRO do
+# cgroup de homelabd, contando contra o MESMO teto que o heap Go dele usa --
+# nenhum dos outros tres tem esse custo extra.
+#
+# 64M nao bastava mesmo com o limite de concorrencia de shellouts do docker
+# corrigido em internal/api/server.go (maxConcurrentDockerShellouts).
+# Medido na VM (1GiB aarch64, 5 servicos gerenciados, systemctl show
+# homelabd -p MemoryPeak, ver task-12-report.md sob "Teto de memoria do
+# homelabd"): parado, ~33-37MB; sob rajadas de status a concorrencia 1
+# (serializado, sem paralelismo nenhum) o pico ja chegava a 58,7MB, 87% do
+# teto antigo -- ou seja, o problema nunca foi so concorrencia, 64M e
+# estreito demais para um processo cujo trabalho normal inclui gerar
+# processos do CLI do docker. Com o teto de concorrencia de shellouts em
+# vigor (2 simultaneos), o pico observado a concorrencia 5 (a rajada
+# original que derrubou a unit) foi de 62,4MB, ainda 93% do teto antigo.
+#
+# 128M da ao pico mais alto ja medido (62,4MB) quase o dobro de folga
+# (128/62,4 ~= 2,05x, pico em ~49% do teto novo) para picos de GC, mais
+# servicos gerenciados no futuro, e chamadas de docker mais caras do que as
+# medidas ate agora -- e continua sendo so 1/8 da RAM total da maquina (1GiB)
+# e nao consome nada do orcamento disponivel para os servicos do usuario no
+# regime normal (MemoryMax e teto, nao reserva -- ver 6.7 do spec -- e o uso
+# tipico medido de homelabd, ~12-37MB, fica bem abaixo tanto do teto antigo
+# quanto do novo).
+#
+# GOMEMLIMIT sobe junto, na mesma proporcao ja usada para os processos do
+# Compose (~90% do teto: 57MiB para 64M). Deixa-lo parado em 57MiB faria o GC
+# do Go mirar um alvo pensado para um cgroup de 64M mesmo depois do cgroup
+# real virar 128M -- GC mais agressivo (mais ciclos, mais CPU) sem nenhum
+# ganho de seguranca real, porque o que realmente ameaca o teto sao os
+# processos filhos do docker, que GOMEMLIMIT nem enxerga (ele so mira o heap
+# do proprio processo Go, nunca RSS de processo filho).
+MemoryMax=128M
+Environment=GOMEMLIMIT=115MiB
 
 [Install]
 WantedBy=multi-user.target

@@ -157,8 +157,19 @@ sem o portal). `status` mostra os containers rodando.
 
 Tres mitigacoes, tres lugares diferentes — nenhuma substitui as outras:
 
-1. **`homelabd`**: `MemoryMax=64M` + `Environment=GOMEMLIMIT=57MiB` ja estao
-   em `deploy/homelabd.service` (instalado no passo 3).
+1. **`homelabd`**: `MemoryMax=128M` + `Environment=GOMEMLIMIT=115MiB` ja
+   estao em `deploy/homelabd.service` (instalado no passo 3) -- maior que o
+   `mem_limit: 64m` dos outros tres processos (caddy/portal/zot, item 2
+   abaixo e `deploy/compose.yml`) de proposito: `homelabd` e o unico
+   processo Go da casa que shella para o CLI do docker (`docker ps`/`docker
+   inspect`/`docker logs`, um processo filho de verdade por chamada,
+   `cmd/homelab/state.go`), e esses filhos vivem DENTRO do cgroup de
+   `homelabd`, contando contra o mesmo teto que o heap Go dele -- nenhum dos
+   outros tres tem esse custo. Medido na VM: 64M nao bastava mesmo com
+   fan-out de status limitado a 2 chamadas simultaneas (o pico chegou a 93%
+   do teto antigo, e ate a versao SERIALIZADA, sem nenhuma concorrencia,
+   ja chegava a 87%) -- ver `task-12-report.md` da Task 12 (marco 2/portal)
+   sob "Teto de memoria do homelabd" para os numeros completos.
 2. **Caddy**: `oom_score_adj: -500` ja esta no servico `caddy` de
    `deploy/compose.yml` (o Compose aceita como chave de servico, sem unit
    systemd nenhuma envolvida).
