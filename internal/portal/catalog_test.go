@@ -60,6 +60,29 @@ func TestCatalogShowsEverythingToSuperuser(t *testing.T) {
 	}
 }
 
+// TestCatalogHidesDiagnosticsLinkFromNonSuperusers fecha o Achado E da
+// rodada 1 de revisao da Task 9: visibleServices ja promete, no seu proprio
+// comentario, que a sidebar "nunca pode oferecer um link que depois de 403"
+// - mas o link estatico para /diag no template quebrava essa promessa para
+// quem nao e superuser, ja que /diag exige superuser. fulano (role casa,
+// nao superuser na fixture de viewFile) nao pode ver esse link.
+func TestCatalogHidesDiagnosticsLinkFromNonSuperusers(t *testing.T) {
+	body := get(t, srv(t), "/", sessionCookie(t, "fulano", 1)).Body.String()
+	if strings.Contains(body, `href="/diag"`) {
+		t.Error("a sidebar de um nao-superuser mostrou o link de diagnostico, que ia dar 403")
+	}
+}
+
+// TestCatalogShowsDiagnosticsLinkToSuperuser e o outro lado da mesma
+// garantia: para quem de fato alcanca /diag, o link tem de continuar
+// presente.
+func TestCatalogShowsDiagnosticsLinkToSuperuser(t *testing.T) {
+	body := get(t, srv(t), "/", sessionCookie(t, "samuel", 1)).Body.String()
+	if !strings.Contains(body, `href="/diag"`) {
+		t.Error("a sidebar de um superuser nao mostrou o link de diagnostico")
+	}
+}
+
 func TestCatalogNeverListsThePortalItself(t *testing.T) {
 	// O portal e a pagina em que voce ja esta; lista-lo e ruido.
 	body := get(t, srv(t), "/", sessionCookie(t, "samuel", 1)).Body.String()

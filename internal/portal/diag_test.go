@@ -1,6 +1,8 @@
 package portal
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -35,8 +37,13 @@ func TestDiagRedirectsAnonymous(t *testing.T) {
 }
 
 func TestLogStreamRequiresAccessToTheService(t *testing.T) {
-	// Log vaza informacao: ver o de um servico exige a mesma role que alcanca
-	// o servico.
+	// fulano nao e superuser (barrado por isSuperuser sozinho, ver
+	// TestLogStreamRequiresSuperuserEvenWithServiceAccess) E nao tem a role
+	// que midias exige (barrado por authz.Decide sozinho). Este teste nao
+	// isola qual dos dois motivos produz o 403 - so confere que pelo menos
+	// um deles nega, o que continua verdade com a politica atual (logs
+	// exigem superuser, nao so authz.Decide - ver o comentario de logs em
+	// diag.go).
 	if rec := get(t, srv(t), "/diag/logs/midias", sessionCookie(t, "fulano", 1)); rec.Code != http.StatusForbidden {
 		t.Errorf("servico fora da role: codigo = %d, quer 403", rec.Code)
 	}
@@ -315,14 +322,49 @@ func TestLogStreamFailsWithoutTakingDownThePage(t *testing.T) {
 
 // Caminho feliz do Achado 4: com o homelabd respondendo, a pagina mostra o
 // estado ao vivo de cada servico e NAO exibe o aviso de indisponibilidade.
+// rowFor devolve o trecho do corpo entre "<td>NOME</td>" e o "</tr>" que o
+// fecha, para uma asercao poder conferir o conteudo de UMA linha da tabela
+// de estado, e nao so "o texto aparece em algum lugar do corpo" - o que
+// passaria mesmo se o handler tivesse trocado o estado de dois servicos
+// entre si, ou repetido a primeira linha para todas as outras.
+func rowFor(t *testing.T, body, name string) string {
+	t.Helper()
+	marcador := "<td>" + name + "</td>"
+	i := strings.Index(body, marcador)
+	if i < 0 {
+		t.Fatalf("linha da tabela para %q nao encontrada:\n%s", name, body)
+	}
+	j := strings.Index(body[i:], "</tr>")
+	if j < 0 {
+		t.Fatalf("linha da tabela para %q sem fechamento </tr>:\n%s", name, body)
+	}
+	return body[i : i+j]
+}
+
+// TestDiagShowsLiveStatusWhenHomelabdResponds usa dois servicos com valores
+// bem distintos (sem um ser substring do outro) e confere CADA linha da
+// tabela separadamente com rowFor - uma versao anterior deste teste usava um
+// unico servico e so conferia se "running"/"healthy" apareciam em algum
+// lugar do corpo, o que passaria mesmo com o handler tendo mapeado o estado
+// errado para o servico errado.
 func TestDiagShowsLiveStatusWhenHomelabdResponds(t *testing.T) {
 	backend := http.NewServeMux()
 	backend.HandleFunc("GET /services/{name}/status", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"name":%q,"state":"running","health":"healthy"}`, r.PathValue("name"))
+		switch r.PathValue("name") {
+		case "zot":
+			fmt.Fprint(w, `{"name":"zot","state":"running","health":"ok"}`)
+		case "midias":
+			fmt.Fprint(w, `{"name":"midias","state":"parado","health":"ruim"}`)
+		default:
+			http.NotFound(w, r)
+		}
 	})
 	socket := fakeHomelabd(t, backend)
-	h := diagServer(t, diagView(), socket)
+
+	v := diagView()
+	v.Services = append(v.Services, portalview.Service{Name: "midias", Auth: "session", Roles: []string{"casa"}})
+	h := diagServer(t, v, socket)
 
 	rec := get(t, h, "/diag", sessionCookie(t, "samuel", 1))
 	if rec.Code != http.StatusOK {
@@ -332,7 +374,180 @@ func TestDiagShowsLiveStatusWhenHomelabdResponds(t *testing.T) {
 	if strings.Contains(body, "indisponivel") {
 		t.Error("a pagina marcou o estado como indisponivel com o homelabd respondendo")
 	}
-	if !strings.Contains(body, "running") || !strings.Contains(body, "healthy") {
-		t.Errorf("a pagina nao mostrou o estado ao vivo do servico:\n%s", body)
+
+	zotRow := rowFor(t, body, "zot")
+	if !strings.Contains(zotRow, "running") || !strings.Contains(zotRow, "ok") {
+		t.Errorf("linha de zot nao tem o estado dela:\n%s", zotRow)
+	}
+	if strings.Contains(zotRow, "parado") || strings.Contains(zotRow, "ruim") {
+		t.Errorf("linha de zot recebeu o estado de midias:\n%s", zotRow)
+	}
+
+	midiasRow := rowFor(t, body, "midias")
+	if !strings.Contains(midiasRow, "parado") || !strings.Contains(midiasRow, "ruim") {
+		t.Errorf("linha de midias nao tem o estado dela:\n%s", midiasRow)
+	}
+	if strings.Contains(midiasRow, "running") {
+		t.Errorf("linha de midias recebeu o estado de zot:\n%s", midiasRow)
+	}
+}
+
+// TestDiagShowsPartialStatusWhenOneServiceErrors cobre um galho que nao
+// tinha teste nenhum antes desta rodada: o homelabd esta de pe e respondeu
+// (para pelo menos um servico), mas UM servico especifico devolve um erro
+// HTTP - por exemplo, o container sumiu entre a listagem e a consulta de
+// status. Isso tem de deixar so aquela linha "desconhecido", sem acender o
+// aviso de indisponibilidade geral: o daemon claramente respondeu, so nao
+// para esse servico.
+func TestDiagShowsPartialStatusWhenOneServiceErrors(t *testing.T) {
+	backend := http.NewServeMux()
+	backend.HandleFunc("GET /services/{name}/status", func(w http.ResponseWriter, r *http.Request) {
+		if r.PathValue("name") == "midias" {
+			http.Error(w, "servico sumiu", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"name":"zot","state":"running","health":"ok"}`)
+	})
+	socket := fakeHomelabd(t, backend)
+
+	v := diagView()
+	v.Services = append(v.Services, portalview.Service{Name: "midias", Auth: "session", Roles: []string{"casa"}})
+	h := diagServer(t, v, socket)
+
+	rec := get(t, h, "/diag", sessionCookie(t, "samuel", 1))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("codigo = %d, quer 200", rec.Code)
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "indisponivel") {
+		t.Error("um erro de UM servico nao pode acender o aviso geral: o daemon respondeu normalmente para zot")
+	}
+	zotRow := rowFor(t, body, "zot")
+	if !strings.Contains(zotRow, "running") {
+		t.Errorf("zot deveria mostrar o estado ao vivo dele: %s", zotRow)
+	}
+	midiasRow := rowFor(t, body, "midias")
+	if !strings.Contains(midiasRow, "desconhecido") {
+		t.Errorf("midias deveria aparecer como desconhecido, nao com um estado inventado: %s", midiasRow)
+	}
+}
+
+// TestDiagShowsUnavailableWhenEveryServiceStatusFails cobre o outro lado da
+// formula de disponibilidade: nenhuma chamada teve uma falha de discagem (o
+// socket existe, o daemon aceitou a conexao), mas TODO servico devolveu um
+// erro HTTP - zero sucessos. Isso ainda tem de acender o aviso: a pagina nao
+// tem nenhum dado de verdade para mostrar, mesmo sem um unico erro de
+// transporte no meio.
+func TestDiagShowsUnavailableWhenEveryServiceStatusFails(t *testing.T) {
+	backend := http.NewServeMux()
+	backend.HandleFunc("GET /services/{name}/status", func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "erro interno de mentira", http.StatusInternalServerError)
+	})
+	socket := fakeHomelabd(t, backend)
+	h := diagServer(t, diagView(), socket)
+
+	rec := get(t, h, "/diag", sessionCookie(t, "samuel", 1))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("codigo = %d, quer 200", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "indisponivel") {
+		t.Error("zero sucessos e zero dados reais: a pagina deveria avisar, mesmo sem falha de discagem")
+	}
+}
+
+// TestFetchStatusesRunsCallsConcurrently prova que fetchStatuses nao
+// serializa as N chamadas de status uma apos a outra. O handler de mentira
+// so responde depois de ver as tres chamadas em voo ao mesmo tempo
+// (coordenado por um canal, sem sleep nenhum); numa implementacao
+// sequencial a primeira chamada nunca devolveria, porque ela so retorna
+// depois que o handler libera, e o handler so libera depois de ver a
+// segunda e a terceira chegarem - que nunca chegariam, porque a primeira
+// ainda estaria segurando a vez. Isso trava, e quem pega esse travamento e
+// o -timeout do `go test`, exatamente como em
+// TestLogStreamDoesNotBufferTheWholeLog.
+func TestFetchStatusesRunsCallsConcurrently(t *testing.T) {
+	const n = 3
+	var mu sync.Mutex
+	inflight := 0
+	release := make(chan struct{})
+
+	backend := http.NewServeMux()
+	backend.HandleFunc("GET /services/{name}/status", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		inflight++
+		ultima := inflight == n
+		mu.Unlock()
+		if ultima {
+			close(release)
+		}
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"name":%q,"state":"running","health":"ok"}`, r.PathValue("name"))
+	})
+	socket := fakeHomelabd(t, backend)
+
+	v := diagView()
+	v.Services = []portalview.Service{
+		{Name: "a", Auth: "none"},
+		{Name: "b", Auth: "none"},
+		{Name: "c", Auth: "none"},
+	}
+	h := diagServer(t, v, socket)
+
+	rec := get(t, h, "/diag", sessionCookie(t, "samuel", 1))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("codigo = %d, quer 200", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, nome := range []string{"a", "b", "c"} {
+		row := rowFor(t, body, nome)
+		if !strings.Contains(row, "running") {
+			t.Errorf("linha de %q sem o estado esperado:\n%s", nome, row)
+		}
+	}
+}
+
+// TestFetchStatusDistinguishesATimeoutFromADialFailure exercita fetchStatus
+// direto (nao a pagina inteira), com um contexto que ja nasce expirado -
+// determinismo total, sem sleep nenhum e sem depender de quao rapido o
+// socket de mentira responde de verdade. O homelabd de mentira aqui embaixo
+// responde normalmente (nao ha falha de discagem nenhuma); o unico jeito do
+// erro vir e o contexto ja estar vencido antes mesmo da chamada comecar.
+// Confere que esse erro NAO e classificado como errHomelabdUnreachable: um
+// deadline estourado e uma categoria diferente de uma falha de discagem de
+// verdade (ver o comentario de fetchStatus em diag.go), e so a segunda pode
+// acender o aviso de indisponibilidade da pagina inteira via fetchStatuses.
+func TestFetchStatusDistinguishesATimeoutFromADialFailure(t *testing.T) {
+	backend := http.NewServeMux()
+	backend.HandleFunc("GET /services/{name}/status", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"name":"zot","state":"running","health":"ok"}`)
+	})
+	socket := fakeHomelabd(t, backend)
+
+	p := filepath.Join(t.TempDir(), "portal.json")
+	if err := portalview.Write(p, diagView()); err != nil {
+		t.Fatal(err)
+	}
+	s, err := newServer(Options{
+		ViewPath:       p,
+		Sessions:       session.NewManager([]byte(chaveDeTeste), time.Hour),
+		Limiter:        NewLimiter(100, time.Minute),
+		HomelabdSocket: socket,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	_, statusErr := s.fetchStatus(ctx, "zot")
+	if statusErr == nil {
+		t.Fatal("esperava erro com um contexto ja expirado, nao consegui nem provocar a condicao que o teste existe para conferir")
+	}
+	if errors.Is(statusErr, errHomelabdUnreachable) {
+		t.Error("um deadline estourado foi classificado como falha de discagem: as duas categorias tem de ficar separadas, uma so afeta este servico, a outra afeta a pagina inteira")
 	}
 }

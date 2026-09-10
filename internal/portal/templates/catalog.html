@@ -10,7 +10,7 @@
       <p class="desc">nenhuma ferramenta disponivel para as suas roles</p>
     {{end}}
     <hr>
-    <a href="/diag">diagnostico</a>
+    {{if .Superuser}}<a href="/diag">diagnostico</a>{{end}}
     <form method="post" action="/logout"><button type="submit">sair</button></form>
   </nav>
   <main>

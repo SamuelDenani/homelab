@@ -9,11 +9,12 @@ import (
 )
 
 type catalogData struct {
-	Title    string
-	Dominio  string
-	Usuario  string
-	Roles    string
-	Servicos []portalview.Service
+	Title     string
+	Dominio   string
+	Usuario   string
+	Roles     string
+	Servicos  []portalview.Service
+	Superuser bool
 }
 
 // sessionUser resolves the caller from the session cookie, or writes the
@@ -81,5 +82,11 @@ func (s *Server) catalog(w http.ResponseWriter, r *http.Request) {
 		Usuario:  user,
 		Roles:    strings.Join(v.Users[user].Roles, ", "),
 		Servicos: s.visibleServices(v, user, epoch, true),
+		// isSuperuser (diag.go) is the exact same check /diag itself gates
+		// on. visibleServices already guarantees this sidebar never offers
+		// a service link that would then 403 (see its own doc comment) -
+		// the /diag link is held to that identical promise here, instead of
+		// being the one link on the page that is an exception to it.
+		Superuser: isSuperuser(v, user),
 	})
 }

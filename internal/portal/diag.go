@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"homelab/internal/api"
@@ -99,33 +100,79 @@ func (s *Server) diag(w http.ResponseWriter, r *http.Request) {
 var errHomelabdUnreachable = errors.New("homelabd nao respondeu")
 
 // fetchStatuses asks homelabd for the live state of every service in the
-// view. This is the one place the diagnostics page depends on homelabd being
-// up, and homelabd being down is exactly the situation this page exists to
-// survive: the moment any call comes back with a transport-level error, the
-// whole block is reported unavailable and the loop stops — every remaining
-// call would fail identically, so there is nothing to gain by making them.
-// An HTTP-level error for a single service (it answered, just not with a
-// 200) only leaves that one service's entry out of the map; it does not
-// mark the whole daemon unreachable.
+// view, concurrently — not one call after another. On the real homelabd
+// (cmd/homelab/state.go), a single Status() call shells out to `docker`
+// twice (`ps -a`, then `inspect`), each taking a few hundred milliseconds on
+// a Raspberry Pi 3. A sequential loop with one shared deadline for the whole
+// pass used to mean that past roughly six services the shared budget ran out
+// mid-loop, and every call after that failed with a deadline error — which
+// this function then reported as "homelabd did not respond" even though the
+// first six calls had just proven it was up and answering fine. Fanning the
+// calls out with their own goroutine and their own 3s timeout each fixes
+// both problems at once: total wall-clock stops growing with the number of
+// services, and one slow or timed-out service can no longer make the ones
+// that already succeeded look like they never happened.
 //
-// A 3s budget bounds the whole loop, not each call: a homelabd that is up
-// but wedged must not be able to hang a superuser's page load indefinitely.
+// The two failure kinds are deliberately NOT treated the same:
+//   - A dial-level failure (fetchStatus's errHomelabdUnreachable — socket
+//     missing, connection refused) is systemic: every goroutine here dials
+//     the exact same socket, so one such failure is every such failure, and
+//     it means the daemon itself is unreachable.
+//   - A context.DeadlineExceeded for one particular service does not mean
+//     that: it means homelabd took too long answering THAT question, which
+//     on a Pi 3 doing two docker shellouts per service is an ordinary,
+//     expected thing to happen occasionally, not proof of an outage.
+//
+// The page is marked unavailable when a dial failure was seen, or when
+// nothing at all came back (every call failed, whatever the reason) — never
+// merely because some subset of calls, among others that succeeded, ran
+// out of time.
 func (s *Server) fetchStatuses(ctx context.Context, services []portalview.Service) (map[string]*api.Status, bool) {
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
+	type outcome struct {
+		name string
+		st   *api.Status
+		err  error
+	}
+	results := make(chan outcome, len(services))
+	var wg sync.WaitGroup
+	for _, svc := range services {
+		wg.Add(1)
+		go func(name string) {
+			defer wg.Done()
+			callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			defer cancel()
+			st, err := s.fetchStatus(callCtx, name)
+			results <- outcome{name: name, st: st, err: err}
+		}(svc.Name)
+	}
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
 
 	out := make(map[string]*api.Status, len(services))
-	for _, svc := range services {
-		st, err := s.fetchStatus(ctx, svc.Name)
-		if err != nil {
-			if errors.Is(err, errHomelabdUnreachable) {
-				return out, false
-			}
-			continue
+	sawDialFailure := false
+	sawSuccess := false
+	for r := range results {
+		switch {
+		case r.err == nil:
+			out[r.name] = r.st
+			sawSuccess = true
+		case errors.Is(r.err, errHomelabdUnreachable):
+			sawDialFailure = true
+		default:
+			// A single service's HTTP-level error (answered, just not 200)
+			// or its own deadline running out. Neither says anything about
+			// the other services or about the daemon as a whole — the entry
+			// is simply left out of out, and the row renders "desconhecido".
 		}
-		out[svc.Name] = st
 	}
-	return out, true
+
+	available := true
+	if sawDialFailure || (len(services) > 0 && !sawSuccess) {
+		available = false
+	}
+	return out, available
 }
 
 func (s *Server) fetchStatus(ctx context.Context, service string) (*api.Status, error) {
@@ -141,6 +188,17 @@ func (s *Server) fetchStatus(ctx context.Context, service string) (*api.Status, 
 	}
 	resp, err := s.homelabd.Do(req)
 	if err != nil {
+		// Deliberately NOT collapsed into errHomelabdUnreachable: a
+		// context.DeadlineExceeded here means this one call's own 3s budget
+		// (see fetchStatuses) ran out, which on a Pi 3 doing two docker
+		// shellouts per service is an ordinary slow answer, not proof the
+		// daemon is gone. errHomelabdUnreachable is reserved for a real
+		// transport failure — dial refused, socket missing — which, because
+		// every call dials the identical socket, really does mean the whole
+		// daemon is unreachable.
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("tempo esgotado consultando %q: %w", service, err)
+		}
 		return nil, errHomelabdUnreachable
 	}
 	defer resp.Body.Close()
