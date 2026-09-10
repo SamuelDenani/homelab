@@ -1,0 +1,338 @@
+package portal
+
+import (
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"homelab/internal/portalview"
+	"homelab/internal/session"
+)
+
+func TestDiagRequiresSuperuser(t *testing.T) {
+	// A aba completa mostra log de todo servico e o estado do reconciliador.
+	// Ver log de um servico e ter acesso a ele; ver o de todos e ser admin.
+	if rec := get(t, srv(t), "/diag", sessionCookie(t, "fulano", 1)); rec.Code != http.StatusForbidden {
+		t.Errorf("nao-superuser: codigo = %d, quer 403", rec.Code)
+	}
+	if rec := get(t, srv(t), "/diag", sessionCookie(t, "samuel", 1)); rec.Code != http.StatusOK {
+		t.Errorf("superuser: codigo = %d, quer 200", rec.Code)
+	}
+}
+
+func TestDiagRedirectsAnonymous(t *testing.T) {
+	if rec := get(t, srv(t), "/diag", nil); rec.Code != http.StatusFound {
+		t.Errorf("codigo = %d, quer 302", rec.Code)
+	}
+}
+
+func TestLogStreamRequiresAccessToTheService(t *testing.T) {
+	// Log vaza informacao: ver o de um servico exige a mesma role que alcanca
+	// o servico.
+	if rec := get(t, srv(t), "/diag/logs/midias", sessionCookie(t, "fulano", 1)); rec.Code != http.StatusForbidden {
+		t.Errorf("servico fora da role: codigo = %d, quer 403", rec.Code)
+	}
+}
+
+func TestLogStreamRejectsUnknownService(t *testing.T) {
+	if rec := get(t, srv(t), "/diag/logs/fantasma", sessionCookie(t, "samuel", 1)); rec.Code != http.StatusForbidden {
+		t.Errorf("codigo = %d, quer 403", rec.Code)
+	}
+}
+
+func TestDiagPageIsHTMLAndMentionsTheServices(t *testing.T) {
+	rec := get(t, srv(t), "/diag", sessionCookie(t, "samuel", 1))
+	body := rec.Body.String()
+	if !strings.Contains(rec.Header().Get("Content-Type"), "text/html") {
+		t.Errorf("Content-Type = %q", rec.Header().Get("Content-Type"))
+	}
+	if !strings.Contains(body, "zot") {
+		t.Error("a pagina de diagnostico nao lista os servicos")
+	}
+}
+
+// --- Achados alem do brief (ver task-9-report.md) ---
+
+// diagView e a fixture das checagens de diag.go que precisam de servicos ou
+// usuarios diferentes dos que viewFile (server_test.go) ja fornece. Sem
+// hash de senha: nenhum destes testes passa por /login, so por
+// sessionCookie direto.
+func diagView() *portalview.View {
+	return &portalview.View{
+		Domain: "denanis.lan",
+		Roles:  map[string]portalview.Role{"admin": {Superuser: true}, "casa": {}},
+		Users: map[string]portalview.User{
+			"samuel": {Roles: []string{"admin"}, SessionEpoch: 1},
+			"fulano": {Roles: []string{"casa"}, SessionEpoch: 1},
+		},
+		Services: []portalview.Service{
+			{Name: "zot", Auth: "session", Roles: []string{"casa"}},
+		},
+	}
+}
+
+// diagServer e como srv(t), mas aceita uma view sob medida e um socket do
+// homelabd (pode ser "" — o mesmo caso default de srv(t), sem homelabd
+// configurado nenhum).
+func diagServer(t *testing.T, v *portalview.View, socket string) http.Handler {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "portal.json")
+	if err := portalview.Write(p, v); err != nil {
+		t.Fatal(err)
+	}
+	h, err := NewServer(Options{
+		ViewPath:       p,
+		Sessions:       session.NewManager([]byte(chaveDeTeste), time.Hour),
+		Limiter:        NewLimiter(100, time.Minute),
+		HomelabdSocket: socket,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+// fakeHomelabd sobe um homelabd de mentira num socket unix de verdade (sem
+// Docker nenhum por tras) e devolve o caminho do socket. Serve exatamente
+// para simular as respostas do homelabd real (internal/api) sem depender
+// dele.
+//
+// O diretorio vem de os.MkdirTemp com um prefixo curto, nao de t.TempDir():
+// t.TempDir() aninha sob o nome do teste, e um caminho de socket unix tem
+// limite de tamanho no kernel (sun_path, ~104 bytes no Darwin) — o nome de
+// alguns destes testes ja e comprido o bastante para estourar esse limite
+// sozinho.
+func fakeHomelabd(t *testing.T, h http.Handler) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "hlabd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "s.sock")
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: h}
+	go srv.Serve(l)
+	t.Cleanup(func() { srv.Close() })
+	return sock
+}
+
+// Achado 2: decidi que ler o log de UM servico exige a mesma role superuser
+// que a pagina /diag inteira exige, nao so alcancar o servico. fulano tem a
+// role casa e alcanca zot normalmente (aparece no catalogo, o proxy deixa
+// passar) — mas um log de container costuma vazar mais do que o servico
+// expoe (string de conexao num erro de start, token num trace de
+// requisicao). Ler log bruto e uma acao de diagnostico de infraestrutura,
+// igual a abrir a propria pagina /diag.
+func TestLogStreamRequiresSuperuserEvenWithServiceAccess(t *testing.T) {
+	h := diagServer(t, diagView(), "")
+	rec := get(t, h, "/diag/logs/zot", sessionCookie(t, "fulano", 1))
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("codigo = %d, quer 403: fulano alcanca zot mas nao e superuser", rec.Code)
+	}
+}
+
+// Achado 1: o Content-Type do stream de log tem de bater com o escaping. O
+// corpo sai escapado (para entrar como innerHTML dentro do <pre> no
+// navegador), entao o tipo tem de ser text/html — servir como text/plain
+// faria o navegador mostrar as entidades cruas ("&lt;script&gt;") em vez de
+// as reduzir de volta ao texto literal que elas representam. A asercao
+// positiva (forma escapada PRESENTE) importa mais que a negativa sozinha:
+// um handler que so descartasse a linha hostil passaria numa checagem que so
+// confere a ausencia da forma crua.
+func TestLogStreamEscapesHostileLogLines(t *testing.T) {
+	backend := http.NewServeMux()
+	backend.HandleFunc("GET /services/{name}/logs", func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "linha hostil: <script>alert(1)</script>\n")
+	})
+	socket := fakeHomelabd(t, backend)
+	h := diagServer(t, diagView(), socket)
+
+	rec := get(t, h, "/diag/logs/zot", sessionCookie(t, "samuel", 1))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("codigo = %d, quer 200", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/html") {
+		t.Errorf("Content-Type = %q, quer conter text/html", ct)
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "<script>alert(1)</script>") {
+		t.Error("a tag de script chegou crua no corpo: o log nao foi escapado")
+	}
+	if !strings.Contains(body, "&lt;script&gt;alert(1)&lt;/script&gt;") {
+		t.Errorf("a forma escapada nao apareceu no corpo (tem de estar presente, nao so a crua ausente):\n%s", body)
+	}
+}
+
+// Achado 3: service vem de r.PathValue, e e controlado pelo cliente.
+// authz.Decide ja barra qualquer nome que nao exista na view — a guarda de
+// verdade — mas o nome ainda e interpolado na URL do homelabd, e sem
+// url.PathEscape um nome como "a/b" viraria DOIS segmentos de path
+// (.../services/a/b/logs), mudando de fato qual rota o homelabd recebe. Este
+// teste prova o round trip: o servico "a/b" tem de chegar ao homelabd como
+// um unico nome, nao como dois segmentos.
+func TestLogStreamEscapesTheServiceNameInTheUpstreamURL(t *testing.T) {
+	var recebido string
+	backend := http.NewServeMux()
+	backend.HandleFunc("GET /services/{name}/logs", func(w http.ResponseWriter, r *http.Request) {
+		recebido = r.PathValue("name")
+		io.WriteString(w, "ok\n")
+	})
+	socket := fakeHomelabd(t, backend)
+
+	v := diagView()
+	v.Services = append(v.Services, portalview.Service{Name: "a/b", Auth: "none"})
+	h := diagServer(t, v, socket)
+
+	rec := get(t, h, "/diag/logs/a%2Fb", sessionCookie(t, "samuel", 1))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("codigo = %d, quer 200: nome escapado corretamente tem de chegar ao homelabd como um unico segmento", rec.Code)
+	}
+	if recebido != "a/b" {
+		t.Errorf("o homelabd recebeu name=%q, quer %q: a URL upstream nao preservou o nome do servico como um segmento so", recebido, "a/b")
+	}
+}
+
+// flushRecorder embrulha httptest.ResponseRecorder e, a cada Flush, guarda
+// uma copia do corpo escrito ate aquele instante e acorda quem estiver
+// esperando em <-flushed. Existe para provar que o handler de log escreve e
+// libera cada pedaco assim que chega, em vez de ler a resposta do homelabd
+// inteira para a memoria antes de escrever qualquer coisa — o que importa
+// numa caixa de 1GB de RAM.
+type flushRecorder struct {
+	*httptest.ResponseRecorder
+	mu        sync.Mutex
+	snapshots []string
+	flushed   chan struct{}
+}
+
+func (f *flushRecorder) Flush() {
+	f.mu.Lock()
+	f.snapshots = append(f.snapshots, f.Body.String())
+	f.mu.Unlock()
+	select {
+	case f.flushed <- struct{}{}:
+	default:
+	}
+}
+
+func (f *flushRecorder) snapshot(i int) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.snapshots[i]
+}
+
+// Achado do enunciado ("a stream de log nao pode bufferizar um log
+// inteiro em memoria"): o backend de mentira escreve a primeira parte,
+// libera (Flush), e so entao trava — sem sleep nenhum, num canal — antes de
+// escrever a segunda parte. Se o handler do portal ja tivesse a resposta
+// inteira bufferizada antes do primeiro Flush dele, o primeiro snapshot
+// conteria as duas partes; ele so pode conter a primeira, porque a segunda
+// fisicamente ainda nao foi escrita pelo backend nesse instante.
+func TestLogStreamDoesNotBufferTheWholeLog(t *testing.T) {
+	proceed := make(chan struct{})
+	backend := http.NewServeMux()
+	backend.HandleFunc("GET /services/{name}/logs", func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "parte um\n")
+		w.(http.Flusher).Flush()
+		<-proceed
+		io.WriteString(w, "parte dois\n")
+	})
+	socket := fakeHomelabd(t, backend)
+	h := diagServer(t, diagView(), socket)
+
+	rec := &flushRecorder{ResponseRecorder: httptest.NewRecorder(), flushed: make(chan struct{}, 1)}
+	r := httptest.NewRequest(http.MethodGet, "/diag/logs/zot", nil)
+	r.AddCookie(sessionCookie(t, "samuel", 1))
+
+	done := make(chan struct{})
+	go func() {
+		h.ServeHTTP(rec, r)
+		close(done)
+	}()
+
+	<-rec.flushed // primeiro Flush do handler do portal, sem sleep nem polling
+
+	primeiro := rec.snapshot(0)
+	if !strings.Contains(primeiro, "parte um") {
+		t.Fatalf("primeiro flush nao contem a primeira parte: %q", primeiro)
+	}
+	if strings.Contains(primeiro, "parte dois") {
+		t.Fatal("o primeiro flush ja continha a segunda parte: o handler bufferizou a resposta inteira do homelabd antes de escrever qualquer coisa")
+	}
+
+	close(proceed)
+	<-done
+
+	rec.mu.Lock()
+	final := rec.Body.String()
+	rec.mu.Unlock()
+	if !strings.Contains(final, "parte dois") {
+		t.Errorf("corpo final nao contem a segunda parte: %q", final)
+	}
+}
+
+// Achado 4: a razao de ser desta pagina e funcionar exatamente quando algo
+// esta quebrado. Sem homelabd respondendo, a pagina tem de continuar
+// mostrando a configuracao resolvida (a view) e avisar claramente que o
+// estado de execucao esta indisponivel — nunca 502 a pagina inteira.
+func TestDiagSurvivesWhenHomelabdSocketIsMissing(t *testing.T) {
+	h := diagServer(t, diagView(), filepath.Join(t.TempDir(), "nao-existe.sock"))
+	rec := get(t, h, "/diag", sessionCookie(t, "samuel", 1))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("codigo = %d, quer 200 mesmo sem homelabd", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "zot") {
+		t.Error("a pagina perdeu a lista de servicos so porque o homelabd esta fora do ar")
+	}
+	if !strings.Contains(body, "indisponivel") {
+		t.Error("a pagina nao avisa que o estado de execucao esta indisponivel")
+	}
+}
+
+// Uma acao pontual (buscar o log de UM servico) pode falhar quando o
+// homelabd esta fora do ar; a pagina inteira nunca pode. Isola essa
+// diferenca: aqui SO /diag/logs pode responder 502.
+func TestLogStreamFailsWithoutTakingDownThePage(t *testing.T) {
+	h := diagServer(t, diagView(), filepath.Join(t.TempDir(), "nao-existe.sock"))
+	rec := get(t, h, "/diag/logs/zot", sessionCookie(t, "samuel", 1))
+	if rec.Code != http.StatusBadGateway {
+		t.Errorf("codigo = %d, quer 502: uma acao pontual pode falhar, a pagina inteira nao pode", rec.Code)
+	}
+}
+
+// Caminho feliz do Achado 4: com o homelabd respondendo, a pagina mostra o
+// estado ao vivo de cada servico e NAO exibe o aviso de indisponibilidade.
+func TestDiagShowsLiveStatusWhenHomelabdResponds(t *testing.T) {
+	backend := http.NewServeMux()
+	backend.HandleFunc("GET /services/{name}/status", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"name":%q,"state":"running","health":"healthy"}`, r.PathValue("name"))
+	})
+	socket := fakeHomelabd(t, backend)
+	h := diagServer(t, diagView(), socket)
+
+	rec := get(t, h, "/diag", sessionCookie(t, "samuel", 1))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("codigo = %d, quer 200", rec.Code)
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "indisponivel") {
+		t.Error("a pagina marcou o estado como indisponivel com o homelabd respondendo")
+	}
+	if !strings.Contains(body, "running") || !strings.Contains(body, "healthy") {
+		t.Errorf("a pagina nao mostrou o estado ao vivo do servico:\n%s", body)
+	}
+}

@@ -41,6 +41,15 @@ type Options struct {
 	Limiter  *Limiter
 	Now      func() time.Time
 
+	// HomelabdSocket is the path to the unix socket homelabd's API
+	// (internal/api) listens on. The diagnostics page (diag.go) is the only
+	// consumer: it is how the portal reaches live service status and
+	// container logs without ever touching Docker itself. Left empty (or
+	// pointing at a socket nobody is listening on), every call through it
+	// simply fails — the diagnostics page is built to degrade instead of
+	// erroring out when that happens, see diag.go's fetchStatuses.
+	HomelabdSocket string
+
 	// TrustedProxies lists, as CIDRs, the addresses allowed to set
 	// X-Forwarded-For and be believed. The portal sits on a Compose network
 	// shared with every other service, not only behind Caddy — any other
@@ -71,6 +80,12 @@ type Server struct {
 	// malformed CIDR fails the server's construction instead of being
 	// discovered per request inside clientIP.
 	trustedProxies []*net.IPNet
+
+	// homelabd is built once, here, not per request: the log stream
+	// (diag.go's logs handler) is long-lived on purpose, so this client
+	// carries no request Timeout of its own — the incoming request's
+	// context is what bounds each call. See newHomelabdClient in diag.go.
+	homelabd *http.Client
 
 	mu    sync.RWMutex
 	cache *portalview.View
@@ -168,7 +183,13 @@ func newServer(opts Options) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("gerando o hash de decoy: %w", err)
 	}
-	s := &Server{opts: opts, pages: pages, decoyHash: decoy, trustedProxies: trusted}
+	s := &Server{
+		opts:           opts,
+		pages:          pages,
+		decoyHash:      decoy,
+		trustedProxies: trusted,
+		homelabd:       newHomelabdClient(opts.HomelabdSocket),
+	}
 	// Fail closed at startup: without a view the portal knows neither who
 	// exists nor what is routed, and serving a login that can never
 	// authenticate is worse than not starting.
@@ -227,6 +248,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /login", s.loginSubmit)
 	mux.HandleFunc("POST /logout", s.logout)
 	mux.HandleFunc("GET /auth/verify", s.verify)
+	mux.HandleFunc("GET /diag", s.diag)
+	mux.HandleFunc("GET /diag/logs/{service}", s.logs)
 	return mux
 }
 

@@ -1,0 +1,73 @@
+{{define "body"}}
+<div class="wrap">
+  <nav>
+    <h1>diagnostico</h1>
+    <a href="/">voltar</a>
+    <hr>
+    {{range .Servicos}}
+      <button type="button" class="log-link" data-service="{{.Name}}">{{.Name}}</button>
+    {{else}}
+      <p class="desc">nenhum servico na configuracao</p>
+    {{end}}
+  </nav>
+  <main>
+    <h2>estado dos servicos</h2>
+    {{if .RuntimeIndisponivel}}
+      <p class="erro">estado de execucao indisponivel: o homelabd nao respondeu. mostrando so a configuracao resolvida.</p>
+    {{end}}
+    <table>
+      <thead><tr><th>servico</th><th>estado</th><th>saude</th></tr></thead>
+      <tbody>
+      {{range .Servicos}}
+        <tr>
+          <td>{{.Name}}</td>
+          {{with index $.Status .Name}}
+            <td>{{.State}}</td>
+            <td>{{.Health}}</td>
+          {{else}}
+            <td colspan="2">desconhecido</td>
+          {{end}}
+        </tr>
+      {{else}}
+        <tr><td colspan="3" class="desc">nenhum servico na configuracao</td></tr>
+      {{end}}
+      </tbody>
+    </table>
+
+    <h2>log</h2>
+    <pre class="log" id="log">escolha um servico na barra lateral</pre>
+  </main>
+</div>
+<script>
+(function () {
+  "use strict";
+  var log = document.getElementById("log");
+  var botoes = document.querySelectorAll(".log-link");
+  for (var i = 0; i < botoes.length; i++) {
+    botoes[i].addEventListener("click", function (ev) {
+      var servico = ev.currentTarget.dataset.service;
+      log.textContent = "carregando " + servico + "...";
+      fetch("/diag/logs/" + encodeURIComponent(servico)).then(function (resp) {
+        if (!resp.ok || !resp.body) {
+          log.textContent = "nao consegui carregar o log";
+          return;
+        }
+        log.innerHTML = "";
+        var reader = resp.body.getReader();
+        var decoder = new TextDecoder();
+        function pump() {
+          return reader.read().then(function (passo) {
+            if (passo.done) { return; }
+            log.innerHTML += decoder.decode(passo.value, { stream: true });
+            return pump();
+          });
+        }
+        return pump();
+      }).catch(function () {
+        log.textContent = "nao consegui carregar o log";
+      });
+    });
+  }
+})();
+</script>
+{{end}}
