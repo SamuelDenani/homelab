@@ -15,6 +15,14 @@
 # falso positivo que este script existe para evitar.
 set -euo pipefail
 
+# Senha de teste para os passos 14+ (Task 12 -- login e propagacao de
+# identidade). O passo 14 grava o hash bcrypt correspondente em
+# /etc/homelab/secrets.yml, sobrescrevendo qualquer credencial que ja
+# estivesse la (a de deploy/README.md passo 4, por exemplo): esta suite e
+# para a VM (ou um Pi so de teste), nunca para um Pi de producao com login de
+# verdade em uso -- ver o cabecalho deste arquivo.
+E2E_SENHA="senha-de-teste-do-e2e"
+
 fail() { echo "FALHOU: $*" >&2; exit 1; }
 
 SKIPPED=""
@@ -418,6 +426,222 @@ if [ -z "$skip_reason" ]; then
 else
   skip_note "passo 13 (ida-e-volta de imagem): $skip_reason"
 fi
+
+echo "14. preparando um segundo usuario sem a role admin (fulano) e credenciais conhecidas para o e2e"
+# So agora, e nao antes: os passos 1-13 nunca autenticam ninguem -- sao os
+# passos 14+ que precisam de login de verdade. Reaproveita o MESMO hash
+# bcrypt (cost 10, caro de verdade num Pi -- medido) para os dois usuarios:
+# a senha em si nao importa para o que estes passos provam, so que ela seja
+# conhecida, e gerar o hash uma unica vez em vez de duas poupa um bcrypt
+# inteiro.
+hash=$(docker run --rm httpd:alpine htpasswd -nbB -C 10 samuel "$E2E_SENHA" | cut -d: -f2)
+
+# fulano ganha so a role 'casa' (nao superuser, ja existe em homelab.yml).
+# samuel e superuser e alcancaria qualquer servico sozinho, entao ele nao
+# prova barreira de role nenhuma -- por isso precisa de um segundo usuario.
+# Nome escolhido para casar com o usuario de teste que o plano da Task 14 ja
+# preve reaproveitar contra o zot. Anexado ao FIM do arquivo de proposito:
+# users: e a ultima secao de deploy/homelab.yml (conferido no repo), entao
+# manter a mesma indentacao ali basta para virar mais uma chave dentro do
+# mapa users, sem precisar reabrir a secao.
+# Guardado por grep: rodar este script duas vezes na mesma VM (comum ao
+# depurar uma falha) nao pode duplicar a chave fulano: dentro de users --
+# yaml.v3 nao erra em chave repetida, so deixa a ULTIMA ganhar, o que
+# funcionaria por acidente mas deixaria o arquivo cada vez mais sujo a cada
+# rerun.
+if ! grep -q '^  fulano:' /etc/homelab/homelab.yml; then
+  cat >> /etc/homelab/homelab.yml <<'YAML'
+
+  fulano:
+    password: !secret fulano_password
+    roles: [casa]
+    session_epoch: 1
+YAML
+fi
+
+{
+  printf 'samuel_password: %s\n' "$hash"
+  printf 'fulano_password: %s\n' "$hash"
+  printf 'session_key: %s\n' "$(head -c 48 /dev/urandom | base64 | tr -d '\n')"
+} > /etc/homelab/secrets.yml
+chmod 0600 /etc/homelab/secrets.yml
+
+# Isto sobrescreve qualquer credencial que o passo 4 de deploy/README.md
+# tenha instalado -- de proposito, ver o comentario de E2E_SENHA no topo
+# deste arquivo. homelabd esta parado desde o passo 13, entao este apply e
+# so a CLI, sem daemon nenhum reconciliando por tras.
+homelab --dev apply >/tmp/e2e-apply-usuarios.log 2>&1 || fail "apply depois de acrescentar fulano e trocar os segredos falhou -- ver /tmp/e2e-apply-usuarios.log"
+wait_for 30 "eco.denanis.lan responder via forward-auth depois do apply" \
+  sh -c "code=\$(curl -sk --resolve eco.denanis.lan:443:127.0.0.1 -o /dev/null -w '%{http_code}' https://eco.denanis.lan/cgi-bin/eco 2>/dev/null); [ \"\$code\" = 401 ]"
+echo "  fulano (role casa, sem admin) e as credenciais de teste estao no ar"
+
+echo "15. login: credencial errada nao abre sessao, credencial certa abre (samuel)"
+code=$(curl -sk --resolve denanis.lan:443:127.0.0.1 -o /dev/null -w '%{http_code}' \
+  -X POST -d 'user=samuel&password=errada' https://denanis.lan/login 2>/dev/null || true)
+[ "${code:-000}" = "401" ] || fail "senha errada para samuel devolveu ${code:-000}, queria 401"
+
+jar=$(mktemp)
+code=$(curl -sk --resolve denanis.lan:443:127.0.0.1 -c "$jar" -o /dev/null -w '%{http_code}' \
+  -X POST -d "user=samuel&password=$E2E_SENHA" https://denanis.lan/login 2>/dev/null || true)
+[ "${code:-000}" = "303" ] || fail "senha certa para samuel devolveu ${code:-000}, queria 303"
+grep -q homelab_session "$jar" || fail "o login de samuel nao gravou o cookie de sessao"
+echo "  samuel autenticado, cookie de sessao gravado"
+
+echo "16. um usuario sem a role admin loga mas NAO alcanca um servico que exige admin -- e o backend nunca e tocado"
+# fulano tem so a role 'casa' (nao superuser). samuel e superuser e
+# alcancaria QUALQUER servico sozinho -- ele nao prova barreira de role
+# nenhuma, so um segundo usuario sem a role prova isso.
+#
+# A asercao que importa aqui nao e so o 403: forward_auth do Caddy devolve a
+# negacao do proprio /auth/verify (internal/portal/verify.go) direto para o
+# cliente sem jamais abrir uma conexao com o backend do eco -- entao a prova
+# de verdade e que o CONTADOR de requisicoes do eco (/tmp/hits dentro do
+# container, ver deploy/compose.dev.yml) nao se move. Um forward_auth
+# quebrado que ainda assim devolvesse 403 por outro motivo pareceria
+# identico a este teste se ele so olhasse o codigo de status.
+hits0=$(docker compose -p homelab exec -T eco cat /tmp/hits 2>/dev/null || echo 0)
+
+jar_fulano=$(mktemp)
+code=$(curl -sk --resolve denanis.lan:443:127.0.0.1 -c "$jar_fulano" -o /dev/null -w '%{http_code}' \
+  -X POST -d "user=fulano&password=$E2E_SENHA" https://denanis.lan/login 2>/dev/null || true)
+[ "${code:-000}" = "303" ] || fail "login de fulano devolveu ${code:-000}, queria 303"
+grep -q homelab_session "$jar_fulano" || fail "login de fulano nao gravou cookie de sessao"
+
+code=$(curl -sk --resolve eco.denanis.lan:443:127.0.0.1 -b "$jar_fulano" -o /dev/null -w '%{http_code}' \
+  https://eco.denanis.lan/cgi-bin/eco 2>/dev/null || true)
+[ "${code:-000}" = "403" ] || fail "fulano (sem a role admin) devolveu ${code:-000}, queria 403"
+
+hits1=$(docker compose -p homelab exec -T eco cat /tmp/hits 2>/dev/null || echo 0)
+[ "$hits1" = "$hits0" ] || fail "o contador do eco foi de $hits0 para $hits1 mesmo com a negacao -- o backend foi alcancado apesar do 403, a barreira de role nao esta bloqueando de verdade"
+echo "  fulano negado com 403 e o backend do eco nao foi tocado (contador ficou em $hits0)"
+
+echo "17. sem sessao: o Accept decide 401 (CLI/script) ou 302 (navegador) para o login"
+# curl sem -H Accept manda "Accept: */*" por padrao -- e exatamente o
+# caminho de um script ou uma CLI local, um proposito assumido deste
+# homelab. Um 302 aqui devolveria a esse script a PAGINA HTML de login com
+# 200 depois de seguido, que um caller que so olha o codigo leria como
+# sucesso -- por isso o certo para quem nao pede HTML e 401 com
+# X-Homelab-Login, nunca redirecionamento.
+code=$(curl -sk --resolve eco.denanis.lan:443:127.0.0.1 -D /tmp/e2e-eco-401.hdr -o /dev/null \
+  -w '%{http_code}' https://eco.denanis.lan/cgi-bin/eco 2>/dev/null || true)
+[ "${code:-000}" = "401" ] || fail "sem sessao e sem Accept: text/html, o eco devolveu ${code:-000}, queria 401"
+grep -qi '^X-Homelab-Login:' /tmp/e2e-eco-401.hdr || fail "o 401 sem sessao nao trouxe X-Homelab-Login -- um script nao teria pra onde ir. Headers em /tmp/e2e-eco-401.hdr"
+
+# Um navegador de verdade manda "Accept: text/html,...". Aqui sim o certo e
+# redirecionar (302) para a pagina de login -- um 401 seria mostrado ao
+# usuario como uma tela de erro generica, sem levar a lugar nenhum.
+code=$(curl -sk --resolve eco.denanis.lan:443:127.0.0.1 -o /dev/null -w '%{http_code}' \
+  -H 'Accept: text/html' https://eco.denanis.lan/cgi-bin/eco 2>/dev/null || true)
+[ "${code:-000}" = "302" ] || fail "sem sessao com Accept: text/html, o eco devolveu ${code:-000}, queria 302 para o login"
+echo "  negociacao por Accept confirmada: 401 para CLI, 302 para navegador"
+
+echo "18. PROPAGACAO DE IDENTIDADE: o servico recebe quem e o usuario e as roles"
+# O passo que o plano chama de mais importante do projeto. Um teste de
+# codigo de status passaria com o RBAC completamente quebrado: existe uma
+# variante deste bug de forward-auth em que o proxy responde 200 e nao
+# propaga identidade nenhuma, sem erro algum. Por isso a asercao e sobre o
+# CORPO que o eco ecoou de volta, nao so o codigo.
+corpo=$(curl -sk --resolve eco.denanis.lan:443:127.0.0.1 -b "$jar" https://eco.denanis.lan/cgi-bin/eco 2>/dev/null || true)
+echo "$corpo" | grep -q '^user=samuel$' || fail "o eco nao recebeu a identidade de samuel. Recebeu: $corpo"
+echo "$corpo" | grep -q '^roles=.*admin' || fail "o eco nao recebeu as roles de samuel. Recebeu: $corpo"
+
+hits2=$(docker compose -p homelab exec -T eco cat /tmp/hits 2>/dev/null || echo 0)
+[ "$hits2" -gt "$hits1" ] || fail "o contador do eco nao avancou depois de um acesso permitido (ficou em $hits2, era $hits1 apos a negacao do passo 16) -- ou o contador esta quebrado (e o passo 16 nao provou nada de verdade), ou o acesso nem chegou no backend"
+echo "  identidade propagada pelo proxy (user=samuel, roles inclui admin); o contador confirma que desta vez o backend foi tocado"
+
+echo "19. header forjado pelo cliente (X-Homelab-User, X-Homelab-Roles) NAO sobrevive"
+# A outra metade da mesma invariante do passo 18. Sem isto, qualquer um vira
+# admin so mandando um header proprio -- o Caddyfile ja descarta este header
+# antes de tudo (passo 6 confere isso no texto gerado); aqui confirmamos
+# contra um Caddy de verdade, no caminho ja autenticado.
+corpo=$(curl -sk --resolve eco.denanis.lan:443:127.0.0.1 -b "$jar" \
+  -H 'X-Homelab-User: root' -H 'X-Homelab-Roles: superuser' \
+  https://eco.denanis.lan/cgi-bin/eco 2>/dev/null || true)
+echo "$corpo" | grep -q '^user=samuel$' || fail "o header forjado pelo cliente sobreviveu. Recebeu: $corpo"
+# grep -qv sozinho contra o corpo INTEIRO (varias linhas) seria fraco demais
+# aqui: ele passa se QUALQUER linha nao contiver 'superuser', mesmo que a
+# propria linha roles= contenha -- por isso a linha roles= e isolada primeiro
+# (grep '^roles='), e so essa UNICA linha e checada contra 'superuser'.
+echo "$corpo" | grep '^roles=' | grep -qv 'superuser' || fail "as roles forjadas pelo cliente sobreviveram. Recebeu: $corpo"
+echo "  identidade propagada pelo proxy e o header forjado pelo cliente foi descartado"
+
+echo "20. a view chega ao container por um mount de DIRETORIO -- trocar um titulo e reaplicar serve o valor NOVO, nunca o velho"
+# Medido no Marco 1: um bind mount de ARQUIVO (nao de diretorio) prende o
+# inode antigo, e tanto o apply quanto o reload continuam relatando sucesso
+# enquanto o container serve para sempre o conteudo de antes -- foi assim
+# que o Caddyfile quebrou naquela VM. paths.ViewDir existe especificamente
+# para isto (ver o comentario em internal/paths), e o mount do portal em
+# deploy/compose.yml e por diretorio inteiro -- este passo prova que a
+# promessa se sustenta de ponta a ponta, nao so no texto do compose.yml, e
+# nas duas direcoes (troca e volta), para nao aceitar um mount preso na
+# direcao contraria por coincidencia de timing.
+titulo_orig="Eco de identidade (so dev)"
+titulo_novo="Eco de identidade (so dev) v2 mudou"
+sed -i "s/homelab.title: $titulo_orig/homelab.title: $titulo_novo/" /etc/homelab/compose.dev.yml
+homelab --dev apply >/tmp/e2e-apply-titulo.log 2>&1 || fail "apply depois de trocar o titulo do eco falhou -- ver /tmp/e2e-apply-titulo.log"
+corpo=$(curl -sk --resolve denanis.lan:443:127.0.0.1 -b "$jar" https://denanis.lan/ 2>/dev/null || true)
+if ! echo "$corpo" | grep -qF "$titulo_novo"; then
+  sed -i "s/homelab.title: $titulo_novo/homelab.title: $titulo_orig/" /etc/homelab/compose.dev.yml
+  homelab --dev apply >/dev/null 2>&1 || true
+  fail "depois de reaplicar com o titulo novo, a sidebar nao mostra o valor novo -- o mount da view pode estar preso a um inode antigo"
+fi
+sed -i "s/homelab.title: $titulo_novo/homelab.title: $titulo_orig/" /etc/homelab/compose.dev.yml
+homelab --dev apply >/tmp/e2e-apply-titulo-revert.log 2>&1 || fail "apply revertendo o titulo do eco falhou -- ver /tmp/e2e-apply-titulo-revert.log"
+corpo=$(curl -sk --resolve denanis.lan:443:127.0.0.1 -b "$jar" https://denanis.lan/ 2>/dev/null || true)
+echo "$corpo" | grep -qF "$titulo_orig" || fail "depois de reverter, a sidebar nao voltou ao titulo original"
+echo "$corpo" | grep -qF "$titulo_novo" && fail "depois de reverter, a sidebar AINDA mostra o titulo novo -- mount preso, servindo conteudo velho de novo (agora na direcao contraria)"
+echo "  a troca de titulo apareceu na sidebar nas duas direcoes -- a view chega por um mount de diretorio de verdade, nunca um inode preso"
+
+echo "21. a sidebar so oferece o que a role de fato alcanca (nunca um link que o /auth/verify depois barraria)"
+corpo=$(curl -sk --resolve denanis.lan:443:127.0.0.1 -b "$jar" https://denanis.lan/ 2>/dev/null || true)
+echo "$corpo" | grep -q 'Registry' || fail "samuel (superuser) nao viu o Registry na sidebar"
+echo "$corpo" | grep -qF "$titulo_orig" || fail "samuel (superuser) nao viu o Eco na sidebar"
+
+corpo_fulano=$(curl -sk --resolve denanis.lan:443:127.0.0.1 -b "$jar_fulano" https://denanis.lan/ 2>/dev/null || true)
+echo "$corpo_fulano" | grep -q 'Registry' && fail "fulano (sem a role admin) viu o Registry na sidebar -- ofereceria um link que o /auth/verify barraria depois"
+echo "$corpo_fulano" | grep -qF "$titulo_orig" && fail "fulano (sem a role admin) viu o Eco na sidebar -- mesmo problema"
+echo "  sidebar coerente com o /auth/verify para os dois usuarios"
+
+echo "22. o rate limiter do login usa o cliente real, nunca o X-Forwarded-For que o cliente manda de fora de net_portal"
+# HOMELAB_TRUSTED_PROXIES (deploy/compose.yml) e a propria subnet de
+# net_portal -- o UNICO lugar de onde o X-Forwarded-For do Caddy pode
+# legitimamente chegar. O Caddy, por sua vez, SEMPRE acrescenta a PROPRIA
+# observacao do peer real como a ULTIMA entrada do header, nunca confiando
+# no que o cliente mandou como prefixo (ver o comentario de
+# lastForwardedFor em internal/portal/login.go) -- entao dois valores
+# forjados diferentes, vindos do MESMO cliente real, tem que cair no mesmo
+# balde do limiter. E exatamente essa propriedade que este passo mede.
+#
+# Fica por ultimo entre os passos de login de proposito: ele esgota de
+# verdade o balde do cliente real por ate 1 minuto (NewLimiter(10,
+# time.Minute), cmd/portal/main.go), e nenhum passo depois daqui precisa
+# logar de novo.
+ok=0
+for _ in $(seq 1 20); do
+  code=$(curl -sk --resolve denanis.lan:443:127.0.0.1 -o /dev/null -w '%{http_code}' \
+    -X POST -d 'user=samuel&password=errada-de-proposito' \
+    -H 'X-Forwarded-For: 203.0.113.50' https://denanis.lan/login 2>/dev/null || true)
+  if [ "${code:-000}" = "429" ]; then
+    ok=1
+    break
+  fi
+done
+[ "$ok" = 1 ] || fail "o rate limiter nunca ativou depois de repetidas tentativas com X-Forwarded-For: 203.0.113.50 -- o limiter pode estar quebrado (nao so o teste de balde compartilhado que segue)"
+
+code=$(curl -sk --resolve denanis.lan:443:127.0.0.1 -o /dev/null -w '%{http_code}' \
+  -X POST -d 'user=samuel&password=outra-errada-de-proposito' \
+  -H 'X-Forwarded-For: 198.51.100.77' https://denanis.lan/login 2>/dev/null || true)
+[ "${code:-000}" = "429" ] || fail "com um X-Forwarded-For DIFERENTE (198.51.100.77 em vez de 203.0.113.50), o login nao foi limitado (devolveu ${code:-000}) -- o balde do rate limiter parece estar sendo chaveado pelo X-Forwarded-For que o cliente manda, nao pelo cliente real que o Caddy observa. Qualquer um rotacionando o header ganharia tentativas de bcrypt ilimitadas"
+echo "  dois X-Forwarded-For forjados diferentes, do mesmo cliente real, cairam no mesmo balde do rate limiter"
+
+echo "23. logout invalida a sessao"
+curl -sk --resolve denanis.lan:443:127.0.0.1 -b "$jar" -c "$jar" \
+  -X POST -o /dev/null https://denanis.lan/logout 2>/dev/null || true
+code=$(curl -sk --resolve eco.denanis.lan:443:127.0.0.1 -b "$jar" -o /dev/null -w '%{http_code}' \
+  https://eco.denanis.lan/cgi-bin/eco 2>/dev/null || true)
+[ "${code:-000}" = "401" ] || fail "depois do logout, sem Accept: text/html, o acesso devolveu ${code:-000}, queria 401 (mesma negociacao do passo 17 -- sem sessao)"
+rm -f "$jar" "$jar_fulano"
+echo "  logout confirmado: a sessao de samuel nao abre mais o eco"
 
 systemctl start homelabd
 wait_for 30 "homelabd voltar a servir o socket" \
