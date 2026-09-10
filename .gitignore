@@ -19,3 +19,5 @@ secrets.*.yml
 
 # copia solta do binario, criada ao instalar na VM
 /homelab
+/portal
+/relatorios
