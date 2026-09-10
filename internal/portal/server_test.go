@@ -94,6 +94,38 @@ func testServerWithTrustedProxies(t *testing.T, cidrs []string) *Server {
 	return s
 }
 
+// srvComPainel e como srv, mas com um servico extra de auth: none ("painel")
+// na view — para os testes de verify.go que precisam de um servico sem
+// exigencia de sessao.
+func srvComPainel(t *testing.T) http.Handler {
+	t.Helper()
+	hash, err := bcrypt.GenerateFromPassword([]byte(senha), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := &portalview.View{
+		Domain: "denanis.lan",
+		Roles:  map[string]portalview.Role{"casa": {}},
+		Users:  map[string]portalview.User{"fulano": {PasswordHash: string(hash), Roles: []string{"casa"}, SessionEpoch: 1}},
+		Services: []portalview.Service{
+			{Name: "painel", Title: "Painel", Auth: "none"},
+		},
+	}
+	p := filepath.Join(t.TempDir(), "portal.json")
+	if err := portalview.Write(p, v); err != nil {
+		t.Fatal(err)
+	}
+	h, err := NewServer(Options{
+		ViewPath: p,
+		Sessions: session.NewManager([]byte(chaveDeTeste), time.Hour),
+		Limiter:  NewLimiter(100, time.Minute),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
 func post(t *testing.T, h http.Handler, path string, form url.Values) *httptest.ResponseRecorder {
 	t.Helper()
 	r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(form.Encode()))

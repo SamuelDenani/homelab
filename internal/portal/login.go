@@ -154,25 +154,25 @@ func safeRedirect(dest, domain string) string {
 // empty label from a leading dot ("[.]denanis.lan" has label "" and is
 // rejected, not treated as a subdomain).
 //
-// Both sides are lowercased before any comparison, and both sides need it
-// independently: host comes from the request (a browser can send Host in
-// any casing, which Caddy carries straight into the redirect), and domain
-// comes from homelab.yml's homelab.domain — validHostname in
-// internal/config/identity.go explicitly accepts A-Z in every label, so
-// "domain: Denanis.LAN" is a configuration the control plane validates and
-// passes through unchanged, not something this function can assume is
-// already lowercase. Folding only the suffix check and leaving the
-// exact-match path on the original case would still miss a domain sent as
-// "Denanis.lan", so the whole comparison is folded up front, both sides,
-// before either branch runs.
+// This is exactly serviceFromHost(host, domain) != "" — verify.go (T7) needs
+// the same "one label under the domain" analysis to turn a Host into a
+// service name, so isPortalHost is defined in terms of it instead of
+// repeating the parsing here. That also means this function inherits
+// serviceFromHost's port and trailing-dot handling for free: both sides are
+// lowercased and a trailing dot is trimmed before the comparison, and a
+// ":port" suffix is stripped first, all in the one place that does it for
+// the whole package.
+//
+// Both host and domain are folded case-insensitively inside serviceFromHost,
+// and both sides need it independently: host comes from the request (a
+// browser can send Host in any casing, which Caddy carries straight into the
+// redirect), and domain comes from homelab.yml's homelab.domain —
+// validHostname in internal/config/identity.go explicitly accepts A-Z in
+// every label, so "domain: Denanis.LAN" is a configuration the control plane
+// validates and passes through unchanged, not something this function can
+// assume is already lowercase.
 func isPortalHost(host, domain string) bool {
-	host = strings.ToLower(host)
-	domain = strings.ToLower(domain)
-	if host == domain {
-		return true
-	}
-	label, ok := strings.CutSuffix(host, "."+domain)
-	return ok && label != "" && !strings.Contains(label, ".")
+	return serviceFromHost(host, domain) != ""
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
