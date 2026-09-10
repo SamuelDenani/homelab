@@ -61,6 +61,34 @@ func returnURL(r *http.Request, domain string) string {
 	return safeRedirect("https://"+r.Header.Get("X-Forwarded-Host")+uri, domain)
 }
 
+// wantsHTML reports whether the request is asking for an HTML response —
+// the signal DenyNoSession uses to choose between a redirect (right for a
+// browser navigating to a protected page) and a 401 (right for a script or
+// a CLI hitting this endpoint directly). A followed redirect lands on a 200
+// whose body happens to be an HTML login page, which a caller that only
+// checks the status code reads as success, and on a POST the original
+// request is gone once the redirect is followed as a GET. Every real
+// browser's default Accept header includes the literal token "text/html";
+// a bare request with no Accept header at all, or one asking for
+// application/json, does not.
+func wantsHTML(r *http.Request) bool {
+	return strings.Contains(r.Header.Get("Accept"), "text/html")
+}
+
+// loginRedirectURL builds the absolute URL of the login page carrying
+// returnURL's redirect target. Both DenyNoSession responses — the 302
+// Location header and the 401's X-Homelab-Login header — point at this
+// exact same URL; only the delivery mechanism differs by audience.
+func loginRedirectURL(r *http.Request, domain string) string {
+	u := url.URL{
+		Scheme:   "https",
+		Host:     domain,
+		Path:     "/login",
+		RawQuery: url.Values{"redirect": {returnURL(r, domain)}}.Encode(),
+	}
+	return u.String()
+}
+
 // verify is what the proxy calls before letting any request through. 200
 // means allow, and the identity headers it sets here are the only ones a
 // service ever sees: they are always assigned fresh, never appended to,
@@ -83,6 +111,18 @@ func (s *Server) verify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	service := serviceFromHost(r.Header.Get("X-Forwarded-Host"), v.Domain)
+	if service == "" {
+		// Fail closed structurally here, not as a side effect of nothing in
+		// the view happening to be named "" (the zero value of
+		// portalview.Service.Name). Without this guard, a Host that
+		// resolves to no service at all would still be handed to
+		// authz.Decide, which would grant it whatever an empty-named
+		// service in the view grants — safe today only because no real
+		// service is ever named that, an assumption this endpoint should
+		// not depend on.
+		http.Error(w, "voce nao tem acesso a este servico", http.StatusForbidden)
+		return
+	}
 
 	user, epoch, hasSession := "", 0, false
 	if c, err := r.Cookie(CookieName); err == nil {
@@ -125,13 +165,26 @@ func (s *Server) verify(w http.ResponseWriter, r *http.Request) {
 		}
 		w.WriteHeader(http.StatusOK)
 	case authz.DenyNoSession:
-		u := url.URL{
-			Scheme:   "https",
-			Host:     v.Domain,
-			Path:     "/login",
-			RawQuery: url.Values{"redirect": {returnURL(r, v.Domain)}}.Encode(),
+		loginURL := loginRedirectURL(r, v.Domain)
+		if wantsHTML(r) {
+			http.Redirect(w, r, loginURL, http.StatusFound)
+			return
 		}
-		http.Redirect(w, r, u.String(), http.StatusFound)
+		// A CLI or a script hitting this endpoint directly is exactly what
+		// homelab's local APIs are for, and a 302 is the wrong answer for
+		// it: curl -L follows the redirect straight into a 200 whose body
+		// happens to be an HTML login page, and on a POST the redirect is
+		// followed as a GET, so the original request is simply gone.
+		// X-Homelab-Login carries the same URL a browser would have been
+		// sent to, in the same X-Homelab- family as the identity headers so
+		// a caller already grepping for those has one more header to check
+		// rather than a new naming scheme to learn. Deliberately not
+		// Location (implies a redirect target, and this is not a 3xx) and
+		// not WWW-Authenticate (RFC 7235's value is a challenge scheme like
+		// `Basic realm="..."`, not a bare URL — reusing it here would be
+		// non-standard in the other direction).
+		w.Header().Set("X-Homelab-Login", loginURL)
+		http.Error(w, "autenticacao necessaria, veja o header X-Homelab-Login", http.StatusUnauthorized)
 	default:
 		// DenyForbidden and DenyUnknownService both answer the same way:
 		// no. Telling them apart in the response would let a client learn,

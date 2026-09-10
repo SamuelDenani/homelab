@@ -322,6 +322,28 @@ func TestSafeRedirect(t *testing.T) {
 		{"rotulo-vazio-com-ponto-de-abertura", "https://.denanis.lan/x", "denanis.lan", "/"},
 		{"subdominio-com-dominio-de-config-maiusculo", "https://zot.denanis.lan/x", "Denanis.LAN", "https://zot.denanis.lan/x"},
 		{"dominio-exato-com-dominio-de-config-maiusculo", "https://denanis.lan/painel", "Denanis.LAN", "https://denanis.lan/painel"},
+		// Achado C (rodada de correcao 1 da T7): a consolidacao de
+		// isPortalHost com serviceFromHost (verify.go) muda o tratamento de
+		// ponto final em cada lado de forma assimetrica, e nenhuma direcao
+		// tinha teste. u.Hostname() preserva o ponto final de um host como
+		// "zot.denanis.lan." (confirmado com um programa descartavel) —
+		// serviceFromHost agora tira esse ponto do HOST antes de comparar,
+		// entao esse caso, que a isPortalHost antiga rejeitava (o
+		// CutSuffix original nunca tirava o ponto de nenhum dos lados),
+		// passa a ser aceito. Estritamente mais permissivo, nunca menos —
+		// ainda exige a mesma fronteira de rotulo unico, so aceita mais uma
+		// forma valida de escrever o mesmo host.
+		{"host-com-ponto-final-agora-aceito", "https://zot.denanis.lan./x", "denanis.lan", "https://zot.denanis.lan./x"},
+		// O oposto: serviceFromHost so tira o ponto final do HOST, nunca do
+		// DOMINIO. Um dominio de configuracao com ponto final, combinado
+		// com um host que tambem carrega o mesmo ponto final, batia na
+		// isPortalHost antiga (comparacao de string literal, os dois pontos
+		// se cancelavam) e agora nao bate mais (host chega sem ponto depois
+		// do trim, dominio continua com ponto, os sufixos nao se alinham
+		// mais). Mais estrito, nunca menos — nenhum host de verdade que
+		// batia antes SEM depender de carregar o mesmo ponto final deixou
+		// de bater.
+		{"dominio-de-config-com-ponto-final-agora-rejeitado", "https://zot.denanis.lan./x", "denanis.lan.", "/"},
 	}
 	for _, c := range casos {
 		t.Run(c.nome, func(t *testing.T) {

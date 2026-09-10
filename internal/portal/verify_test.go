@@ -51,17 +51,6 @@ func TestVerifyAllowsAndInjectsIdentity(t *testing.T) {
 	}
 }
 
-func TestVerifyRedirectsToLoginWithoutSession(t *testing.T) {
-	rec := verifyReq(t, srv(t), "zot.denanis.lan", nil, nil)
-	if rec.Code != http.StatusFound {
-		t.Fatalf("codigo = %d, quer 302", rec.Code)
-	}
-	loc := rec.Header().Get("Location")
-	if loc == "" || !containsAll(loc, "/login", "redirect=") {
-		t.Errorf("Location = %q, quer levar ao login preservando o destino", loc)
-	}
-}
-
 func TestVerifyForbidsWithoutTheRole(t *testing.T) {
 	rec := verifyReq(t, srv(t), "midias.denanis.lan", sessionCookie(t, "fulano", 1), nil)
 	if rec.Code != http.StatusForbidden {
@@ -181,14 +170,27 @@ func TestServiceFromHost(t *testing.T) {
 // https://zot.denanis.lan/imagens tem que ser devolvido para esse mesmo
 // host depois do login, nao para https://denanis.lan/imagens (uma pagina
 // que nao existe).
+//
+// Achado D (rodada de correcao 1): este teste tambem incorpora a unica
+// coisa que TestVerifyRedirectsToLoginWithoutSession (removido) provava
+// alem do que ja esta aqui — que o caminho e mesmo /login — para que a
+// remocao do teste fraco nao perca cobertura nenhuma.
+//
+// Accept: text/html marca a requisicao como vinda de um navegador (Achado
+// B): sem esse header, DenyNoSession responde 401 em vez de redirecionar
+// (ver TestVerifyRedirectsOnlyForHTMLClients), e este teste especificamente
+// quer exercitar o ramo do redirect.
 func TestVerifyRedirectPreservesTheOriginalService(t *testing.T) {
-	rec := verifyReq(t, srv(t), "zot.denanis.lan", nil, nil)
+	rec := verifyReq(t, srv(t), "zot.denanis.lan", nil, map[string]string{"Accept": "text/html"})
 	if rec.Code != http.StatusFound {
 		t.Fatalf("codigo = %d, quer 302", rec.Code)
 	}
 	loc, err := url.Parse(rec.Header().Get("Location"))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if loc.Path != "/login" {
+		t.Errorf("Location aponta para o caminho %q, quer /login", loc.Path)
 	}
 	quer := "https://zot.denanis.lan/algum/caminho"
 	if got := loc.Query().Get("redirect"); got != quer {
@@ -200,12 +202,14 @@ func TestVerifyRedirectPreservesTheOriginalService(t *testing.T) {
 // efeito colateral bem-vindo da consolidacao do ponto 2: com
 // serviceFromHost sendo a UNICA fonte da analise de host, um
 // X-Forwarded-Host ausente ja nao resolve para servico nenhum
-// (serviceFromHost devolve ""), e authz.Decide nega por DenyUnknownService
-// (403) ANTES mesmo de chegar no ramo que construiria o redirect de login.
-// O caminho de "monta o redirect e cai pra raiz" (returnURL, testado embaixo
-// direto e tambem via TestVerifyRedirectFallsBackWhenTheUriIsMalformed) nunca
-// chega a rodar aqui — o pedido ja foi negado por outro motivo, ainda mais
-// cedo. Ainda assim fail-closed: nunca 200, nunca um redirect aberto.
+// (serviceFromHost devolve ""). Desde o Achado E (rodada de correcao 1), o
+// guard explicito de service == "" em verify nega isso (403) ANTES mesmo de
+// chamar authz.Decide, sem depender de coincidencia nenhuma sobre os nomes
+// que existem na view. O caminho de "monta o redirect e cai pra raiz"
+// (returnURL, testado embaixo direto e tambem via
+// TestVerifyRedirectFallsBackWhenTheUriIsMalformed) nunca chega a rodar
+// aqui — o pedido ja foi negado por outro motivo, ainda mais cedo. Ainda
+// assim fail-closed: nunca 200, nunca um redirect aberto.
 func TestVerifyDeniesRatherThanRedirectsWithoutAForwardedHost(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, "/auth/verify", nil)
 	r.Header.Set("X-Forwarded-Uri", "/algum/caminho")
@@ -219,12 +223,104 @@ func TestVerifyDeniesRatherThanRedirectsWithoutAForwardedHost(t *testing.T) {
 // TestVerifyDeniesRatherThanRedirectsWithAForeignForwardedHost e o mesmo
 // raciocinio de TestVerifyDeniesRatherThanRedirectsWithoutAForwardedHost,
 // para um X-Forwarded-Host forjado em vez de ausente: tambem nao resolve a
-// servico nenhum da view, tambem nega por DenyUnknownService antes de
-// alcancar o codigo do redirect.
+// servico nenhum da view, tambem nega pelo guard explicito de service == ""
+// (Achado E) antes de alcancar authz.Decide ou o codigo do redirect.
 func TestVerifyDeniesRatherThanRedirectsWithAForeignForwardedHost(t *testing.T) {
 	rec := verifyReq(t, srv(t), "zot.denanis.lan", nil, map[string]string{"X-Forwarded-Host": "evil.example.com"})
 	if rec.Code != http.StatusForbidden {
 		t.Errorf("codigo = %d, quer 403: host fora do dominio nao resolve a servico nenhum", rec.Code)
+	}
+}
+
+// TestVerifyRejectsAnEmptyServiceNameStructurally fecha o Achado E (rodada
+// de correcao 1): sem o guard explicito de service == "" em verify, um
+// X-Forwarded-Host que nao resolve a servico nenhum so nega porque, por
+// coincidencia, nenhum servico de verdade se chama "" na view. Se a view
+// alguma vez contiver um Service{Name: ""} — um bug em outra camada, nunca
+// em operacao normal — essa entrada anomala ficaria alcancavel por
+// QUALQUER Host que nao bata com servico nenhum. Aqui a view tem
+// exatamente essa entrada, aberta a qualquer autenticado (Auth: session,
+// Roles vazio), e o guard tem que barrar mesmo assim.
+func TestVerifyRejectsAnEmptyServiceNameStructurally(t *testing.T) {
+	v := &portalview.View{
+		Domain: "denanis.lan",
+		Roles:  map[string]portalview.Role{"casa": {}},
+		Users: map[string]portalview.User{
+			"fulano": {Roles: []string{"casa"}, SessionEpoch: 1},
+		},
+		Services: []portalview.Service{
+			{Name: "", Auth: "session"},
+		},
+	}
+	p := filepath.Join(t.TempDir(), "portal.json")
+	if err := portalview.Write(p, v); err != nil {
+		t.Fatal(err)
+	}
+	h, err := NewServer(Options{
+		ViewPath: p,
+		Sessions: session.NewManager([]byte(chaveDeTeste), time.Hour),
+		Limiter:  NewLimiter(100, time.Minute),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodGet, "/auth/verify", nil)
+	r.AddCookie(sessionCookie(t, "fulano", 1))
+	// De proposito, sem X-Forwarded-Host: serviceFromHost devolve "".
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, r)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("codigo = %d, quer 403: Host sem servico correspondente nao pode alcancar nenhuma entrada da view, nem por coincidencia de nome vazio", rec.Code)
+	}
+}
+
+// TestVerifyRedirectsOnlyForHTMLClients fecha o Achado B (rodada de
+// correcao 1): um navegador (Accept: text/html) continua recebendo 302 —
+// ja coberto por TestVerifyRedirectPreservesTheOriginalService — mas um
+// cliente que nao pede HTML (sem header Accept nenhum, ou pedindo
+// application/json) recebe 401 com a URL de login num header, nao um
+// redirect que "curl -L" seguiria silenciosamente ate um 200 com corpo
+// HTML. Isso importa porque um CLI local e exatamente o tipo de cliente que
+// este homelab pretende suportar, e um redirect seguido as cegas faria uma
+// resposta de sucesso parecer autenticacao bem sucedida quando nao foi, e
+// destruiria o corpo de um POST original ao virar GET no meio do caminho.
+func TestVerifyRedirectsOnlyForHTMLClients(t *testing.T) {
+	casos := []struct{ nome, accept string }{
+		{"sem-accept-nenhum", ""},
+		{"accept-json", "application/json"},
+	}
+	for _, c := range casos {
+		t.Run(c.nome, func(t *testing.T) {
+			extra := map[string]string{}
+			if c.accept != "" {
+				extra["Accept"] = c.accept
+			}
+			rec := verifyReq(t, srv(t), "zot.denanis.lan", nil, extra)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("codigo = %d, quer 401", rec.Code)
+			}
+			loginURL := rec.Header().Get("X-Homelab-Login")
+			if loginURL == "" {
+				t.Fatal("X-Homelab-Login ausente: um cliente que nao segue redirect as cegas nao tem como achar o login")
+			}
+			u, err := url.Parse(loginURL)
+			if err != nil {
+				t.Fatalf("X-Homelab-Login nao e uma URL valida: %v", err)
+			}
+			if u.Path != "/login" {
+				t.Errorf("X-Homelab-Login aponta para o caminho %q, quer /login", u.Path)
+			}
+			quer := "https://zot.denanis.lan/algum/caminho"
+			if got := u.Query().Get("redirect"); got != quer {
+				t.Errorf("X-Homelab-Login = %q: redirect nao preserva o servico original (quer %q)", loginURL, quer)
+			}
+			if rec.Body.Len() == 0 {
+				t.Error("corpo vazio: um cliente sem Accept: text/html ainda precisa de alguma explicacao textual")
+			}
+			if rec.Header().Get("Location") != "" {
+				t.Errorf("Location = %q: nao deveria ser setado numa resposta 401", rec.Header().Get("Location"))
+			}
+		})
 	}
 }
 
@@ -239,6 +335,7 @@ func TestVerifyRedirectFallsBackWhenTheUriIsMalformed(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, "/auth/verify", nil)
 	r.Header.Set("X-Forwarded-Host", "zot.denanis.lan")
 	r.Header.Set("X-Forwarded-Uri", "/%zz")
+	r.Header.Set("Accept", "text/html") // exercita o ramo do redirect (Achado B)
 	rec := httptest.NewRecorder()
 	srv(t).ServeHTTP(rec, r)
 	if rec.Code != http.StatusFound {
@@ -305,23 +402,7 @@ func TestVerifyFailsClosedWhenTheViewIsUnavailable(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := verifyReq(t, h, "zot.denanis.lan", sessionCookie(t, "samuel", 1), nil)
-	if rec.Code == http.StatusOK {
-		t.Fatalf("codigo = %d: verify respondeu 200 sem conseguir ler a view", rec.Code)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("codigo = %d, quer 503: e o que o codigo documenta para view indisponivel, nao so \"qualquer coisa que nao seja 200\"", rec.Code)
 	}
-}
-
-func containsAll(s string, subs ...string) bool {
-	for _, sub := range subs {
-		found := false
-		for i := 0; i+len(sub) <= len(s); i++ {
-			if s[i:i+len(sub)] == sub {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return false
-		}
-	}
-	return true
 }
