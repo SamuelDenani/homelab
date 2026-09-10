@@ -31,7 +31,21 @@ homelab:
 roles:
   admin:
     superuser: true
+  # Usada pelo piloto (relatorios, deploy/compose.yml): homelab.roles: casa.
+  # Nao carrega superuser, entao um usuario com so esta role nao alcanca nada
+  # que exija admin (zot, eco de dev) -- e exatamente essa diferenca que
+  # test/e2e_test.sh usa para provar que a barreira de role de fato restringe
+  # o piloto a quem tem casa, sem depender de status code sozinho.
   casa: {}
+  # Sem finalidade de produto nenhuma: existe so para o e2e ter uma
+  # identidade AUTENTICADA (login valido, cookie de sessao valido) mas SEM a
+  # role que o piloto exige. fulano (abaixo, roles: [casa]) prova o lado
+  # POSITIVO da barreira; sem uma segunda role nao-superuser, nao haveria
+  # como logar um usuario de verdade que ainda assim tome 403 no piloto --
+  # samuel e superuser e alcancaria de qualquer forma (ver authz.Decide,
+  # internal/authz/authz.go), entao ele nao serve para esse teste. Ver
+  # test/e2e_test.sh e o relatorio da Task 14.
+  visita: {}
 
 users:
   samuel:

@@ -2,8 +2,9 @@ BIN := bin/homelab
 PORTAL_BIN := bin/portal
 PORTAL_IMAGE := registry.denanis.lan/portal:dev
 RELATORIOS_BIN := bin/relatorios
+RELATORIOS_IMAGE := registry.denanis.lan/relatorios:dev
 
-.PHONY: test test-integration build build-portal build-relatorios image-portal lint clean
+.PHONY: test test-integration build build-portal build-relatorios image-portal image-relatorios lint clean
 
 test:
 	go test ./...
@@ -37,6 +38,16 @@ build-relatorios:
 image-portal: build-portal
 	cp deploy/portal.Dockerfile bin/Dockerfile
 	docker buildx build --platform linux/arm64 -t $(PORTAL_IMAGE) --load -f bin/Dockerfile bin
+
+# Mesmo padrao do image-portal, mesma razao: builda no Mac, NUNCA no Pi. O
+# Dockerfile mora junto do codigo-fonte (services/relatorios/Dockerfile, nao
+# deploy/), porque foi la que a Task 13 ja colocou -- so uma copia trivial
+# para bin/, como o image-portal ja faz com o dele. A propria imagem custa
+# quase nada para montar (FROM scratch + COPY: e so um tar), o caro e o
+# "build-relatorios" que roda antes (o go build cross-compilado).
+image-relatorios: build-relatorios
+	cp services/relatorios/Dockerfile bin/Dockerfile
+	docker buildx build --platform linux/arm64 -t $(RELATORIOS_IMAGE) --load -f bin/Dockerfile bin
 
 lint:
 	go vet ./...

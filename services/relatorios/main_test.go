@@ -1,6 +1,10 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -9,6 +13,13 @@ import (
 	"testing"
 	"time"
 )
+
+// discardLog is what every test that does not care about log output uses --
+// most of this file. Tests that DO care (below, the TestLogRequisicao*
+// family) build their own *slog.Logger over a buffer instead.
+func discardLog() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
 
 func dirComArquivos(t *testing.T) string {
 	t.Helper()
@@ -30,7 +41,7 @@ func dirComArquivos(t *testing.T) string {
 
 func srv(t *testing.T) http.Handler {
 	t.Helper()
-	return newServer(dirComArquivos(t), 8)
+	return newServer(discardLog(), dirComArquivos(t), 8)
 }
 
 func TestListaMostraOsRelatoriosEmOrdemDecrescente(t *testing.T) {
@@ -102,7 +113,7 @@ func TestRetencaoLimitaAListaSemApagarNada(t *testing.T) {
 	d := dirComArquivos(t)
 	rec := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodGet, "/", nil)
-	newServer(d, 1).ServeHTTP(rec, r)
+	newServer(discardLog(), d, 1).ServeHTTP(rec, r)
 	body := rec.Body.String()
 	if strings.Contains(body, "2026-w35.pdf") {
 		t.Error("a retencao de exibicao nao limitou a lista")
@@ -149,7 +160,7 @@ func TestDownloadRecusaTravessiaComExtensaoValida(t *testing.T) {
 	}
 
 	rec := httptest.NewRecorder()
-	newServer(dir, 8).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/arquivo/..%2Fsecrets.pdf", nil))
+	newServer(discardLog(), dir, 8).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/arquivo/..%2Fsecrets.pdf", nil))
 	if rec.Code == http.StatusOK {
 		t.Errorf("travessia com extensao valida aceita: codigo = %d", rec.Code)
 	}
@@ -180,7 +191,7 @@ func TestDownloadRecusaSymlinkQueApontaParaFora(t *testing.T) {
 	}
 
 	rec := httptest.NewRecorder()
-	newServer(dir, 8).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/arquivo/2026-w40.pdf", nil))
+	newServer(discardLog(), dir, 8).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/arquivo/2026-w40.pdf", nil))
 	if rec.Code == http.StatusOK {
 		t.Fatalf("symlink para fora do diretorio foi servido: codigo = %d, corpo = %q", rec.Code, rec.Body.String())
 	}
@@ -207,7 +218,7 @@ func TestListaEscapaNomeComMarcacao(t *testing.T) {
 	}
 
 	rec := httptest.NewRecorder()
-	newServer(dir, 8).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	newServer(discardLog(), dir, 8).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("codigo = %d", rec.Code)
 	}
@@ -227,7 +238,7 @@ func TestListaEscapaNomeComMarcacao(t *testing.T) {
 func TestListaComDataDirInexistenteDa500ComMensagemClara(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "nao-existe")
 	rec := httptest.NewRecorder()
-	newServer(dir, 8).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	newServer(discardLog(), dir, 8).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
 	if rec.Code != http.StatusInternalServerError {
 		t.Errorf("codigo = %d, quer 500: DATA_DIR ausente e erro de implantacao", rec.Code)
 	}
@@ -242,7 +253,7 @@ func TestListaComDataDirInexistenteDa500ComMensagemClara(t *testing.T) {
 func TestListaComDataDirVazioNaoEErro(t *testing.T) {
 	dir := t.TempDir()
 	rec := httptest.NewRecorder()
-	newServer(dir, 8).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	newServer(discardLog(), dir, 8).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
 	if rec.Code != http.StatusOK {
 		t.Errorf("codigo = %d, quer 200: diretorio vazio nao e erro", rec.Code)
 	}
@@ -260,7 +271,7 @@ func TestDataDirComoArquivoDa500(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := httptest.NewRecorder()
-	newServer(arquivo, 8).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	newServer(discardLog(), arquivo, 8).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
 	if rec.Code != http.StatusInternalServerError {
 		t.Errorf("codigo = %d, quer 500: DATA_DIR apontando para um arquivo nao e um diretorio valido", rec.Code)
 	}
@@ -293,5 +304,107 @@ func TestDoHealthcheckContraStatusDiferenteDe200(t *testing.T) {
 	defer ts.Close()
 	if err := doHealthcheck(ts.URL + "/healthz"); err == nil {
 		t.Error("healthcheck contra um 503 deveria falhar, nao contar como saudavel")
+	}
+}
+
+// --- Log de requisicao (Task 14) ---
+//
+// Antes disto o processo registrava exatamente duas linhas em toda a vida
+// dele -- uma no arranque, uma so em erro fatal. Sem log por requisicao, o
+// e2e nao tinha como provar "o backend nunca foi alcancado" contra o piloto
+// sem recorrer a bytes de rede do container, que se misturam com o trafego
+// do proprio -healthcheck (GET periodico contra 127.0.0.1:8080/healthz).
+// Estes testes provam a linha de log em si; o e2e (test/e2e_test.sh) passou
+// a ler "docker logs" em vez de "docker stats".
+
+// srvComLog e como srv, mas devolve um handler cujo *slog.Logger escreve
+// JSON estruturado no buffer devolvido junto -- uma linha por chamada de
+// log -- para os testes abaixo poderem decodificar e checar campos
+// especificos, em vez de grepar texto formatado.
+func srvComLog(t *testing.T) (http.Handler, *bytes.Buffer) {
+	t.Helper()
+	var buf bytes.Buffer
+	log := slog.New(slog.NewJSONHandler(&buf, nil))
+	return newServer(log, dirComArquivos(t), 8), &buf
+}
+
+// ultimaLinhaDeLog decodifica a ultima linha JSON completa do buffer -- a
+// que a requisicao que acabou de rodar produziu -- num mapa, para um teste
+// poder checar campos especificos sem depender da ordem das chaves nem do
+// formato de texto exato que o slog usa.
+func ultimaLinhaDeLog(t *testing.T, buf *bytes.Buffer) map[string]any {
+	t.Helper()
+	linhas := strings.Split(strings.TrimRight(buf.String(), "\n"), "\n")
+	if len(linhas) == 0 || linhas[len(linhas)-1] == "" {
+		t.Fatal("nenhuma linha de log foi escrita para esta requisicao")
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(linhas[len(linhas)-1]), &m); err != nil {
+		t.Fatalf("a ultima linha de log nao e JSON valido: %v (linha: %q)", err, linhas[len(linhas)-1])
+	}
+	return m
+}
+
+func TestLogRequisicaoRegistraMetodoCaminhoEStatus(t *testing.T) {
+	h, buf := srvComLog(t)
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/arquivo/2026-w36.pdf", nil))
+	linha := ultimaLinhaDeLog(t, buf)
+	if linha["metodo"] != "GET" {
+		t.Errorf("metodo = %v, quer GET", linha["metodo"])
+	}
+	if linha["caminho"] != "/arquivo/2026-w36.pdf" {
+		t.Errorf("caminho = %v, quer /arquivo/2026-w36.pdf", linha["caminho"])
+	}
+	// json.Unmarshal decodifica todo numero JSON como float64 por padrao.
+	if linha["status"] != float64(http.StatusOK) {
+		t.Errorf("status = %v, quer 200", linha["status"])
+	}
+}
+
+// TestLogRequisicaoRegistraStatus200ViaWriteImplicito cobre a metade do
+// statusRecorder que o teste acima NAO exercita: http.ServeContent (o
+// handler de download, acima) chama w.WriteHeader explicitamente antes de
+// escrever o corpo, entao um statusRecorder.Write() quebrado passaria
+// despercebido ali. O handler da lista ("/") nunca chama WriteHeader -- so
+// escreve o template direto, e o pacote net/http assume 200 no primeiro
+// Write quando WriteHeader nao foi chamado antes. Esta lacuna foi achada por
+// mutacao de verdade: remover o default de status em statusRecorder.Write()
+// nao derrubava o teste acima, so este aqui -- ver o relatorio da Task 14.
+func TestLogRequisicaoRegistraStatus200ViaWriteImplicito(t *testing.T) {
+	h, buf := srvComLog(t)
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+	linha := ultimaLinhaDeLog(t, buf)
+	if linha["caminho"] != "/" {
+		t.Errorf("caminho = %v, quer /", linha["caminho"])
+	}
+	if linha["status"] != float64(http.StatusOK) {
+		t.Errorf("status = %v, quer 200 (a lista nunca chama WriteHeader, so Write)", linha["status"])
+	}
+}
+
+// TestLogRequisicaoOmiteUsuarioQuandoHeaderAusente e a asserção que o
+// relatorio da Task 14 pediu para nao esquecer: a propria flag
+// -healthcheck faz exatamente este tipo de requisicao (um GET local em
+// /healthz, sem X-Homelab-User nenhum, porque nunca passa pelo proxy). A
+// linha de log nao pode sugerir que uma identidade anonima foi concedida --
+// a chave "usuario" tem que estar de fato AUSENTE do JSON, nao presente com
+// valor "".
+func TestLogRequisicaoOmiteUsuarioQuandoHeaderAusente(t *testing.T) {
+	h, buf := srvComLog(t)
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	linha := ultimaLinhaDeLog(t, buf)
+	if _, existe := linha["usuario"]; existe {
+		t.Errorf("a chave usuario apareceu no log mesmo sem X-Homelab-User no header: %v", linha)
+	}
+}
+
+func TestLogRequisicaoRegistraUsuarioQuandoHeaderPresente(t *testing.T) {
+	h, buf := srvComLog(t)
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.Header.Set("X-Homelab-User", "fulano")
+	h.ServeHTTP(httptest.NewRecorder(), r)
+	linha := ultimaLinhaDeLog(t, buf)
+	if linha["usuario"] != "fulano" {
+		t.Errorf("usuario = %v, quer fulano", linha["usuario"])
 	}
 }

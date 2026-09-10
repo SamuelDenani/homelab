@@ -231,10 +231,14 @@ pronta para producao.
 
 A partir daqui `deploy/compose.yml` declara o servico `portal` (a interface
 web e o alvo do `forward_auth` do Caddy) e devolveu o `zot` para roteado, com
-`homelab.auth: session`. Os passos 0-10 acima continuam valendo sem mudanca
-nenhuma -- o que muda e que a imagem do portal precisa existir no Docker da
-maquina alvo antes do primeiro `homelab apply` com este `compose.yml`, e que
-`secrets.yml` ganha uma segunda chave.
+`homelab.auth: session`. Desde a Task 14, o mesmo `compose.yml` tambem
+declara `relatorios` -- o piloto, primeiro servico de verdade atras do login,
+com `homelab.roles: casa` (role dedicada, ver `deploy/homelab.yml`) provando
+que a barreira de role restringe mesmo quem nao a tem. Os passos 0-10 acima
+continuam valendo sem mudanca nenhuma -- o que muda e que as imagens do
+portal e do piloto precisam existir no Docker da maquina alvo antes do
+primeiro `homelab apply` com este `compose.yml`, e que `secrets.yml` ganha
+uma segunda chave.
 
 ### 11. Buildar a imagem do portal e leva-la ate a maquina alvo
 
@@ -271,6 +275,97 @@ Depois do `docker load`, a tag `registry.denanis.lan/portal:dev` ja existe no
 Docker local da maquina alvo. `docker compose up` (o que `homelab apply`
 chama por baixo) so puxa uma imagem quando a tag pedida nao existe
 localmente, entao o `portal` sobe sem depender do `zot` estar no ar.
+
+### 11b. O piloto (relatorios): imagem, volume de dados, e onde o job semanal deve gravar
+
+`deploy/compose.yml` ja declara o servico `relatorios` desde a Task 14 -- o
+mesmo arquivo que o passo 13, logo abaixo, instala e aplica. Isso quer dizer
+que a imagem do piloto **precisa existir no Docker da maquina alvo antes do
+passo 13**, pela mesma razao do portal: sem ela localmente, `docker compose
+up` tentaria puxar `registry.denanis.lan/relatorios:dev` do `zot`, que essa
+altura ainda nem esta no ar roteado (e, uma vez no ar, exige a mesma sessao
+que so o `portal` sabe emitir).
+
+**Build (sempre no Mac, nunca no Pi -- mesma razao do passo 1 e do passo 11):**
+
+```bash
+make image-relatorios
+```
+
+Isto builda `bin/relatorios` (ARMv8.0 puro, sem `GOARM64` -- o Cortex-A53 nao
+tem LSE atomics, e um binario compilado para elas da `SIGILL` no hardware
+real) e carrega a imagem `registry.denanis.lan/relatorios:dev` no Docker local
+do Mac. A imagem em si (`FROM scratch` + `COPY`, ver
+`services/relatorios/Dockerfile`) e uma operacao de tar, praticamente de
+graca -- o build caro e o `go build` cross-compilado que `make image-relatorios`
+roda antes, exatamente como no portal.
+
+**Leve a imagem ate a maquina alvo por tarball**, nunca por `docker push`
+contra `registry.denanis.lan` -- mesmo motivo do portal (passo 11: o `zot`
+exige sessao, e o piloto nao tem nenhum codigo de autenticacao para
+apresentar uma):
+
+```bash
+docker save registry.denanis.lan/relatorios:dev -o bin/relatorios.tar
+limactl copy bin/relatorios.tar $HOST:/tmp/relatorios.tar
+limactl shell $HOST -- sudo docker load -i /tmp/relatorios.tar
+```
+
+(No Pi via `ssh`/`scp`, o equivalente e `scp bin/relatorios.tar
+pi@<host>:/tmp/` e `ssh pi@<host> sudo docker load -i /tmp/relatorios.tar`.)
+
+**O volume de dados.** `deploy/compose.yml` declara `relatorios-data` como
+volume nomeado comum (nao `external: true`), entao `homelab apply` (passo 13)
+o cria sozinho, vazio, na primeira vez que sobe o servico -- nao ha passo
+manual obrigatorio aqui. O nome real que o Docker atribui carrega o prefixo
+do projeto Compose (`ComposeProject = "homelab"`, `internal/paths/paths.go`):
+`homelab_relatorios-data`, nao so `relatorios-data` como aparece no
+`compose.yml`. Confirme com:
+
+```bash
+limactl shell $HOST -- sudo docker volume inspect homelab_relatorios-data
+```
+
+**Onde o job semanal deve gravar.** O job (fora do escopo deste repositorio)
+so precisa escrever arquivos dentro desse volume -- nunca precisa de sessao,
+de rota HTTP nem de falar com o processo `relatorios` de forma alguma, porque
+o servico so LE o diretorio a cada requisicao (`services/relatorios/main.go`).
+O container `relatorios` monta o volume `:ro` (compose.yml) -- defesa em
+profundidade, ja que o servico nunca escreve nele -- entao o job precisa
+escrever por FORA desse container, montando o mesmo volume nomeado num
+container proprio (ou processo do host) com acesso de escrita. De um
+script/cron no proprio Pi, o jeito mais simples e montar o volume num
+container descartavel e copiar o arquivo para dentro:
+
+```bash
+docker run --rm -v homelab_relatorios-data:/data -v /caminho/do/relatorio.pdf:/tmp/relatorio.pdf \
+  busybox cp /tmp/relatorio.pdf /data/relatorio.pdf
+```
+
+Duas regras que o job precisa respeitar, ambas aplicadas por
+`services/relatorios/main.go`, nao por este runbook:
+
+- **Extensao.** So arquivos terminados em `.pdf`, `.csv`, `.xlsx`, `.xls`,
+  `.docx`, `.doc`, `.txt`, `.zip`, `.ods` ou `.json` aparecem na listagem
+  (`extensaoRelatorio`) -- um `.tmp` que o job deixe para tras a meio de uma
+  escrita fica invisivel na pagina, de proposito, mas continua ocupando
+  espaco em disco ate ser limpo.
+- **Retencao e so de EXIBICAO, nao de disco.** `RETENTION_WEEKS: "8"` (ja em
+  `compose.yml`) limita quantos relatorios a pagina MOSTRA (os mais
+  recentes primeiro), mas nada dentro do servico jamais apaga um arquivo --
+  ele so lista e serve. Rotacionar/apagar relatorios antigos de verdade e
+  responsabilidade do proprio job semanal (ou de um cron de limpeza
+  separado), nao deste servico.
+
+Nao ha convencao de nome exigida alem da extensao (o filtro nao olha o resto
+do nome), mas `AAAA-wNN.ext` (ex.: `2026-w37.pdf`) ordena de forma legivel na
+listagem, que exibe do mais novo para o mais antigo por ordem lexicografica
+do nome.
+
+Por fim, `relatorios` so aparece para quem tem a role `casa`
+(`homelab.roles: casa` no `compose.yml`) -- conceda essa role a qualquer
+usuario que deva ver a pagina, em `homelab.yml` (ver o comentario da role
+`casa` la, e `test/e2e_test.sh` para um exemplo de ponta a ponta).
 
 ### 12. Gerar a chave de sessao
 
@@ -309,11 +404,17 @@ limactl shell $HOST -- sudo bash -euo pipefail -c '
 '
 ```
 
-Esperado: `validate` lista `portal` e `zot` (o `caddy` nunca aparece --
-nenhuma label `homelab.*`, e por isso nunca entra na lista de gerenciados).
-Abrindo `https://denanis.lan` de um navegador na LAN deve mostrar a tela de
-login do portal; depois de autenticar como `samuel`, `https://zot.denanis.lan`
-deve exigir a mesma sessao.
+Esperado: `validate` lista `portal`, `zot` e `relatorios` (o `caddy` nunca
+aparece -- nenhuma label `homelab.*`, e por isso nunca entra na lista de
+gerenciados). Abrindo `https://denanis.lan` de um navegador na LAN deve
+mostrar a tela de login do portal; depois de autenticar como `samuel`,
+`https://zot.denanis.lan` e `https://relatorios.denanis.lan` devem exigir a
+mesma sessao e responder normalmente -- `samuel` e superuser
+(`deploy/homelab.yml`) e alcanca qualquer servico independente de role, entao
+ele sozinho nao prova que a barreira de `homelab.roles: casa` do piloto
+restringe de verdade quem nao tem essa role. Para provar a barreira, use um
+usuario com `roles: [casa]` e outro sem -- `test/e2e_test.sh` (passos 26-27)
+faz exatamente isso de ponta a ponta.
 
 **Nota:** isto cobre o portal e a tela de login, nao o fluxo de
 `docker push`/`homelab image import` de OUTRO servico contra o registry via
@@ -326,3 +427,52 @@ preocupacoes do relatorio desta task -- isto nao bloqueia o portal, que este
 runbook entrega por tarball (passo 11), mas bloqueia qualquer outro servico
 que dependa de `docker push`/`homelab image import` chegando no `zot` de
 producao pelo dominio, e fica para uma task futura resolver.
+
+## Depois de um reboot (ou de qualquer coisa que limpe /run)
+
+`/run` e tmpfs: um reboot da maquina alvo o esvazia por completo, exatamente
+do mesmo jeito que `rm -rf /run/homelab` esvazia so a parte do homelab (ver
+o comentario do passo 2 de `test/e2e_test.sh` para o defeito real que isso
+ja causou neste projeto -- uma segunda rodada do e2e na mesma VM quebrava no
+passo 8 por causa exatamente disto). `RuntimeDirectoryPreserve=yes`
+(`deploy/homelabd.service`) so protege `/run/homelab` de um `systemctl
+stop`/`restart` DA PROPRIA unit homelabd -- isso nao sobrevive a um reboot
+do host, porque nesse caso o tmpfs inteiro desaparece antes de o systemd
+sequer montar `/run` de novo, independente de qualquer flag da unit.
+
+Isso importa porque o container do `portal` bind-monta dois diretorios sob
+`/run/homelab` (`view` e `sock`, ver `deploy/compose.yml`). Um bind mount de
+DIRETORIO fica preso ao inode que existia no momento em que o container foi
+criado, nunca ao caminho -- entao depois de um reboot, o `portal` volta a
+subir sozinho (`restart: always`), mas continua com os mounts antigos presos
+a inodes que ja nao existem mais, mesmo com `/run/homelab` recriado do zero
+pelo systemd com o conteudo certo.
+
+**O sintoma nao e um erro obvio.** O container sobe, aceita conexao, e
+`/auth/verify` responde 503 (nao consegue ler a view) em vez de autorizar ou
+negar normalmente -- ou, dependendo do timing exato, enxerga uma view vazia
+e nega todo mundo sem nenhuma mensagem apontando para o mount. Nao e um OOM
+nem um crash: `docker inspect`/`homelab status` mostram o container no ar,
+sem reinicio nenhum, o que torna facil gastar tempo procurando o problema no
+lugar errado (segredos, DNS, TLS) antes de suspeitar do mount.
+
+**Depois de qualquer reboot do Pi, ou de qualquer operacao manual que remova
+`/run/homelab` com o container do portal ja existente, recrie o container**
+em vez de so reiniciar algo:
+
+```bash
+limactl shell $HOST -- sudo bash -euo pipefail -c '
+  docker rm -f $(docker compose -p homelab ps -q portal)
+  homelab apply
+'
+```
+
+`homelab apply` recria o container do zero contra o `/run/homelab` atual --
+a remocao acima e o que forca isso a acontecer, porque `docker compose up`
+nao recria sozinho um container cuja config no `compose.yml` nao mudou.
+Um `systemctl restart homelabd` sozinho, ou um `docker compose restart
+portal`, NAO bastam: nenhum dos dois recria o container, so reinicia o
+processo dentro do mesmo container, com os mesmos mounts presos aos mesmos
+inodes fantasma. Um reboot normal de rotina (atualizacao de kernel, queda de
+energia) e o gatilho mais comum deste cenario -- nao so uma manutencao
+manual em `/run`.

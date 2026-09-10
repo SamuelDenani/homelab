@@ -73,7 +73,70 @@ func abrirDataDir(dir string) (*os.Root, error) {
 	return os.OpenRoot(dir)
 }
 
-func newServer(dir string, reter int) http.Handler {
+// statusRecorder wraps http.ResponseWriter to capture the status code a
+// handler wrote, so logMiddleware can log it after the handler runs without
+// altering what the client received. Both WriteHeader and Write need to set
+// status: the list and download handlers both reach 200 by calling Write
+// without ever calling WriteHeader first (the net/http contract implies 200
+// on the first Write when WriteHeader was never called), so recording only
+// inside WriteHeader would silently log status 0 for every such request.
+type statusRecorder struct {
+	http.ResponseWriter
+	status  int
+	written bool
+}
+
+func (w *statusRecorder) WriteHeader(status int) {
+	if !w.written {
+		w.status = status
+		w.written = true
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *statusRecorder) Write(b []byte) (int, error) {
+	if !w.written {
+		w.status = http.StatusOK
+		w.written = true
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+// logMiddleware logs exactly one line per request, after the handler
+// finishes, so the pilot's request pattern is visible in `docker logs`
+// without any individual handler needing to know about logging. Before
+// this, the process logged exactly two lines in its entire life (startup,
+// and on fatal error, shutdown) — a service with no per-request log is
+// undiagnosable, and this homelab has a diagnostics page built specifically
+// on container logs (internal/portal/diag.go).
+//
+// This logs the identity the proxy already vouched for (X-Homelab-User); it
+// does not read it to decide anything, the same way the list handler only
+// ever displays it. Adding this line does not give the service a single
+// line of authentication or authorization logic — see the package doc
+// comment at the top of this file.
+func logMiddleware(log *slog.Logger, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec := &statusRecorder{ResponseWriter: w}
+		next.ServeHTTP(rec, r)
+		args := []any{"metodo", r.Method, "caminho", r.URL.Path, "status", rec.status}
+		// X-Homelab-User is absent, never empty, on any request this
+		// process did not receive through the proxy — notably the
+		// -healthcheck flag's own GET to /healthz, made over loopback with
+		// no headers at all (see doHealthcheck below). Omitting the field
+		// entirely when absent, rather than logging an empty string, keeps
+		// a header-less request from reading as "an anonymous user was
+		// granted access": presence of the field is what "identity known"
+		// means here, the same convention internal/portal/verify.go already
+		// uses for the header itself.
+		if u := r.Header.Get("X-Homelab-User"); u != "" {
+			args = append(args, "usuario", u)
+		}
+		log.Info("requisicao", args...)
+	})
+}
+
+func newServer(log *slog.Logger, dir string, reter int) http.Handler {
 	mux := http.NewServeMux()
 
 	// Liveness only: this endpoint answers as soon as the HTTP server is
@@ -187,7 +250,7 @@ func newServer(dir string, reter int) http.Handler {
 		http.ServeContent(w, r, nome, info.ModTime(), f)
 	})
 
-	return mux
+	return logMiddleware(log, mux)
 }
 
 func humano(n int64) string {
@@ -265,7 +328,7 @@ func main() {
 	// display limit" — the same default as leaving it out entirely.
 	reter, _ := strconv.Atoi(os.Getenv("RETENTION_WEEKS"))
 
-	srv := &http.Server{Addr: listenAddr, Handler: newServer(dir, reter)}
+	srv := &http.Server{Addr: listenAddr, Handler: newServer(log, dir, reter)}
 	log.Info("relatorios ouvindo", "addr", listenAddr, "dir", dir, "reter", reter)
 	if err := srv.ListenAndServe(); err != nil {
 		log.Error("encerrou", "erro", err)

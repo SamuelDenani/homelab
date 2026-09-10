@@ -13,6 +13,16 @@ networks:
       config:
         - subnet: 172.30.0.0/24
   net_registry:
+  # Rede propria do piloto (relatorios), nao net_portal nem net_registry: ele
+  # nao fala com o homelabd por socket nem precisa do CIDR fixo que o rate
+  # limiter do portal exige (essa e a razao de net_portal ter subnet fixa --
+  # ver o comentario dela, acima), e misturar um servico de leitura de
+  # relatorios na rede do registry OCI (que aceita escrita via `docker push`)
+  # so ampliaria superficie sem necessidade. Precisa aparecer tambem nas
+  # redes do caddy, logo abaixo -- sem isso o sharesNetwork de
+  # internal/compose/labels.go recusa o apply inteiro (servico roteado sem
+  # rede em comum com o caddy da 502 em runtime).
+  net_relatorios:
 
 secrets:
   session_key:
@@ -21,13 +31,14 @@ secrets:
 volumes:
   caddy-data:
   zot-data:
+  relatorios-data:
 
 services:
   caddy:
     image: caddy:2-alpine
     restart: always
     ports: ["80:80", "443:443"]
-    networks: [net_portal, net_registry]
+    networks: [net_portal, net_registry, net_relatorios]
     volumes:
       # Diretorio, nunca o arquivo: bind mount de arquivo amarra o inode, e o
       # Apply instala por rename. Montando o arquivo, o container congelaria na
@@ -108,3 +119,82 @@ services:
       homelab.roles: admin
       homelab.port: "5000"
       homelab.title: Registry
+
+  relatorios:
+    # ":dev" pelo mesmo motivo do portal (ver deploy/README.md, Marco 2, passo
+    # 11): a imagem chega na maquina alvo por tarball (docker save/load), nunca
+    # por `docker push` contra o zot -- o zot agora exige a MESMA sessao que so
+    # o portal sabe emitir, entao empurrar a imagem do piloto por push teria o
+    # mesmo problema de bootstrap que o portal ja tem.
+    image: registry.denanis.lan/relatorios:dev
+    restart: always
+    # So net_relatorios (ver o comentario dela no bloco networks, acima) --
+    # nao precisa nem de net_portal (nao fala com o homelabd) nem de
+    # net_registry (nao e cliente do zot).
+    networks: [net_relatorios]
+    # Mais simples que os outros tres servicos Go da casa (portal, e o zot,
+    # que embora nao seja Go tambem usa 64m): este binario nao tem TLS (o
+    # Caddy termina), nao tem sessao/crypto, nao tem processo filho nenhum --
+    # so um http.ServeMux que lista um diretorio e faz stream de arquivo
+    # (http.ServeContent nunca buferiza o arquivo inteiro na memoria, ver o
+    # comentario em services/relatorios/main.go). Por isso o teto fica ABAIXO
+    # dos 64m dos outros tres, em vez de copiar o mesmo numero sem motivo.
+    #
+    # Isto e estimativa, nao medicao -- ao contrario do teto do homelabd, que
+    # veio de systemctl show -p MemoryPeak sob carga real (ver
+    # deploy/homelabd.service). Um servidor HTTP Go trivial deste tipo
+    # tipicamente fica na casa de poucos MB de RSS em repouso; 32m da margem
+    # de mais de 2x sobre isso, a mesma logica de margem que justificou o
+    # teto do homelabd (~2x sobre o pico mais alto medido, 62,4MB -> 128M).
+    # Confirme com 'docker stats' no hardware real antes de considerar este
+    # numero definitivo -- ver o relatorio da Task 14. Se a folga total do
+    # box cair perto de ~300MB com o stack completo, o numero certo a cortar
+    # primeiro e este, nao o do homelabd nem o do caddy/portal.
+    mem_limit: 32m
+    environment:
+      # ~87,5% do mem_limit, a mesma proporcao usada em GOMEMLIMIT/MemoryMax
+      # dos outros processos Go da casa (57MiB/64m no portal, 115MiB/128M no
+      # homelabd) -- o GC mira abaixo do teto do cgroup, que fica como
+      # backstop, nao como gatilho normal.
+      GOMEMLIMIT: 28MiB
+      DATA_DIR: /data
+      # Retencao de EXIBICAO, nao de disco -- ver o comentario de `reter` em
+      # services/relatorios/main.go. Nada aqui apaga arquivo nenhum; quem
+      # decide quando um relatorio antigo sai do disco de verdade e o
+      # operador (ou o proprio job semanal), nao este servico.
+      RETENTION_WEEKS: "8"
+    volumes:
+      # :ro -- services/relatorios/main.go nunca escreve neste diretorio (so
+      # os.Root.Open, fs.ReadDir e Stat; ver o comentario de abrirDataDir la).
+      # Montar :ro e defesa em profundidade, no mesmo espirito do os.Root: se
+      # algum bug futuro (ou uma dependencia comprometida) tentasse escrever
+      # ou apagar um relatorio de verdade, o mount recusa antes mesmo de o
+      # kernel container considerar a chamada. O job semanal escreve por FORA
+      # deste container, direto no volume nomeado (ver deploy/README.md,
+      # passo 11b) -- o :ro aqui nao afeta esse caminho.
+      - relatorios-data:/data:ro
+    healthcheck:
+      # FROM scratch: sem shell, sem wget, sem curl. O proprio binario
+      # responde por si so (flag -healthcheck, ja implementada na Task 13 --
+      # faz um GET em 127.0.0.1:8080/healthz e sai com o codigo certo). Sem
+      # isto, uma imagem FROM scratch que nao conseguisse responder ficaria
+      # presa em restart infinito pelo OnUnhealthy do homelabd (codigo nosso,
+      # ja exercitado pelo passo 11 deste e2e contra o canario de dev) -- ou,
+      # sem healthcheck nenhum, o OnUnhealthy nunca teria como saber que este
+      # servico quebrou.
+      test: ["CMD", "/relatorios", "-healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    labels:
+      homelab.exposure: private
+      homelab.auth: session
+      # "casa", nao "admin": samuel (unico usuario do homelab.yml de exemplo)
+      # so tem admin, e admin e superuser -- dar ao piloto uma role que
+      # samuel NAO tem e o que torna a barreira provavel de verdade contra um
+      # segundo usuario sem privilegio nenhum, em vez de um teste que passaria
+      # so por causa do bypass de superuser. Ver deploy/homelab.yml (role
+      # casa) e o relatorio da Task 14.
+      homelab.roles: casa
+      homelab.port: "8080"
+      homelab.title: Relatorios semanais
