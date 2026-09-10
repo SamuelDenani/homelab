@@ -17,9 +17,10 @@ import (
 )
 
 func newApplier(dev bool) *apply.Applier {
-	// Marco 1 has no portal yet, so forward_auth is omitted: pointing it at a
-	// service that does not exist would 502 every route.
-	return apply.New(composeFiles(dev), dev, false, apply.ExecRunner{})
+	// Marco 2: o portal existe, entao o forward_auth passa a ser emitido. No
+	// Marco 1 isto era false porque apontar para um servico inexistente daria
+	// 502 em toda rota.
+	return apply.New(composeFiles(dev), dev, true, apply.ExecRunner{})
 }
 
 func runValidate(dev bool) error {

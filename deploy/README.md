@@ -15,7 +15,7 @@ direto em producao:**
 
 - `deploy/homelab.yml` e `deploy/secrets.example.yml` sao **exemplos**,
   escritos e testados contra a VM de desenvolvimento. O hash bcrypt em
-  `secrets.example.yml` (`$2y$05$troque-isto...`) e um placeholder invalido —
+  `secrets.example.yml` (`$2y$10$troque-isto...`) e um placeholder invalido —
   gere o seu de verdade (passo 4 abaixo) antes de subir o daemon com ele.
   `homelab.yml` declara `domain: denanis.lan`, que e a decisao deliberada do
   §4.3 do spec e nao muda entre VM e Pi; o que muda e o **IP** para o qual
@@ -215,3 +215,103 @@ limactl shell $HOST -- docker stats --no-stream --format 'table {{.Name}}\t{{.Me
 No Pi de verdade, rode tambem o checklist completo do §14 do spec (cgroup de
 memoria, `gpu_mem`, `journald` volatil, etc.) antes de considerar a instalacao
 pronta para producao.
+
+## Marco 2 — portal e forward-auth
+
+A partir daqui `deploy/compose.yml` declara o servico `portal` (a interface
+web e o alvo do `forward_auth` do Caddy) e devolveu o `zot` para roteado, com
+`homelab.auth: session`. Os passos 0-10 acima continuam valendo sem mudanca
+nenhuma -- o que muda e que a imagem do portal precisa existir no Docker da
+maquina alvo antes do primeiro `homelab apply` com este `compose.yml`, e que
+`secrets.yml` ganha uma segunda chave.
+
+### 11. Buildar a imagem do portal e leva-la ate a maquina alvo
+
+**Nunca builda no Pi** (mesma razao do binario `homelab`, passo 1: o cartao
+SD faria isto levar dezenas de minutos). Builda no Mac com `buildx --platform
+linux/arm64`:
+
+```bash
+make image-portal
+```
+
+Isto builda `bin/portal` (ARMv8.0 puro, sem GOARM64 -- mesma razao do passo
+1) e carrega a imagem `registry.denanis.lan/portal:dev` no Docker local do
+Mac.
+
+Leve a imagem ate a maquina alvo por **tarball**, nao por `docker push`
+contra `registry.denanis.lan`: esse caminho tem um problema de bootstrap
+proprio deste servico -- o `zot` que serviria a imagem do portal faz parte do
+MESMO `compose.yml` que precisa da imagem do portal para poder subir a rota
+dele em primeiro lugar, e mais, o `zot` agora exige a mesma sessao de login
+que so o `portal` sabe emitir. `docker save`/`docker load` evita o problema
+inteiro porque nunca fala com o registry:
+
+```bash
+docker save registry.denanis.lan/portal:dev -o bin/portal.tar
+limactl copy bin/portal.tar $HOST:/tmp/portal.tar
+limactl shell $HOST -- sudo docker load -i /tmp/portal.tar
+```
+
+(No Pi via `ssh`/`scp`, o equivalente e `scp bin/portal.tar pi@<host>:/tmp/`
+e `ssh pi@<host> sudo docker load -i /tmp/portal.tar`.)
+
+Depois do `docker load`, a tag `registry.denanis.lan/portal:dev` ja existe no
+Docker local da maquina alvo. `docker compose up` (o que `homelab apply`
+chama por baixo) so puxa uma imagem quando a tag pedida nao existe
+localmente, entao o `portal` sobe sem depender do `zot` estar no ar.
+
+### 12. Gerar a chave de sessao
+
+```bash
+openssl rand -base64 48
+```
+
+Cole o resultado em `session_key` no `secrets.yml` local -- o mesmo arquivo
+do passo 4, que ja tem `samuel_password` -- copie de novo para a maquina alvo
+e reinstale com o mesmo `install -m 0600` do passo 4. `deploy/compose.yml`
+referencia esse nome de segredo (`secrets: [session_key]` no servico
+`portal`); sem ele no `secrets.yml` instalado, `homelab apply` recusa com
+"compose.yml referencia o segredo session_key, que nao existe em
+secrets.yml" em vez de aplicar pela metade.
+
+**Atencao:** trocar `session_key` desloga todo mundo -- toda sessao assinada
+com a chave antiga para de validar na hora. `cmd/portal` le a chave direto do
+arquivo que o `secrets:` do Compose monta (nunca de variavel de ambiente:
+`docker inspect` mostra `.Config.Env` em texto puro, e uma chave de
+assinatura vazada quer dizer sessao de login forjada), entao a troca so tem
+efeito depois que o container `portal` reiniciar com o `secrets.yml` novo
+materializado -- o que o proximo `homelab apply` faz sozinho (Compose
+recalcula o hash de config do servico a partir do CONTEUDO do segredo, entao
+um `session_key` novo por si so ja forca a recriacao do container, mesmo sem
+nenhuma outra mudanca no `compose.yml`).
+
+### 13. Aplicar e verificar
+
+```bash
+limactl copy deploy/compose.yml $HOST:/tmp/
+limactl shell $HOST -- sudo bash -euo pipefail -c '
+  install -m 0644 /tmp/compose.yml /etc/homelab/
+  homelab apply
+  homelab validate
+  homelab status
+'
+```
+
+Esperado: `validate` lista `portal` e `zot` (o `caddy` nunca aparece --
+nenhuma label `homelab.*`, e por isso nunca entra na lista de gerenciados).
+Abrindo `https://denanis.lan` de um navegador na LAN deve mostrar a tela de
+login do portal; depois de autenticar como `samuel`, `https://zot.denanis.lan`
+deve exigir a mesma sessao.
+
+**Nota:** isto cobre o portal e a tela de login, nao o fluxo de
+`docker push`/`homelab image import` de OUTRO servico contra o registry via
+`registry.denanis.lan` em producao -- o nome roteado pelo Caddy para o `zot`
+e `zot.denanis.lan` (nome do servico + dominio, a mesma regra de todo
+servico roteado), nao `registry.denanis.lan` (o valor de `homelab.yml:
+homelab.registry`), e o `zot` exige sessao de login, que um cliente de
+registry por linha de comando nao sabe apresentar. Ver a secao de
+preocupacoes do relatorio desta task -- isto nao bloqueia o portal, que este
+runbook entrega por tarball (passo 11), mas bloqueia qualquer outro servico
+que dependa de `docker push`/`homelab image import` chegando no `zot` de
+producao pelo dominio, e fica para uma task futura resolver.

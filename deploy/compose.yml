@@ -1,6 +1,22 @@
 networks:
   net_portal:
+    # Subnet fixa, nao deixada para o Compose atribuir dinamicamente. O unico
+    # outro membro desta rede e o caddy, e HOMELAB_TRUSTED_PROXIES (servico
+    # portal, abaixo) precisa saber exatamente de onde o X-Forwarded-For do
+    # caddy vai chegar para confiar nele -- as duas declaracoes usam o mesmo
+    # valor de proposito. Deixar o Compose escolher o range sozinho faria as
+    # duas divergirem na primeira vez que a rede fosse recriada com outro
+    # endereco, e o rate limiter de login voltaria a colapsar todo login da
+    # casa num unico balde (ver o comentario em trustedProxiesEnv,
+    # cmd/portal/main.go).
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
   net_registry:
+
+secrets:
+  session_key:
+    file: /run/homelab/secrets/session_key
 
 volumes:
   caddy-data:
@@ -28,6 +44,47 @@ services:
     # deploy/README.md para o drop-in equivalente no dockerd.
     oom_score_adj: -500
 
+  portal:
+    image: registry.denanis.lan/portal:dev
+    restart: always
+    # So net_portal: o portal fala com o homelabd por socket unix montado
+    # (abaixo) e le a view do disco, nunca pela rede -- nao ha razao
+    # funcional para ele tambem estar em net_registry, e um servico
+    # voltado para a internet/LAN ganhar acesso de rede ao registry OCI
+    # (que aceita escrita via `docker push`) e exatamente o tipo de
+    # superficie extra que nao vale a pena. Ver o relatorio desta task.
+    networks: [net_portal]
+    oom_score_adj: -500
+    mem_limit: 64m
+    environment:
+      GOMEMLIMIT: 57MiB
+      # CIDR da propria net_portal (ver o ipam dela, acima). Sem isto, o
+      # rate limiter de login usa o RemoteAddr da conexao TCP -- que e
+      # sempre o container do caddy -- e todo login da casa cai no mesmo
+      # balde. Com isto, o portal confia no X-Forwarded-For que o caddy
+      # propaga, mas so quando ele chega de dentro desta faixa.
+      HOMELAB_TRUSTED_PROXIES: 172.30.0.0/24
+    volumes:
+      # Diretorio, nunca o arquivo: mesma razao do caddy, acima -- o Write
+      # da view (Task 1) instala por rename, e bind mount de ARQUIVO
+      # prenderia o inode antigo, servindo conteudo velho para sempre com
+      # apply e reload reportando sucesso. Ver o comentario de
+      # paths.ViewDir.
+      - /run/homelab/view:/run/homelab/view:ro
+      # O socket do homelabd nao tem diretorio proprio -- mora direto em
+      # /run/homelab, ao lado de secrets/, que nao pode ficar visivel
+      # dentro deste container -- entao e montado por arquivo mesmo. Isto
+      # tem uma fragilidade parecida com a do inode acima (se o homelabd
+      # reiniciar, o Listen dele REMOVE e recria o socket, e o portal fica
+      # preso ao arquivo antigo ate ser recriado), mas falha ALTO --
+      # conexao recusada -- em vez de em silencio como o Caddyfile. Ver o
+      # relatorio desta task.
+      - /run/homelab/homelabd.sock:/run/homelab/homelabd.sock
+    secrets: [session_key]
+    labels:
+      homelab.port: "8080"
+      homelab.title: Portal
+
   zot:
     image: ghcr.io/project-zot/zot-minimal-linux-arm64:latest
     restart: always
@@ -37,12 +94,11 @@ services:
       - /etc/homelab/zot-config.json:/etc/zot/config.json:ro
     mem_limit: 64m
     labels:
-      # internal, nao private+auth:none: o 6.5 do spec exige DUAS condicoes
-      # para dispensar autenticacao -- politica genuinamente locacional E
-      # servico somente-leitura. Um registry OCI nao e somente-leitura: e o
-      # alvo de escrita do `image import` e do `docker push`. Nada precisa
-      # alcanca-lo por HTTPS em Marco 1 -- o passo de ida-e-volta de imagem do
-      # e2e fala com ele pela porta 5000 publicada pelo overlay de dev, nunca
-      # pelo Caddy -- entao internal (sem homelab.auth/roles/port/title, que
-      # so fazem sentido para um servico roteado) e a zona correta.
-      homelab.exposure: internal
+      # Volta a ser roteado agora que existe forward-auth. Deixou de ser
+      # `auth: none` no Marco 1 porque um registry e alvo de ESCRITA, e o
+      # 6.5 exige servico somente leitura para dispensar autenticacao.
+      homelab.exposure: private
+      homelab.auth: session
+      homelab.roles: admin
+      homelab.port: "5000"
+      homelab.title: Registry

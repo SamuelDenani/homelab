@@ -1,6 +1,8 @@
 BIN := bin/homelab
+PORTAL_BIN := bin/portal
+PORTAL_IMAGE := registry.denanis.lan/portal:dev
 
-.PHONY: test test-integration build lint clean
+.PHONY: test test-integration build build-portal image-portal lint clean
 
 test:
 	go test ./...
@@ -11,6 +13,22 @@ test-integration:
 # Baseline ARMv8.0: nao definir GOARM64. O Cortex-A53 do Pi 3 nao tem LSE atomics.
 build:
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o $(BIN) ./cmd/homelab
+
+# Mesmo baseline do target build: ARMv8.0, sem GOARM64. O binario roda dentro
+# de um container FROM scratch (deploy/portal.Dockerfile), entao CGO_ENABLED=0
+# nao e opcional.
+build-portal:
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o $(PORTAL_BIN) ./cmd/portal
+
+# Builda no Mac com buildx --platform linux/arm64 e carrega no Docker local do
+# Mac (--load). NUNCA builda no Pi -- o cartao SD faria isto levar dezenas de
+# minutos. Depois de "make image-portal" falta levar a imagem ate a maquina
+# alvo -- NAO com `docker push` contra registry.denanis.lan (ver deploy/
+# README.md, secao Marco 2, passo 11, para o motivo e o comando real: `docker
+# save` + `docker load` por tarball).
+image-portal: build-portal
+	cp deploy/portal.Dockerfile bin/Dockerfile
+	docker buildx build --platform linux/arm64 -t $(PORTAL_IMAGE) --load -f bin/Dockerfile bin
 
 lint:
 	go vet ./...
