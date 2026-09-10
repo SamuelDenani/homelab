@@ -159,6 +159,37 @@ func srvComTituloHostil(t *testing.T) http.Handler {
 	return h
 }
 
+// srvComUsuarioDeDuasRoles e como srv, mas com um usuario que tem duas
+// roles — para o teste que confere o texto "roles:" que o catalogo
+// renderiza. Um usuario de role unica (fulano, samuel, ambos na fixture de
+// srv) nao pega uma troca de separador: strings.Join com "," ou com ", "
+// produz a mesma string de uma letra so quando ha um elemento so.
+func srvComUsuarioDeDuasRoles(t *testing.T) http.Handler {
+	t.Helper()
+	hash, err := bcrypt.GenerateFromPassword([]byte(senha), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := &portalview.View{
+		Domain: "denanis.lan",
+		Roles:  map[string]portalview.Role{"casa": {}, "midia": {}},
+		Users:  map[string]portalview.User{"multi": {PasswordHash: string(hash), Roles: []string{"casa", "midia"}, SessionEpoch: 1}},
+	}
+	p := filepath.Join(t.TempDir(), "portal.json")
+	if err := portalview.Write(p, v); err != nil {
+		t.Fatal(err)
+	}
+	h, err := NewServer(Options{
+		ViewPath: p,
+		Sessions: session.NewManager([]byte(chaveDeTeste), time.Hour),
+		Limiter:  NewLimiter(100, time.Minute),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
 func post(t *testing.T, h http.Handler, path string, form url.Values) *httptest.ResponseRecorder {
 	t.Helper()
 	r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(form.Encode()))

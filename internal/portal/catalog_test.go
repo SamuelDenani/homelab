@@ -77,11 +77,21 @@ func TestCatalogLinksUseTheServiceSubdomain(t *testing.T) {
 
 func TestCatalogEscapesServiceTitles(t *testing.T) {
 	// O titulo vem de uma label do compose.yml. Se alguem puser HTML la, ele
-	// tem de aparecer como texto, nao executar.
+	// tem de SOBREVIVER como texto neutralizado, nao sumir e nao executar —
+	// por isso a asercao positiva abaixo, alem da negativa: um titulo que
+	// fosse simplesmente descartado (em vez de escapado) passaria na
+	// checagem negativa sozinha sem provar a propriedade que interessa.
 	h := srvComTituloHostil(t)
-	body := get(t, h, "/", sessionCookie(t, "fulano", 1)).Body.String()
+	rec := get(t, h, "/", sessionCookie(t, "fulano", 1))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("codigo = %d, quer 200", rec.Code)
+	}
+	body := rec.Body.String()
 	if strings.Contains(body, "<script>alert") {
 		t.Error("titulo de servico foi interpolado sem escape")
+	}
+	if !strings.Contains(body, "&lt;script&gt;alert(1)&lt;/script&gt;") {
+		t.Errorf("titulo hostil nao apareceu escapado (neutralizado, nao ausente) no corpo:\n%s", body)
 	}
 }
 
@@ -93,6 +103,20 @@ func TestCatalogShowsAuthNoneServices(t *testing.T) {
 	body := get(t, h, "/", sessionCookie(t, "fulano", 1)).Body.String()
 	if !strings.Contains(body, "Painel") {
 		t.Error("servico auth:none nao apareceu na sidebar")
+	}
+}
+
+// TestCatalogRendersTheRolesTextForAMultiRoleUser confere o texto "roles:"
+// que catalog.html renderiza a partir de strings.Join(v.Users[user].Roles,
+// ", "). Um usuario de role unica nao pega uma troca de separador (","
+// contra ", " produzem a mesma string de uma letra so quando ha um
+// elemento so) — este plano ja teve um bug de separador escondido atras de
+// uma fixture de elemento unico numa task anterior (X-Homelab-Roles em
+// verify.go).
+func TestCatalogRendersTheRolesTextForAMultiRoleUser(t *testing.T) {
+	body := get(t, srvComUsuarioDeDuasRoles(t), "/", sessionCookie(t, "multi", 1)).Body.String()
+	if !strings.Contains(body, "roles: casa, midia") {
+		t.Errorf("texto de roles ausente ou errado:\n%s", body)
 	}
 }
 
@@ -161,6 +185,22 @@ func TestCatalogRedirectsForAnUnknownUser(t *testing.T) {
 	rec := get(t, srv(t), "/", sessionCookie(t, "fantasma", 1))
 	if rec.Code != http.StatusFound {
 		t.Fatalf("codigo = %d, quer 302", rec.Code)
+	}
+}
+
+// TestCatalogRedirectsForAnUnknownUserWithZeroEpoch espelha
+// authz.TestUnknownUserWithZeroEpochIsDenied um nivel acima: v.Users[user]
+// para uma chave ausente devolve o portalview.User zero value, cujo
+// SessionEpoch e 0. TestCatalogRedirectsForAnUnknownUser (acima) usa epoch
+// 1, entao a comparacao de epoch (0 != 1) barra sozinha mesmo se a checagem
+// de !exists fosse removida — esse teste nao prova que !exists faz algum
+// trabalho. Aqui o cookie carrega epoch 0, o mesmo valor do zero value: a
+// comparacao de epoch (0 != 0) nao pode negar por si so, entao so a
+// checagem de !exists pode produzir o redirect.
+func TestCatalogRedirectsForAnUnknownUserWithZeroEpoch(t *testing.T) {
+	rec := get(t, srv(t), "/", sessionCookie(t, "fantasma", 0))
+	if rec.Code != http.StatusFound {
+		t.Fatalf("codigo = %d, quer 302: usuario inexistente com epoch 0 nao pode colar so por coincidir com o epoch zero do zero value", rec.Code)
 	}
 }
 
