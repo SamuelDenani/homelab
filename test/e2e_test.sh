@@ -74,7 +74,7 @@ mode=$(stat -c '%a' /run/homelab)
 [ "$mode" = "750" ] || fail "/run/homelab ficou com modo $mode (queria 750) depois do homelabd subir em cima de um /run/homelab que ja existia com $premode. RuntimeDirectoryMode nao corrigiu um diretorio pre-existente -- exatamente o risco que este passo existe para pegar."
 echo "  /run/homelab = 0750, confirmado (mesmo tendo nascido $premode antes do systemd gerenciar)"
 
-wait_for 60 "homelabd.sock aparecer" test -S /run/homelab/homelabd.sock
+wait_for 60 "homelabd.sock aparecer" test -S /run/homelab/sock/homelabd.sock
 echo "  homelabd rodando e servindo o socket"
 
 echo "3. validate aceita a config de deploy"
@@ -221,7 +221,7 @@ code=${code:-000}
 [ "$code" = "200" ] || fail "codigo $code, queria 200 -- ou a sonda de roteamento parou de responder, ou (bem mais grave) a allowlist passou a confiar em X-Forwarded-For do cliente"
 
 echo "10. o socket do homelabd responde"
-curl -s --unix-socket /run/homelab/homelabd.sock http://homelabd/services | grep -q zot || fail "API nao listou o zot"
+curl -s --unix-socket /run/homelab/sock/homelabd.sock http://homelabd/services | grep -q zot || fail "API nao listou o zot"
 
 echo "11. OnUnhealthy: o homelabd reinicia container unhealthy (codigo NOSSO)"
 # Trocado do teste anterior, que alegava exercitar `restart: always` do dockerd e
@@ -397,7 +397,7 @@ if [ "$daemon_json_touched" = 1 ]; then
   # esperar o backoff assentar) e, de quebra, deixa /run/homelab limpo de
   # novo para quem for inspecionar a VM depois deste teste.
   systemctl restart homelabd || fail "homelabd nao reiniciou depois do restart do docker (causado por este proprio passo 13)"
-  wait_for 60 "homelabd.sock voltar depois do restart do docker" test -S /run/homelab/homelabd.sock
+  wait_for 60 "homelabd.sock voltar depois do restart do docker" test -S /run/homelab/sock/homelabd.sock
 fi
 
 if [ -z "$skip_reason" ]; then
@@ -634,6 +634,78 @@ code=$(curl -sk --resolve denanis.lan:443:127.0.0.1 -o /dev/null -w '%{http_code
 [ "${code:-000}" = "429" ] || fail "com um X-Forwarded-For DIFERENTE (198.51.100.77 em vez de 203.0.113.50), o login nao foi limitado (devolveu ${code:-000}) -- o balde do rate limiter parece estar sendo chaveado pelo X-Forwarded-For que o cliente manda, nao pelo cliente real que o Caddy observa. Qualquer um rotacionando o header ganharia tentativas de bcrypt ilimitadas"
 echo "  dois X-Forwarded-For forjados diferentes, do mesmo cliente real, cairam no mesmo balde do rate limiter"
 
+echo "22b. restart do homelabd com o portal no ar: RuntimeDirectoryPreserve + socket em diretorio proprio tem que segurar"
+# Este passo existe porque um 'systemctl restart homelabd' de rotina -- o
+# tipo de coisa que acontece em toda atualizacao do binario ou reboot do
+# host, nao um bug raro -- costumava deixar o portal PERMANENTEMENTE sem
+# conseguir subir de novo. Raiz medida numa VM real: deploy/homelabd.service
+# declarava RuntimeDirectory=homelab sem RuntimeDirectoryPreserve, e o
+# default do systemd para RuntimeDirectory e APAGAR /run/homelab inteiro
+# quando o servico para. Com o daemon no ar, /run/homelab tinha apply.lock,
+# homelabd.sock, secrets/ e view/; depois de 'systemctl stop homelabd', 'ls
+# /run/homelab' dava "No such file or directory"; depois de subir de novo,
+# os quatro voltavam, mas como INODES NOVOS. O container do portal tem
+# /run/homelab/sock montado por bind -- um bind mount de ARQUIVO prende o
+# inode antigo (mesma familia do bug do Caddyfile, ver o comentario de
+# paths.CaddyDir), so que pior: aqui quem apaga o diretorio inteiro e um
+# agente de FORA (systemd), entao acontece em toda reinicializacao de
+# rotina do homelabd, nao so num bug de codigo especifico. O sintoma medido
+# foi o runc recusando religar o container com "not a directory: are you
+# trying to mount a directory onto a file (or vice-versa)", e a unica
+# recuperacao era um 'docker rm -f' manual -- 'homelab apply' sozinho nunca
+# se recuperava disso.
+#
+# A correcao tem duas partes e nenhuma basta sozinha (ver o comentario de
+# paths.SocketDir e o do mount do portal em deploy/compose.yml):
+# RuntimeDirectoryPreserve=yes impede o systemd de apagar /run/homelab (e
+# portanto /run/homelab/sock) ao parar; e paths.SocketDir da ao socket um
+# diretorio proprio para deploy/compose.yml montar por DIRETORIO, nao mais
+# por arquivo -- porque o Listen do homelabd desvincula e recria o proprio
+# socket a cada start mesmo com o pai preservado, entao preservar so o pai
+# nao bastaria. Este passo prova as duas ao mesmo tempo: sem a primeira,
+# /run/homelab/sock em si seria apagado e recriado, e o mount de diretorio
+# do portal ficaria preso a um diretorio orfao, vazio para sempre; sem a
+# segunda, o socket dentro do diretorio preservado ainda assim trocaria de
+# inode e um mount de ARQUIVO ficaria preso ao antigo.
+portal_id_antes=$(docker compose -p homelab ps -q portal)
+[ -n "$portal_id_antes" ] || fail "nao encontrei o container do portal rodando antes do restart do homelabd"
+started_antes=$(docker inspect --format '{{.State.StartedAt}}' "$portal_id_antes")
+
+# Baseline: confere que /diag (internal/portal/diag.go) ja consegue falar
+# com o homelabd ATRAVES do socket montado no portal, ANTES do restart. Sem
+# isto, um /diag ja quebrado por outro motivo faria o resto deste passo
+# passar por acidente -- silencio antes e depois nao prova nada. RuntimeIndisponivel
+# (que renderiza a frase abaixo) so fica true quando o dial para o homelabd
+# falha de dentro do container -- exatamente o sintoma de um mount preso a
+# um inode morto (ver fetchStatuses em internal/portal/diag.go).
+corpo=$(curl -sk --resolve denanis.lan:443:127.0.0.1 -b "$jar" https://denanis.lan/diag 2>/dev/null || true)
+echo "$corpo" | grep -q 'estado de execucao indisponivel' && fail "/diag ja estava sem falar com o homelabd ANTES do restart -- baseline invalida, o resto deste passo nao provaria nada"
+
+systemctl restart homelabd
+
+# /run/homelab tem que existir de novo depois do restart -- checagem basica
+# que este passo tem que fazer, mas sozinha ela NAO discrimina a correcao:
+# o systemd recria o RuntimeDirectory ao SUBIR o servico de qualquer jeito,
+# com ou sem RuntimeDirectoryPreserve (a flag so evita o apagamento no
+# stop). A prova de verdade esta nas duas asercoes que seguem.
+[ -d /run/homelab ] || fail "/run/homelab nao existe depois do restart do homelabd"
+wait_for 60 "homelabd.sock novo aparecer em /run/homelab/sock" test -S /run/homelab/sock/homelabd.sock
+
+portal_id_depois=$(docker compose -p homelab ps -q portal)
+started_depois=$(docker inspect --format '{{.State.StartedAt}}' "$portal_id_depois" 2>/dev/null || true)
+[ "$portal_id_depois" = "$portal_id_antes" ] || fail "o container do portal foi RECRIADO por causa do restart do homelabd (id era $portal_id_antes, virou $portal_id_depois) -- exatamente o defeito que este passo existe para pegar"
+[ "$started_depois" = "$started_antes" ] || fail "o container do portal foi REINICIADO por causa do restart do homelabd (StartedAt era $started_antes, virou $started_depois), mesmo mantendo o id -- ele deveria ter ficado no ar sem ser tocado"
+
+# A prova final: o portal ainda alcanca o homelabd pelo MESMO mount de
+# socket que ja tinha desde antes do restart -- nao um mount novo, o
+# container acima de nos nao foi recriado nem reiniciado. Sem qualquer uma
+# das duas partes da correcao, este /diag volta a bater na frase de
+# indisponibilidade, porque o mount continua vivo mas aponta para um inode
+# que ninguem mais escuta.
+corpo=$(curl -sk --resolve denanis.lan:443:127.0.0.1 -b "$jar" https://denanis.lan/diag 2>/dev/null || true)
+echo "$corpo" | grep -q 'estado de execucao indisponivel' && fail "/diag parou de falar com o homelabd depois do restart -- o mount do socket no portal ficou preso a um inode morto"
+echo "  /run/homelab sobreviveu, o portal nao foi recriado nem reiniciado, e continua alcancando o homelabd pelo mesmo mount de socket"
+
 echo "23. logout invalida a sessao"
 curl -sk --resolve denanis.lan:443:127.0.0.1 -b "$jar" -c "$jar" \
   -X POST -o /dev/null https://denanis.lan/logout 2>/dev/null || true
@@ -645,7 +717,7 @@ echo "  logout confirmado: a sessao de samuel nao abre mais o eco"
 
 systemctl start homelabd
 wait_for 30 "homelabd voltar a servir o socket" \
-  sh -c "curl -s --unix-socket /run/homelab/homelabd.sock http://homelabd/services >/dev/null"
+  sh -c "curl -s --unix-socket /run/homelab/sock/homelabd.sock http://homelabd/services >/dev/null"
 
 echo "TODOS OS PASSOS PASSARAM"
 if [ -n "$SKIPPED" ]; then

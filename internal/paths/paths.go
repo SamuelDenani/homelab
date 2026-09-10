@@ -29,8 +29,19 @@ const (
 	// mounted, so the view needs one that does not also contain secrets/.
 	ViewDir    = RunDir + "/view"
 	PortalView = ViewDir + "/portal.json"
-	Socket     = RunDir + "/homelabd.sock"
-	ApplyLock  = RunDir + "/apply.lock"
+	// SocketDir exists for the same reason CaddyDir and ViewDir do, but the
+	// inode being pinned is not a rewritten-by-rename file -- it is the
+	// socket itself. api.Listen unlinks and recreates homelabd.sock on every
+	// start (net.Listen("unix", ...) cannot bind over a stale file), so the
+	// socket's inode churns on every restart even when RunDir survives it
+	// (see RuntimeDirectoryPreserve in deploy/homelabd.service). A bind mount
+	// of the FILE would pin the dead inode exactly like CaddyDir's problem;
+	// mounting this directory instead means the portal container always sees
+	// whatever socket currently lives here, the same way it always sees
+	// whatever Caddyfile or view currently lives in CaddyDir/ViewDir.
+	SocketDir = RunDir + "/sock"
+	Socket    = SocketDir + "/homelabd.sock"
+	ApplyLock = RunDir + "/apply.lock"
 
 	// DockerSecretsDir is where Docker Compose's own `secrets:` mechanism
 	// mounts a secret inside a container — a fixed Docker convention, not a

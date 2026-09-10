@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 
 	"homelab/internal/compose"
@@ -180,6 +181,19 @@ func writeErr(w http.ResponseWriter, err error) {
 // use it, nobody else can — the portal process is expected to run as a
 // member of that group, never as root itself.
 //
+// It creates socketPath's parent directory first (0750, matching
+// RuntimeDirectoryMode in homelabd.service), the same defensive MkdirAll
+// lockApply (internal/apply/apply.go) and Materialize
+// (internal/config/secrets.go) already do for their own paths under RunDir,
+// and for the same two reasons: RuntimeDirectory only exists once systemd
+// has started homelabd, so a manual `homelab daemon` during bootstrap needs
+// to be able to create it; and paths.SocketDir is its own subdirectory of
+// RunDir (see that constant's comment) precisely so the portal container can
+// bind-mount the DIRECTORY instead of the socket file — unlinking and
+// recreating the socket here, as this function does on every start, would
+// otherwise pin a dead inode into any container that mounted the file
+// directly.
+//
 // Listen does not serve: the caller owns the *http.Server (Handler: h,
 // Serve(l)) and its shutdown sequence. An earlier version of this function
 // took a http.Handler parameter it never used — a trap for the caller, who
@@ -187,6 +201,11 @@ func writeErr(w http.ResponseWriter, err error) {
 // serving http.DefaultServeMux instead. The signature no longer allows that
 // mistake.
 func Listen(socketPath string) (net.Listener, error) {
+	if dir := filepath.Dir(socketPath); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			return nil, err
+		}
+	}
 	if err := os.Remove(socketPath); err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}

@@ -71,15 +71,21 @@ services:
       # apply e reload reportando sucesso. Ver o comentario de
       # paths.ViewDir.
       - /run/homelab/view:/run/homelab/view:ro
-      # O socket do homelabd nao tem diretorio proprio -- mora direto em
-      # /run/homelab, ao lado de secrets/, que nao pode ficar visivel
-      # dentro deste container -- entao e montado por arquivo mesmo. Isto
-      # tem uma fragilidade parecida com a do inode acima (se o homelabd
-      # reiniciar, o Listen dele REMOVE e recria o socket, e o portal fica
-      # preso ao arquivo antigo ate ser recriado), mas falha ALTO --
-      # conexao recusada -- em vez de em silencio como o Caddyfile. Ver o
-      # relatorio desta task.
-      - /run/homelab/homelabd.sock:/run/homelab/homelabd.sock
+      # Diretorio, nunca o arquivo -- mesma razao do caddy e da view acima,
+      # so que o que reescreve nao e um rename: e o proprio api.Listen
+      # (internal/api/server.go), que desvincula e recria homelabd.sock a
+      # cada start do homelabd (net.Listen nao consegue religar por cima de
+      # um socket obsoleto). Um mount de ARQUIVO prenderia esse inode toda
+      # vez que o homelabd reiniciasse -- e reinicia em qualquer restart de
+      # rotina do servico, nao so num bug de codigo, porque
+      # RuntimeDirectory=homelab (deploy/homelabd.service) some com
+      # /run/homelab inteiro no stop sem RuntimeDirectoryPreserve=yes. Com o
+      # mount de diretorio, o container sempre enxerga o socket que existe
+      # AGORA em paths.SocketDir, do mesmo jeito que ja enxerga o Caddyfile e
+      # a view atuais em vez de um inode morto. Ver o comentario de
+      # paths.SocketDir (internal/paths/paths.go) e o de
+      # RuntimeDirectoryPreserve em deploy/homelabd.service.
+      - /run/homelab/sock:/run/homelab/sock:ro
     secrets: [session_key]
     labels:
       homelab.port: "8080"

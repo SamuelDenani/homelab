@@ -16,6 +16,24 @@ RestartSec=5
 OOMScoreAdjust=-500
 RuntimeDirectory=homelab
 RuntimeDirectoryMode=0750
+# Sem isto o systemd APAGA /run/homelab inteiro sempre que o servico para
+# (default dele para RuntimeDirectory, nao um acidente de config) -- medido
+# na VM: com o daemon no ar, /run/homelab tem apply.lock, homelabd.sock,
+# secrets/ e view/; depois de 'systemctl stop homelabd', 'ls /run/homelab'
+# devolve "No such file or directory"; depois de subir de novo, os quatro
+# voltam, mas como INODES NOVOS. /run/homelab e montado por bind dentro de
+# containers (a view do portal, o socket do homelabd) que sobrevivem a um
+# 'systemctl restart homelabd' de rotina -- um restart tao comum quanto
+# atualizar o binario ou reiniciar o host. Sem RuntimeDirectoryPreserve, esse
+# restart apaga o chao debaixo desses mounts e deixa o container preso a um
+# inode morto: o proximo restart do CONTAINER (nao do homelabd) falha no
+# runc com "not a directory: are you trying to mount a directory onto a
+# file" e so um 'docker rm -f' manual recupera -- 'homelab apply' sozinho
+# nunca se recupera disso. Ver paths.SocketDir e o comentario do mount do
+# portal em deploy/compose.yml para a segunda metade da correcao: preservar
+# o diretorio nao basta porque o Listen do homelabd desvincula e recria o
+# proprio socket a cada start.
+RuntimeDirectoryPreserve=yes
 # homelabd e o unico processo Go do sistema sem limite de memoria (regra do
 # 6.7 do spec: mem_limit/MemoryMax em todo processo). 64M e o mesmo teto usado
 # para os processos Go dentro do Compose; GOMEMLIMIT em ~90% do teto faz o GC
