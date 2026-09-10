@@ -32,5 +32,19 @@ const (
 	Socket     = RunDir + "/homelabd.sock"
 	ApplyLock  = RunDir + "/apply.lock"
 
+	// DockerSecretsDir is where Docker Compose's own `secrets:` mechanism
+	// mounts a secret inside a container — a fixed Docker convention, not a
+	// homelab-chosen directory. It deliberately shares no prefix with
+	// EtcDir or RunDir: nothing under it is written by homelab itself, and
+	// it only ever exists inside a container that declared the secret.
+	DockerSecretsDir = "/run/secrets"
+	// SessionKeyFile is where compose.yml's `secrets: [session_key]` entry
+	// (added by the task that writes the compose file) lands inside the
+	// portal container. cmd/portal reads the session-signing key from
+	// here, never from an environment variable — docker inspect prints
+	// .Config.Env in plain text, and a forged signing key means forged
+	// login sessions.
+	SessionKeyFile = DockerSecretsDir + "/session_key"
+
 	ComposeProject = "homelab"
 )
