@@ -551,3 +551,193 @@ func TestFetchStatusDistinguishesATimeoutFromADialFailure(t *testing.T) {
 		t.Error("um deadline estourado foi classificado como falha de discagem: as duas categorias tem de ficar separadas, uma so afeta este servico, a outra afeta a pagina inteira")
 	}
 }
+
+// TestLogStreamEndsCleanlyWhenTheWriteDeadlineIsAlreadyPast e a versao
+// deterministica do achado da Rodada 3: em vez de esperar um cliente parar
+// de ler de verdade (o que levaria segundos, sem nenhum sleep disponivel
+// para isso), s.logWriteDeadline e injetado com uma duracao negativa - um
+// deadline que ja nasce no passado. A escrita seguinte falha na hora, sem
+// precisar esperar nada, e o handler tem de RETORNAR (a conexao termina, com
+// sucesso parcial ou com erro, tanto faz) em vez de ficar preso escrevendo
+// para um cliente que nunca mais vai ler.
+//
+// httptest.ResponseRecorder (usado no resto deste arquivo via get()) nao
+// serve para este teste: ele nao implementa a interface opcional de
+// deadline que http.ResponseController precisa - SetWriteDeadline nele
+// sempre devolve http.ErrNotSupported, que o handler tolera de proposito
+// (ver o comentario em diag.go), entao o deadline nunca teria efeito
+// nenhum de verdade contra um ResponseRecorder. Por isso este teste sobe um
+// httptest.NewServer de verdade, com uma conexao TCP de verdade por baixo,
+// em vez de bater direto num http.Handler com o get() de sempre.
+func TestLogStreamEndsCleanlyWhenTheWriteDeadlineIsAlreadyPast(t *testing.T) {
+	backend := http.NewServeMux()
+	backend.HandleFunc("GET /services/{name}/logs", func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "linha um\n")
+		w.(http.Flusher).Flush()
+		// Sem o deadline do portal entrando em acao, este handler de
+		// mentira fica "vivo" para sempre - e exatamente o `docker logs
+		// -f` que o achado original descreve preso atras de um cliente
+		// que parou de ler sem fechar a conexao.
+		<-r.Context().Done()
+	})
+	socket := fakeHomelabd(t, backend)
+
+	p := filepath.Join(t.TempDir(), "portal.json")
+	if err := portalview.Write(p, diagView()); err != nil {
+		t.Fatal(err)
+	}
+	s, err := newServer(Options{
+		ViewPath:       p,
+		Sessions:       session.NewManager([]byte(chaveDeTeste), time.Hour),
+		Limiter:        NewLimiter(100, time.Minute),
+		HomelabdSocket: socket,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// O seam pedido pela rodada: um deadline que ja nasce vencido. Producao
+	// nunca faz isso - newServer sempre usa defaultLogWriteDeadline (30s);
+	// so um teste, escrevendo direto no campo nao exportado (mesmo
+	// pacote), consegue injetar isto sem ramificacao nenhuma no caminho de
+	// producao.
+	s.logWriteDeadline = -1 * time.Second
+
+	ts := httptest.NewServer(s.routes())
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/diag/logs/zot", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.AddCookie(sessionCookie(t, "samuel", 1))
+
+	// A asercao central nao e so "isto retorna dentro do ctx de 10s" - um
+	// handler que travasse ate o ctx estourar tambem passaria nisso, e
+	// esconderia exatamente a regressao que este teste existe para pegar.
+	// A asercao de verdade e sobre QUANTO TEMPO levou: sob o comportamento
+	// correto, com o deadline ja no passado desde antes da primeira
+	// escrita, isto termina quase na hora (microssegundos a poucos
+	// milissegundos) - nao perto dos 10s do ctx. limiteFolgado da uma
+	// folga generosa (uma maquina lenta ou sob carga de mutacao ainda deve
+	// terminar bem antes disso) sem se aproximar o bastante do ctx de 10s
+	// para os dois ficarem indistinguiveis.
+	const limiteFolgado = 5 * time.Second
+	inicio := time.Now()
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		// Conexao encerrada antes mesmo do cabecalho sair inteiro (o
+		// deadline ja vencido pode derrubar a escrita ANTES do servidor
+		// esvaziar o buffer que carrega o 200 junto com o primeiro pedaco -
+		// Go agrupa os dois na mesma escrita na maioria das vezes): ainda
+		// prova que o handler nao travou, contanto que tenha sido rapido.
+		if decorrido := time.Since(inicio); decorrido > limiteFolgado {
+			t.Fatalf("a conexao so terminou depois de %s: parece que travou ate o ctx do teste estourar, nao que o deadline agiu", decorrido)
+		}
+		return
+	}
+	defer resp.Body.Close()
+	_, _ = io.ReadAll(resp.Body)
+	if decorrido := time.Since(inicio); decorrido > limiteFolgado {
+		t.Fatalf("a leitura completa so terminou depois de %s: parece que travou ate o ctx do teste estourar, nao que o deadline agiu", decorrido)
+	}
+}
+
+// erroDeSetWriteDeadline e o erro sentinela que fakeDeadlineWriter devolve
+// de SetWriteDeadline - deliberadamente NAO http.ErrNotSupported, para
+// testar o outro lado da tolerancia que logs implementa: um erro GENUINO
+// (a conexao esta num estado que o handler nao entende mais) tem de
+// interromper a stream ANTES da escrita, nao ser silenciosamente ignorado
+// do mesmo jeito que ErrNotSupported e.
+var erroDeSetWriteDeadline = errors.New("falha de mentira no SetWriteDeadline")
+
+// fakeDeadlineWriter embrulha httptest.ResponseRecorder e implementa
+// SetWriteDeadline devolvendo sempre erroDeSetWriteDeadline.
+// httptest.ResponseRecorder puro nao implementa esse metodo - por isso
+// http.ResponseController devolve http.ErrNotSupported contra ele, o
+// caminho que TestLogStreamEscapesHostileLogLines e companhia ja exercitam
+// o tempo todo. Este tipo existe so para alcancar o caminho irmao: um erro
+// que NAO e "deadline nao suportado".
+type fakeDeadlineWriter struct {
+	*httptest.ResponseRecorder
+}
+
+func (f *fakeDeadlineWriter) SetWriteDeadline(time.Time) error {
+	return erroDeSetWriteDeadline
+}
+
+// TestLogStreamEndsWhenSetWriteDeadlineFailsForARealReason fecha a lacuna
+// que a varredura de mutacao da Rodada 3 encontrou: neutralizar a checagem
+// de erro de SetWriteDeadline (err != nil && !errors.Is(err,
+// http.ErrNotSupported)) nao quebrava nenhum teste existente, porque nenhum
+// deles jamais produzia um erro de SetWriteDeadline que NAO fosse
+// ErrNotSupported. Aqui, sim: fakeDeadlineWriter sempre devolve um erro
+// genuino, e a asercao confere que a escrita NUNCA chega a acontecer - o
+// corpo tem de ficar vazio, provando que o handler retornou antes da
+// escrita, nao que ele so ignorou o erro e escreveu de qualquer jeito.
+func TestLogStreamEndsWhenSetWriteDeadlineFailsForARealReason(t *testing.T) {
+	backend := http.NewServeMux()
+	backend.HandleFunc("GET /services/{name}/logs", func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "nao deveria chegar ao cliente\n")
+		w.(http.Flusher).Flush()
+	})
+	socket := fakeHomelabd(t, backend)
+	h := diagServer(t, diagView(), socket)
+
+	rec := &fakeDeadlineWriter{ResponseRecorder: httptest.NewRecorder()}
+	r := httptest.NewRequest(http.MethodGet, "/diag/logs/zot", nil)
+	r.AddCookie(sessionCookie(t, "samuel", 1))
+	h.ServeHTTP(rec, r)
+
+	if rec.Body.Len() != 0 {
+		t.Errorf("corpo = %q, queria vazio: um erro genuino de SetWriteDeadline tem de abortar antes da escrita, nao ser ignorado", rec.Body.String())
+	}
+}
+
+// TestNewServerWiresTheDefaultLogWriteDeadline confere que newServer de
+// fato liga logWriteDeadline a defaultLogWriteDeadline. Nenhum outro teste
+// deste arquivo prova isso: os testes de streaming contra
+// httptest.ResponseRecorder toleram qualquer duracao (SetWriteDeadline
+// sempre devolve ErrNotSupported ali, entao o valor exato nunca importa
+// para eles), e TestLogStreamEndsCleanlyWhenTheWriteDeadlineIsAlreadyPast
+// sobrescreve o campo direto, contornando esta linha por completo.
+func TestNewServerWiresTheDefaultLogWriteDeadline(t *testing.T) {
+	s := testServer(t, nil)
+	if s.logWriteDeadline != defaultLogWriteDeadline {
+		t.Errorf("logWriteDeadline = %v, quer %v (defaultLogWriteDeadline)", s.logWriteDeadline, defaultLogWriteDeadline)
+	}
+}
+
+// TestDefaultLogWriteDeadlineIsPositive prende o valor da propria constante,
+// independente de qualquer coisa derivada dela. TestNewServerWiresTheDefaultLogWriteDeadline
+// nao pega isto: ele compara s.logWriteDeadline contra defaultLogWriteDeadline,
+// entao se a constante mudasse para 0 os dois lados da comparacao andariam
+// juntos e o teste continuaria passando.
+//
+// Zero e o valor perigoso aqui, nao o inofensivo: ele parece "sem timeout"
+// (leitura ingenua do zero value de time.Duration), mas se comporta como
+// "ja vencido" - time.Now().Add(0) e um deadline que ja chegou. Com
+// defaultLogWriteDeadline = 0, TODA escrita de log falharia na hora, para
+// todo mundo, em silencio: nenhum teste de streaming deste arquivo pegaria
+// isso, porque todos eles usam httptest.ResponseRecorder, que nunca reforca
+// deadline nenhum (SetWriteDeadline sempre devolve ErrNotSupported ali,
+// tolerado de proposito - ver o comentario em diag.go), entao o valor exato
+// da constante nunca chega a ser testado contra uma conexao de verdade a
+// nao ser aqui.
+func TestDefaultLogWriteDeadlineIsPositive(t *testing.T) {
+	if defaultLogWriteDeadline <= 0 {
+		t.Fatalf("defaultLogWriteDeadline = %v, quer um valor positivo: zero ou negativo derruba toda escrita na hora, para todo mundo, em silencio - nao e a mesma coisa que timeout desligado", defaultLogWriteDeadline)
+	}
+	// Um piso defensavel, nao so "maior que zero": um valor positivo mas
+	// minusculo (1ns, 1ms) tambem derruba escritas legitimas quase toda
+	// vez, so que de um jeito mais dificil de perceber em teste do que
+	// zero. A escala pretendida e "dezenas de segundos" (ver o comentario
+	// de defaultLogWriteDeadline); alguns segundos de folga abaixo disso
+	// ainda e generoso o bastante para nunca falhar por engano contra um
+	// cliente que esta de fato lendo.
+	const piso = 5 * time.Second
+	if defaultLogWriteDeadline < piso {
+		t.Errorf("defaultLogWriteDeadline = %v, quer pelo menos %v: um valor positivo mas minusculo ainda deixa escritas legitimas vulneraveis a uma rede so um pouco mais lenta que o normal", defaultLogWriteDeadline, piso)
+	}
+}

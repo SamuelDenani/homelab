@@ -212,6 +212,17 @@ func (s *Server) fetchStatus(ctx context.Context, service string) (*api.Status, 
 	return &st, nil
 }
 
+// defaultLogWriteDeadline is the production value of Server.logWriteDeadline
+// (see server.go). Tens of seconds is the target scale: long enough that no
+// legitimate write to a client that is actually reading ever takes this
+// long on a local network, short enough that a stalled reader on a 1GB box
+// is reaped well within a minute rather than pinning a goroutine, a unix
+// connection to homelabd, and an upstream `docker logs -f` indefinitely.
+// See the comment on logs, below, for why this is reset before every write
+// instead of being a one-shot timer, and why no keepalive write accompanies
+// it.
+const defaultLogWriteDeadline = 30 * time.Second
+
 var preEscaper = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
 
 // escapeForPre neutralizes a raw container log line for the exact context it
@@ -246,6 +257,21 @@ func escapeForPre(s string) string { return preEscaper.Replace(s) }
 // let anyone who can reach a service curl secrets out of its log that the
 // service itself never shows them. Reading logs is a diagnostics action,
 // same as opening the page that lists them.
+//
+// cmd/portal deliberately leaves the server-wide WriteTimeout unset: Go's
+// net/http arms that timeout once per request right after headers parse and
+// only re-arms it on the NEXT request's headers, never per Write, so any
+// nonzero value would silently truncate a live tail partway through. That
+// makes this handler responsible for its own protection: with no deadline
+// anywhere, a client that stops reading WITHOUT closing the connection
+// (a network drop, a laptop put to sleep, a half-open TCP session a NAT
+// silently dropped) makes a Write to it block forever. It never returns an
+// error, so the "stop as soon as a write fails" logic below never
+// triggers — the goroutine, the unix connection to homelabd, and the
+// upstream `docker logs -f` process all stay pinned. One client can hold
+// many of those open on a box with 1GB of RAM. See the write loop below for
+// the fix (a sliding per-write deadline via http.NewResponseController) and
+// why it does not also need a keepalive write.
 func (s *Server) logs(w http.ResponseWriter, r *http.Request) {
 	v, user, epoch, ok := s.sessionUser(w, r)
 	if !ok {
@@ -292,6 +318,7 @@ func (s *Server) logs(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	flusher, _ := w.(http.Flusher)
+	rc := http.NewResponseController(w)
 
 	// Fixed-size buffer, read-escape-write-flush per chunk: at no point does
 	// this loop hold more than one buffer's worth of log in memory. That
@@ -302,9 +329,40 @@ func (s *Server) logs(w http.ResponseWriter, r *http.Request) {
 	for {
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
+			// Sliding write deadline: reset immediately before this write,
+			// not once at the top of the handler. That is what makes it
+			// safe for a genuinely quiet container — no line for minutes or
+			// hours — to keep a legitimate tail alive: the deadline only
+			// governs how long THIS write attempt may take to reach the
+			// client, and no write is even attempted while we are simply
+			// waiting on resp.Body.Read for the next line upstream. Every
+			// successful write pushes a fresh s.logWriteDeadline window
+			// forward; a client that has stopped reading fails the very
+			// next write attempt once the window closes.
+			//
+			// ErrNotSupported from SetWriteDeadline is tolerated, not
+			// fatal: httptest.ResponseRecorder (used throughout this
+			// package's tests) does not implement the optional deadline
+			// interface ResponseController needs, and a deployment behind
+			// some unusual proxy might not either. In both cases the
+			// honest response is "no deadline enforcement is possible on
+			// this connection", not "abort a stream that is otherwise
+			// fine" — so the write proceeds without one. Any OTHER error
+			// means the connection is in a state this handler no longer
+			// understands, and is treated exactly like a failed write,
+			// below: the stream ends here.
+			if err := rc.SetWriteDeadline(time.Now().Add(s.logWriteDeadline)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+				return
+			}
 			if _, werr := io.WriteString(w, escapeForPre(string(buf[:n]))); werr != nil {
-				// The browser went away mid-stream. Nothing left to write
-				// to, so stop reading too.
+				// The browser went away mid-stream, or the deadline above
+				// just expired against a reader that stopped without
+				// closing — either way this is a real, intentional end of
+				// the stream: return here, rather than looping back to
+				// read more from homelabd and quietly drop it, which would
+				// leave the goroutine and the upstream connection pinned
+				// behind what would look, from the outside, like a log
+				// that simply stopped producing output.
 				return
 			}
 			if flusher != nil {

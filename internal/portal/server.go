@@ -87,6 +87,14 @@ type Server struct {
 	// context is what bounds each call. See newHomelabdClient in diag.go.
 	homelabd *http.Client
 
+	// logWriteDeadline bounds a single chunk write inside logs (diag.go),
+	// reset right before every write so an active tail never expires. It is
+	// a field, not a literal constant, only so a test can inject an
+	// already-past duration and observe the handler return instead of
+	// hanging — production always gets defaultLogWriteDeadline, assigned
+	// once below, and nothing in the request path ever changes it.
+	logWriteDeadline time.Duration
+
 	mu    sync.RWMutex
 	cache *portalview.View
 	mtime time.Time
@@ -184,11 +192,12 @@ func newServer(opts Options) (*Server, error) {
 		return nil, fmt.Errorf("gerando o hash de decoy: %w", err)
 	}
 	s := &Server{
-		opts:           opts,
-		pages:          pages,
-		decoyHash:      decoy,
-		trustedProxies: trusted,
-		homelabd:       newHomelabdClient(opts.HomelabdSocket),
+		opts:             opts,
+		pages:            pages,
+		decoyHash:        decoy,
+		trustedProxies:   trusted,
+		homelabd:         newHomelabdClient(opts.HomelabdSocket),
+		logWriteDeadline: defaultLogWriteDeadline,
 	}
 	// Fail closed at startup: without a view the portal knows neither who
 	// exists nor what is routed, and serving a login that can never
