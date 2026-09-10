@@ -1,8 +1,9 @@
 BIN := bin/homelab
 PORTAL_BIN := bin/portal
 PORTAL_IMAGE := registry.denanis.lan/portal:dev
+RELATORIOS_BIN := bin/relatorios
 
-.PHONY: test test-integration build build-portal image-portal lint clean
+.PHONY: test test-integration build build-portal build-relatorios image-portal lint clean
 
 test:
 	go test ./...
@@ -19,6 +20,13 @@ build:
 # nao e opcional.
 build-portal:
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o $(PORTAL_BIN) ./cmd/portal
+
+# Mesmo baseline dos outros targets de build: ARMv8.0, sem GOARM64. Roda dentro
+# de um container FROM scratch (services/relatorios/Dockerfile), sem shell,
+# wget ou curl -- e por isso que o proprio binario sabe responder ao seu
+# HEALTHCHECK via "relatorios -healthcheck" em vez de um comando externo.
+build-relatorios:
+	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o $(RELATORIOS_BIN) ./services/relatorios
 
 # Builda no Mac com buildx --platform linux/arm64 e carrega no Docker local do
 # Mac (--load). NUNCA builda no Pi -- o cartao SD faria isto levar dezenas de
