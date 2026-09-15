@@ -10,15 +10,21 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"homelab/internal/portalview"
 )
 
 type fakeRunner struct {
 	upCalled, reloadCalled bool
 	upErr                  error
+	reloadErr              error
 }
 
 func (f *fakeRunner) Up(context.Context, []string) error { f.upCalled = true; return f.upErr }
-func (f *fakeRunner) ReloadCaddy(context.Context) error  { f.reloadCalled = true; return nil }
+func (f *fakeRunner) ReloadCaddy(context.Context) error {
+	f.reloadCalled = true
+	return f.reloadErr
+}
 
 func TestApplyDoesNotWriteOrRunWhenValidationFails(t *testing.T) {
 	r := &fakeRunner{}
@@ -28,6 +34,7 @@ func TestApplyDoesNotWriteOrRunWhenValidationFails(t *testing.T) {
 		SecretsDir: t.TempDir(),
 		LockFile:   filepath.Join(t.TempDir(), "apply.lock"),
 		CaddyFile:  existingCaddyfile(t),
+		PortalView: filepath.Join(t.TempDir(), "portal.json"),
 		WriteFile:  func(string, []byte, os.FileMode) error { wrote = true; return nil },
 		resolve:    stubResolveInvalid,
 		identity:   stubIdentity,
@@ -58,6 +65,7 @@ func TestApplyDoesNotTouchSecretsWhenValidationFails(t *testing.T) {
 		SecretsDir:    dir,
 		LockFile:      filepath.Join(t.TempDir(), "apply.lock"),
 		CaddyFile:     existingCaddyfile(t),
+		PortalView:    filepath.Join(t.TempDir(), "portal.json"),
 		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
 		ValidateCaddy: func(context.Context, string) error { return nil },
 		Rename:        func(string, string) error { return nil },
@@ -94,6 +102,7 @@ func TestApplySuccessPathCallsWriteUpAndReload(t *testing.T) {
 		SecretsDir: t.TempDir(),
 		LockFile:   filepath.Join(t.TempDir(), "apply.lock"),
 		CaddyFile:  existingCaddyfile(t),
+		PortalView: filepath.Join(t.TempDir(), "portal.json"),
 		WriteFile: func(string, []byte, os.FileMode) error {
 			order = append(order, "write")
 			return nil
@@ -147,6 +156,7 @@ func TestApplyPropagatesComposeFailure(t *testing.T) {
 		SecretsDir:    t.TempDir(),
 		LockFile:      filepath.Join(t.TempDir(), "apply.lock"),
 		CaddyFile:     existingCaddyfile(t),
+		PortalView:    filepath.Join(t.TempDir(), "portal.json"),
 		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
 		ValidateCaddy: func(context.Context, string) error { return nil },
 		Rename:        func(string, string) error { return nil },
@@ -191,6 +201,7 @@ func TestApplyOrdersWriteThenUpThenRenameThenReload(t *testing.T) {
 		SecretsDir: t.TempDir(),
 		LockFile:   filepath.Join(t.TempDir(), "apply.lock"),
 		CaddyFile:  existingCaddyfile(t),
+		PortalView: filepath.Join(t.TempDir(), "portal.json"),
 		WriteFile: func(string, []byte, os.FileMode) error {
 			order = append(order, "write")
 			return nil
@@ -232,6 +243,7 @@ func TestApplyMaterializesIntoTheConfiguredDirectory(t *testing.T) {
 		SecretsDir:    dir,
 		LockFile:      filepath.Join(t.TempDir(), "apply.lock"),
 		CaddyFile:     existingCaddyfile(t),
+		PortalView:    filepath.Join(t.TempDir(), "portal.json"),
 		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
 		ValidateCaddy: func(context.Context, string) error { return nil },
 		Rename:        func(string, string) error { return nil },
@@ -259,6 +271,7 @@ func TestApplyWritesTheResolvedSecretToDisk(t *testing.T) {
 		SecretsDir:    dir,
 		LockFile:      filepath.Join(t.TempDir(), "apply.lock"),
 		CaddyFile:     existingCaddyfile(t),
+		PortalView:    filepath.Join(t.TempDir(), "portal.json"),
 		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
 		ValidateCaddy: func(context.Context, string) error { return nil },
 		Rename:        func(string, string) error { return nil },
@@ -292,6 +305,7 @@ func TestInvalidGeneratedCaddyfileIsNotInstalled(t *testing.T) {
 		SecretsDir:    t.TempDir(),
 		LockFile:      filepath.Join(t.TempDir(), "apply.lock"),
 		CaddyFile:     existingCaddyfile(t),
+		PortalView:    filepath.Join(t.TempDir(), "portal.json"),
 		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
 		ValidateCaddy: func(context.Context, string) error { return errors.New("caddy: sintaxe invalida") },
 		Rename:        func(string, string) error { renamed = true; return nil },
@@ -323,6 +337,7 @@ func TestFailedComposeUpLeavesTheActiveCaddyfileUntouched(t *testing.T) {
 		SecretsDir:    t.TempDir(),
 		LockFile:      filepath.Join(t.TempDir(), "apply.lock"),
 		CaddyFile:     existingCaddyfile(t),
+		PortalView:    filepath.Join(t.TempDir(), "portal.json"),
 		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
 		ValidateCaddy: func(context.Context, string) error { return nil },
 		Rename:        func(string, string) error { renamed = true; return nil },
@@ -351,6 +366,7 @@ func TestApplyIsSerializedAgainstItself(t *testing.T) {
 		SecretsDir: t.TempDir(),
 		LockFile:   filepath.Join(dir, "apply.lock"),
 		CaddyFile:  existingCaddyfile(t),
+		PortalView: filepath.Join(t.TempDir(), "portal.json"),
 		WriteFile: func(string, []byte, os.FileMode) error {
 			n := atomic.AddInt32(&ativos, 1)
 			if n > atomic.LoadInt32(&pico) {
@@ -402,6 +418,7 @@ func TestApplyRefusesWhenAnotherProcessHoldsTheLock(t *testing.T) {
 		SecretsDir:    t.TempDir(),
 		LockFile:      lock,
 		CaddyFile:     existingCaddyfile(t),
+		PortalView:    filepath.Join(t.TempDir(), "portal.json"),
 		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
 		ValidateCaddy: func(context.Context, string) error { return nil },
 		Rename:        func(string, string) error { return nil },
@@ -457,6 +474,7 @@ func TestApplyWritesABootstrapCaddyfileOnFirstRun(t *testing.T) {
 		SecretsDir: t.TempDir(),
 		LockFile:   filepath.Join(dir, "apply.lock"),
 		CaddyFile:  caddyfile,
+		PortalView: filepath.Join(dir, "portal.json"),
 		WriteFile: func(name string, b []byte, _ os.FileMode) error {
 			escritos[name] = string(b)
 			return os.WriteFile(name, b, 0o644)
@@ -482,6 +500,164 @@ func TestApplyWritesABootstrapCaddyfileOnFirstRun(t *testing.T) {
 	}
 	if strings.Contains(boot, "relatorios-semanais") {
 		t.Errorf("o bootstrap contem servico: um Up que falhasse deixaria rota para container que nao subiu:\n%s", boot)
+	}
+}
+
+func TestApplyWritesThePortalViewAfterSuccess(t *testing.T) {
+	// O portal e outro processo e nao le YAML. A view e o unico canal, e ela
+	// so pode refletir uma config que de fato subiu — por isso e escrita
+	// depois do reload, nao antes.
+	dir := t.TempDir()
+	view := filepath.Join(dir, "portal.json")
+	a := &Applier{
+		Runner:        &fakeRunner{},
+		SecretsDir:    t.TempDir(),
+		LockFile:      filepath.Join(dir, "apply.lock"),
+		CaddyFile:     existingCaddyfile(t),
+		PortalView:    view,
+		WriteFile:     os.WriteFile,
+		ValidateCaddy: func(context.Context, string) error { return nil },
+		Rename:        os.Rename,
+		resolve:       stubResolveValid,
+		identity:      stubIdentity,
+		secrets:       stubSecrets,
+	}
+	if _, err := a.Apply(context.Background()); err != nil {
+		t.Fatalf("erro inesperado: %v", err)
+	}
+	v, err := portalview.Load(view)
+	if err != nil {
+		t.Fatalf("view nao foi escrita: %v", err)
+	}
+	if v.Domain != "denanis.lan" {
+		t.Errorf("Domain = %q", v.Domain)
+	}
+	if len(v.Users) == 0 {
+		t.Error("view sem usuarios: o portal nao conseguiria autenticar ninguem")
+	}
+}
+
+func TestApplyDoesNotWriteThePortalViewWhenValidationFails(t *testing.T) {
+	// A view descreve o que esta roteado. Escreve-la a partir de uma config
+	// recusada faria a sidebar anunciar servico que nao existe.
+	dir := t.TempDir()
+	view := filepath.Join(dir, "portal.json")
+	a := &Applier{
+		Runner:        &fakeRunner{},
+		SecretsDir:    t.TempDir(),
+		LockFile:      filepath.Join(dir, "apply.lock"),
+		CaddyFile:     existingCaddyfile(t),
+		PortalView:    view,
+		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
+		ValidateCaddy: func(context.Context, string) error { return nil },
+		Rename:        func(string, string) error { return nil },
+		resolve:       stubResolveInvalid,
+		identity:      stubIdentity,
+		secrets:       stubSecrets,
+	}
+	if _, err := a.Apply(context.Background()); err == nil {
+		t.Fatal("esperava erro de validacao")
+	}
+	if _, err := os.Stat(view); !os.IsNotExist(err) {
+		t.Error("a view foi escrita apesar de a config ter sido recusada")
+	}
+}
+
+// TestApplyDoesNotWriteThePortalViewWhenReloadFails guards the ordering the
+// other two portal-view tests above cannot: both would still pass if the
+// Build/Write pair moved earlier in Apply, as long as it stayed after
+// resolve. ReloadCaddy is the step immediately before the write, so a fake
+// runner that fails it is the tightest check available that the view is
+// written after, not before, the config is actually serving.
+func TestApplyDoesNotWriteThePortalViewWhenReloadFails(t *testing.T) {
+	dir := t.TempDir()
+	view := filepath.Join(dir, "portal.json")
+	a := &Applier{
+		Runner:        &fakeRunner{reloadErr: errors.New("caddy nao respondeu ao reload")},
+		SecretsDir:    t.TempDir(),
+		LockFile:      filepath.Join(dir, "apply.lock"),
+		CaddyFile:     existingCaddyfile(t),
+		PortalView:    view,
+		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
+		ValidateCaddy: func(context.Context, string) error { return nil },
+		Rename:        func(string, string) error { return nil },
+		resolve:       stubResolveValid,
+		identity:      stubIdentity,
+		secrets:       stubSecrets,
+	}
+	if _, err := a.Apply(context.Background()); err == nil {
+		t.Fatal("esperava erro de reload")
+	}
+	if _, err := os.Stat(view); !os.IsNotExist(err) {
+		t.Error("a view foi escrita apesar de o reload do caddy ter falhado")
+	}
+}
+
+// TestApplyFailsWhenThePortalViewCannotBeBuilt closes a gap a mutation
+// found: swapping the "montando a view do portal" error for a silently-empty
+// view passed the whole suite, because nothing forced portalview.Build to
+// fail and checked that Apply surfaces it. By this point Up and ReloadCaddy
+// have both already succeeded - the fakeRunner assertions below are the
+// point of the test, not an afterthought: the services are live, and only
+// the view failed to come out of it.
+func TestApplyFailsWhenThePortalViewCannotBeBuilt(t *testing.T) {
+	r := &fakeRunner{}
+	a := &Applier{
+		Runner:        r,
+		SecretsDir:    t.TempDir(),
+		LockFile:      filepath.Join(t.TempDir(), "apply.lock"),
+		CaddyFile:     existingCaddyfile(t),
+		PortalView:    filepath.Join(t.TempDir(), "portal.json"),
+		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
+		ValidateCaddy: func(context.Context, string) error { return nil },
+		Rename:        func(string, string) error { return nil },
+		resolve:       stubResolveValid,
+		identity:      stubIdentityWithUnresolvablePassword,
+		secrets:       stubSecrets,
+	}
+	_, err := a.Apply(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "view do portal") {
+		t.Fatalf("erro = %v, quer mencionar a view do portal", err)
+	}
+	if !r.upCalled || !r.reloadCalled {
+		t.Errorf("upCalled=%v reloadCalled=%v, quer os dois true: os servicos ja subiram e o roteamento ja esta valendo quando a view falha", r.upCalled, r.reloadCalled)
+	}
+}
+
+// TestApplyFailsWhenThePortalViewCannotBeWritten closes the same kind of gap
+// as the test above, for portalview.Write instead of portalview.Build: a
+// mutation that replaced the "escrevendo a view do portal" error with
+// ignoring the write error passed the whole suite. PortalView here points
+// under a regular file, so portalview.Write's MkdirAll fails with ENOTDIR -
+// the simplest deterministic way to make Write fail without touching real
+// permissions. As above, Up and ReloadCaddy having already run is the point:
+// the services are live and only the write is what failed.
+func TestApplyFailsWhenThePortalViewCannotBeWritten(t *testing.T) {
+	dir := t.TempDir()
+	blocker := filepath.Join(dir, "bloqueado")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := &fakeRunner{}
+	a := &Applier{
+		Runner:        r,
+		SecretsDir:    t.TempDir(),
+		LockFile:      filepath.Join(t.TempDir(), "apply.lock"),
+		CaddyFile:     existingCaddyfile(t),
+		PortalView:    filepath.Join(blocker, "portal.json"),
+		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
+		ValidateCaddy: func(context.Context, string) error { return nil },
+		Rename:        func(string, string) error { return nil },
+		resolve:       stubResolveValid,
+		identity:      stubIdentity,
+		secrets:       stubSecrets,
+	}
+	_, err := a.Apply(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "view do portal") {
+		t.Fatalf("erro = %v, quer mencionar a view do portal", err)
+	}
+	if !r.upCalled || !r.reloadCalled {
+		t.Errorf("upCalled=%v reloadCalled=%v, quer os dois true: os servicos ja subiram e o roteamento ja esta valendo quando a view falha", r.upCalled, r.reloadCalled)
 	}
 }
 

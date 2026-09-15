@@ -1,0 +1,148 @@
+{{define "body"}}
+<div class="wrap">
+  <nav>
+    <h1>diagnostico</h1>
+    <a href="/">voltar</a>
+    <hr>
+    {{range .Servicos}}
+      <button type="button" class="log-link" data-service="{{.Name}}">{{.Name}}</button>
+    {{else}}
+      <p class="desc">nenhum servico na configuracao</p>
+    {{end}}
+  </nav>
+  <main>
+    <h2>estado dos servicos</h2>
+    {{if .RuntimeIndisponivel}}
+      <p class="erro">estado de execucao indisponivel: o homelabd nao respondeu. mostrando so a configuracao resolvida.</p>
+    {{end}}
+    <table>
+      <thead><tr><th>servico</th><th>estado</th><th>saude</th></tr></thead>
+      <tbody>
+      {{range .Servicos}}
+        <tr>
+          <td>{{.Name}}</td>
+          {{with index $.Status .Name}}
+            <td>{{.State}}</td>
+            <td>{{.Health}}</td>
+          {{else}}
+            <td colspan="2">desconhecido</td>
+          {{end}}
+        </tr>
+      {{else}}
+        <tr><td colspan="3" class="desc">nenhum servico na configuracao</td></tr>
+      {{end}}
+      </tbody>
+    </table>
+
+    <h2>log</h2>
+    <pre class="log" id="log">escolha um servico na barra lateral</pre>
+  </main>
+</div>
+<script>
+(function () {
+  "use strict";
+  var log = document.getElementById("log");
+
+  // Teto do <pre> antes de aparar o inicio. A pagina fica aberta por horas
+  // com follow ligado no lado do homelabd: sem um teto, um container que
+  // fala demais cresce o DOM sem limite numa caixa que tem 1GB de RAM no
+  // total. 200000 caracteres (por volta de 200KB, uns poucos milhares de
+  // linhas tipicas) e generoso o bastante para rolar de volta um bom
+  // historico sem deixar o navegador segurando um log de dias inteiro.
+  // Apara de volta para a METADE (100000), nao para perto do teto: essa
+  // folga faz a aparada acontecer uma vez a cada 100000 caracteres novos,
+  // nao a cada pedaco assim que o teto e alcancado.
+  var MAX_LOG_CHARS = 200000;
+  var TRIM_TO_CHARS = 100000;
+
+  var botoes = document.querySelectorAll(".log-link");
+  var streamAtual = null; // AbortController da leitura em andamento, se houver
+
+  function escapeHtml(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+
+  // statusLine ACRESCENTA um aviso ao log, nunca substitui o que ja esta
+  // la: um erro no meio de uma stream (o portal reinicia, o homelabd
+  // engasga) nao pode apagar as linhas que o operador ja estava lendo,
+  // justo no momento em que ele mais precisa delas. Fica dentro de um
+  // <span> proprio para ficar visivelmente diferente de uma linha de log
+  // de verdade, nao misturado ao conteudo.
+  function statusLine(msg) {
+    log.insertAdjacentHTML("beforeend", "\n<span class=\"log-status\">[diagnostico] " + escapeHtml(msg) + "</span>\n");
+  }
+
+  function pararStreamAtual() {
+    if (streamAtual) {
+      streamAtual.abort();
+      streamAtual = null;
+    }
+  }
+
+  async function lerLog(servico, sinal) {
+    var resp;
+    try {
+      resp = await fetch("/diag/logs/" + encodeURIComponent(servico), { signal: sinal });
+    } catch (e) {
+      if (e && e.name === "AbortError") { return; }
+      statusLine("nao consegui carregar o log");
+      return;
+    }
+    if (!resp.ok || !resp.body) {
+      statusLine("nao consegui carregar o log");
+      return;
+    }
+
+    var reader = resp.body.getReader();
+    var decoder = new TextDecoder();
+    var total = 0;
+    try {
+      // Laco simples, sem a cadeia recursiva de promises que uma funcao
+      // pump() chamando a si mesma criava (cada nivel ficava pendurado ate
+      // a stream inteira acabar). Cada pedaco chega ja escapado pelo
+      // servidor e entra com insertAdjacentHTML: constante por pedaco,
+      // porque so anexa HTML ja pronto ao final da arvore sem tocar no que
+      // ja esta la. `innerHTML +=` reserializa e reparseia o <pre> inteiro
+      // a cada pedaco - quadratico ao longo de uma sessao longa, e e
+      // exatamente o padrao que travava o navegador numa aba esquecida
+      // aberta.
+      while (true) {
+        var passo = await reader.read();
+        if (passo.done) { break; }
+        var texto = decoder.decode(passo.value, { stream: true });
+        log.insertAdjacentHTML("beforeend", texto);
+        total += texto.length;
+        if (total > MAX_LOG_CHARS) {
+          // .textContent NUNCA reparseia HTML ao ser atribuido - a fatia
+          // aparada continua so texto literal depois disso, mesmo que
+          // contenha algo que um dia pareceu uma tag.
+          log.textContent = log.textContent.slice(-TRIM_TO_CHARS);
+          total = log.textContent.length;
+        }
+      }
+    } catch (e) {
+      if (e && e.name === "AbortError") { return; }
+      statusLine("conexao com o log perdida");
+    }
+  }
+
+  for (var i = 0; i < botoes.length; i++) {
+    botoes[i].addEventListener("click", function (ev) {
+      // Sem isto, clicar num segundo servico nunca para o primeiro: duas
+      // leituras intercalam no mesmo <pre>, e cada clique prende mais uma
+      // goroutine do portal, mais uma conexao unix, e mais um `docker logs
+      // -f` no homelabd ate a aba fechar - dez cliques viram dez streams
+      // seguidas ao vivo.
+      pararStreamAtual();
+      var ctrl = new AbortController();
+      streamAtual = ctrl;
+
+      var servico = ev.currentTarget.dataset.service;
+      log.textContent = "";
+      statusLine("carregando " + servico + "...");
+      lerLog(servico, ctrl.signal);
+    });
+  }
+})();
+</script>
+{{end}}

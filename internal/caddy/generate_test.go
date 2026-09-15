@@ -4,11 +4,13 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"homelab/internal/compose"
 	"homelab/internal/config"
+	"homelab/internal/portal"
 )
 
 var update = flag.Bool("update", false, "regravar os arquivos golden")
@@ -145,6 +147,35 @@ func TestServicesAreEmittedInNameOrder(t *testing.T) {
 	}
 	if strings.Index(got, "alpha.denanis.lan") > strings.Index(got, "zebra.denanis.lan") {
 		t.Errorf("servicos fora de ordem alfabetica:\n%s", got)
+	}
+}
+
+// TestIdentityHeadersCoverEverythingVerifySets fecha o Achado 3 da revisao
+// final. identityHeaders (generate.go) e mantida a mao, e a completude dela
+// e a alegacao central de seguranca do sistema inteiro: quem consegue forjar
+// um desses headers e admin, em qualquer servico atras do proxy. Ate agora
+// so um comentario garantia que a lista cobre tudo que verify.go
+// (internal/portal) de fato seta -- nada IMPEDIA os dois lados de
+// divergirem se alguem acrescentasse um header novo em verify.go sem lembrar
+// de tambem mexer aqui.
+//
+// O padrao e o mesmo de authz.TestAuthNoneStringMatchesComposeConstant
+// (internal/authz/authz_test.go): aquele teste liga o literal "none" dentro
+// de authz.Decide ao valor real de compose.AuthNone, importando compose so
+// no arquivo de teste. Aqui, verify.go exporta portal.IdentityHeaders
+// exatamente para este teste poder pedir, ao pacote que de fato os seta,
+// "quais headers voce usa" -- em vez deste teste (ou o proprio generate.go)
+// tentar adivinhar ou copiar essa lista a mao pela segunda vez.
+//
+// Isto nao cria um ciclo de import: internal/portal nao importa
+// internal/caddy (so internal/apply importa caddy, e portal nao importa
+// apply), e a importacao de portal aqui fica restrita a este arquivo de
+// teste -- generate.go em producao continua sem depender do pacote portal.
+func TestIdentityHeadersCoverEverythingVerifySets(t *testing.T) {
+	for _, h := range portal.IdentityHeaders {
+		if !slices.Contains(identityHeaders, h) {
+			t.Errorf("verify.go seta %q (portal.IdentityHeaders) mas identityHeaders aqui nao inclui esse header: o Caddy nao vai descartar uma copia forjada pelo cliente, nem copiar a de verdade que forward_auth devolveu -- exatamente a classe de bug de spoof de header que identityHeaders existe para fechar", h)
+		}
 	}
 }
 

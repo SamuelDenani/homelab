@@ -1,0 +1,11 @@
+{{define "body"}}
+<form class="login" method="post" action="/login">
+  <h1>homelab</h1>
+  <label for="user">usuario</label>
+  <input id="user" name="user" autocomplete="username" autofocus required>
+  <label for="password">senha</label>
+  <input id="password" name="password" type="password" autocomplete="current-password" required>
+  <button type="submit">entrar</button>
+  {{if .Erro}}<p class="erro">{{.Erro}}</p>{{end}}
+</form>
+{{end}}
