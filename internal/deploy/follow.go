@@ -1,0 +1,281 @@
+package deploy
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"homelab/internal/apps"
+)
+
+// Final is a failure of the commit itself: trying it again changes nothing.
+// Any other error may go away alone, like GitHub being out.
+type Final struct{ Err error }
+
+func (f *Final) Error() string { return f.Err.Error() }
+func (f *Final) Unwrap() error { return f.Err }
+
+// final marks the error, unless it only says that the command was stopped.
+func final(err error) error {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return err
+	}
+	return &Final{err}
+}
+
+// Busy is another command working on the app right now.
+type Busy struct{ Key string }
+
+func (b *Busy) Error() string {
+	return fmt.Sprintf("outro comando ja esta mexendo no app %s", b.Key)
+}
+
+var (
+	// ErrMoved is the `main` not being the commit that was asked for anymore.
+	ErrMoved = errors.New("a main ja e outro commit, que ainda precisa passar pelo CI")
+	// ErrNotFollowed keeps anything from going up alone unless the owner of
+	// the machine turned it on for that app.
+	ErrNotFollowed = errors.New("o app nao e seguido: homelab follow nunca foi rodado para ele, ou foi desligado")
+)
+
+// Follow is whether the `main` of the app goes up by itself, and what came of
+// it. A state without one, like those of older commands, is off.
+type Follow struct {
+	On     bool      `json:"on"`
+	Commit string    `json:"commit,omitempty"` // the last one that was looked at
+	Reason string    `json:"reason,omitempty"` // why it is not up; empty when it is
+	At     time.Time `json:"at,omitzero"`
+}
+
+// Followed is what a round has to know about an app.
+type Followed struct {
+	Key     string
+	Commit  string // that is up
+	Paused  bool
+	Halfway bool // a swap was interrupted, and the app may be down
+	Failure *Failure
+}
+
+// GaveUp tells whether the commit already failed for good, with the same list
+// of apps.
+func (f Followed) GaveUp(commit, list string) bool {
+	return f.Failure != nil && f.Failure.Final && f.Failure.Commit == commit && f.Failure.List == list
+}
+
+// ListID tells one content of the list of apps from another.
+func ListID(appsFile string) string {
+	b, err := os.ReadFile(appsFile)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// states reads what is remembered of every app of the machine.
+func (d *Deployer) states() (map[string]*State, error) {
+	files, err := filepath.Glob(filepath.Join(d.stateDir(), "*.json"))
+	if err != nil {
+		return nil, err
+	}
+	all := map[string]*State{}
+	for _, file := range files {
+		state, _, err := readState(file)
+		if err != nil {
+			return nil, err
+		}
+		all[strings.TrimSuffix(filepath.Base(file), ".json")] = state
+	}
+	return all, nil
+}
+
+// Following lists the apps that were turned on in this machine.
+func (d *Deployer) Following() ([]Followed, error) {
+	states, err := d.states()
+	if err != nil {
+		return nil, err
+	}
+	var on []Followed
+	for _, key := range slices.Sorted(maps.Keys(states)) {
+		s := states[key]
+		if s.Follow == nil || !s.Follow.On || s.current() == nil {
+			continue
+		}
+		on = append(on, Followed{Key: key, Commit: s.current().Commit, Paused: s.Paused, Halfway: s.Swap != nil, Failure: s.Failure})
+	}
+	return on, nil
+}
+
+// DeployCommit is Deploy for a commit that passed the CI, in an app that is
+// followed. It puts up that commit or none.
+func (d *Deployer) DeployCommit(ctx context.Context, key, appsFile, commit string) error {
+	return d.deploy(ctx, key, appsFile, commit)
+}
+
+// Recover finishes going back from an interrupted swap, and does nothing else.
+func (d *Deployer) Recover(ctx context.Context, key, appsFile string) error {
+	a, err := d.openListed(key, appsFile)
+	if err != nil {
+		return err
+	}
+	defer a.close()
+	return a.undoInterrupted(ctx)
+}
+
+// Note keeps what the last round saw. Nothing is written when it is the same.
+func (d *Deployer) Note(key, commit, reason string) error {
+	return d.follow(key, func(f *Follow) bool {
+		if f.Commit == commit && f.Reason == reason {
+			return false
+		}
+		f.Commit, f.Reason, f.At = commit, reason, time.Now().UTC()
+		return true
+	})
+}
+
+// Unfollow turns the app off. What is up stays up.
+func (d *Deployer) Unfollow(key string) error {
+	return d.follow(key, func(f *Follow) bool {
+		was := f.On
+		f.On = false
+		return was
+	})
+}
+
+func (d *Deployer) follow(key string, change func(*Follow) bool) error {
+	a, err := d.open(key)
+	if err != nil {
+		return err
+	}
+	defer a.close()
+	if !a.known {
+		return fmt.Errorf("o app %s nunca subiu nesta maquina", key)
+	}
+	if a.state.Follow == nil {
+		a.state.Follow = &Follow{}
+	}
+	if !change(a.state.Follow) {
+		return nil
+	}
+	return a.save()
+}
+
+// FollowOn turns the app on, after showing what that brings. next says which
+// commit would go up now, and how its CI is.
+func (d *Deployer) FollowOn(ctx context.Context, key, appsFile string, next func(ctx context.Context, repo string) (commit, ci string, err error)) error {
+	a, err := d.openListed(key, appsFile)
+	if err != nil {
+		return err
+	}
+	defer a.close()
+	current := a.state.current()
+	switch {
+	case current == nil:
+		return fmt.Errorf("o app nunca subiu nesta maquina. Suba a primeira versao com: homelab deploy %s", key)
+	case a.listed.Manual:
+		return errors.New("a lista de apps diz `deploy: manual` para ele")
+	case a.state.Paused:
+		return fmt.Errorf("o app esta parado numa versao antiga. Para liberar: homelab resume %s", key)
+	}
+	commit, ci, err := next(ctx, a.listed.Repo)
+	if err != nil {
+		return err
+	}
+	a.say("no ar: %s, desde %s", short(current.Commit), current.DeployedAt.Local().Format("2006-01-02 15:04"))
+	if commit == current.Commit {
+		a.say("viria agora: nada, a main e essa mesma versao")
+	} else {
+		a.say("viria agora: %s, %s", short(commit), ci)
+	}
+	a.say("volta atras: depois da proxima troca, homelab rollback %s volta para %s. Para desligar: homelab follow %s --off", key, short(current.Commit), key)
+	if a.state.Follow == nil {
+		a.state.Follow = &Follow{}
+	}
+	a.state.Follow.On = true
+	if err := a.save(); err != nil {
+		return err
+	}
+	a.say("ligado. Quem sobe as versoes e o homelab daemon")
+	return nil
+}
+
+// FollowOff turns it off by hand.
+func (d *Deployer) FollowOff(key string) error {
+	states, err := d.states()
+	if err != nil {
+		return err
+	}
+	if s := states[key]; s == nil || s.Follow == nil || !s.Follow.On {
+		fmt.Fprintf(d.Out, "%s: ja estava desligado\n", key)
+		return nil
+	}
+	if err := d.Unfollow(key); err != nil {
+		return err
+	}
+	fmt.Fprintf(d.Out, "%s: desligado. O que esta no ar continua\n", key)
+	return nil
+}
+
+// ListFollowed shows every app, of the machine and of the list.
+func (d *Deployer) ListFollowed(appsFile string) error {
+	states, err := d.states()
+	if err != nil {
+		return err
+	}
+	list, problems := apps.Load(appsFile)
+	if len(problems) > 0 {
+		fmt.Fprintf(d.Out, "aviso: a lista de apps em %s nao pode ser usada\n", appsFile)
+	}
+	for key := range list.Apps {
+		if states[key] == nil {
+			states[key] = &State{}
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(states)) {
+		s := states[key]
+		parts := []string{"desligado"}
+		if s.Follow != nil && s.Follow.On {
+			parts[0] = "ligado"
+		}
+		if current := s.current(); current == nil {
+			parts = append(parts, "nunca subiu")
+		} else {
+			parts = append(parts, "no ar "+short(current.Commit))
+			if s.Paused {
+				parts = append(parts, "parado por rollback")
+			}
+			if last := lastTry(s); last != "" {
+				parts = append(parts, last)
+			}
+		}
+		fmt.Fprintf(d.Out, "%s: %s\n", key, strings.Join(parts, ", "))
+	}
+	return nil
+}
+
+// lastTry tells of the newest thing that did not go up, if any.
+func lastTry(s *State) string {
+	commit, reason, at := "", "", time.Time{}
+	if s.Failure != nil {
+		commit, reason, at = s.Failure.Commit, s.Failure.Reason, s.Failure.At
+	}
+	if f := s.Follow; f != nil && f.At.After(at) {
+		commit, reason, at = f.Commit, f.Reason, f.At
+	}
+	if reason == "" {
+		return ""
+	}
+	reason = strings.Join(strings.Fields(reason), " ")
+	if text := []rune(reason); len(text) > 200 {
+		reason = string(text[:200]) + "..."
+	}
+	return fmt.Sprintf("ultima tentativa %s em %s: %s", short(commit), at.Local().Format("2006-01-02 15:04"), reason)
+}

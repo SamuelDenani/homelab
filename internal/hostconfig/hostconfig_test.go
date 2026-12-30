@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"homelab/internal/tool"
 	"homelab/internal/tooltest"
 )
 
@@ -22,7 +23,7 @@ func TestMain(m *testing.M) {
 func source(t *testing.T) (GitHub, *tooltest.Fake) {
 	t.Helper()
 	fake := tooltest.New(t, "gh")
-	for _, name := range login {
+	for _, name := range tool.GitHubLogin {
 		t.Setenv(name, "of-"+name)
 	}
 	t.Setenv("PATH", fake.Dir)

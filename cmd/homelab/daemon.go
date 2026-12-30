@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
@@ -15,17 +17,55 @@ import (
 
 	"homelab/internal/api"
 	"homelab/internal/config"
+	"homelab/internal/deploy"
 	"homelab/internal/dockerevents"
+	"homelab/internal/follow"
 	"homelab/internal/paths"
 )
 
 const debounce = 2 * time.Second
 
-func runDaemon(dev bool) error {
+func runDaemon(dev bool, from listSource) error {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	if from.repo == "" {
+		return runServices(ctx, dev, log)
+	}
 
+	d, err := deploy.New(nil)
+	if err != nil {
+		return err
+	}
+	return alongside(ctx, newFollower(d, from, log), func(ctx context.Context) error {
+		if _, err := os.Stat(paths.EtcDir); errors.Is(err, fs.ErrNotExist) {
+			log.Info("sem " + paths.EtcDir + ", so os apps sao seguidos")
+			<-ctx.Done()
+			return nil
+		}
+		return runServices(ctx, dev, log)
+	})
+}
+
+// alongside follows the apps while run does the rest of the daemon's work, and
+// only returns when both are over: a deploy that is cut short needs the time to
+// put the previous version back.
+func alongside(ctx context.Context, f *follow.Follower, run func(context.Context) error) error {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.Run(ctx, follow.Every)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	return run(ctx)
+}
+
+// runServices takes care of the services of homelab.yml, until ctx ends.
+func runServices(ctx context.Context, dev bool, log *slog.Logger) error {
 	applier := newApplier(dev)
 	state := newDockerState(applier, log)
 

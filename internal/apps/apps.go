@@ -53,7 +53,8 @@ func (p SecretsProject) SecretName(key, variable string) string {
 
 var (
 	projectID = regexp.MustCompile(`^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$`)
-	repoName  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$`)
+	// RepoName is owner/name, as GitHub writes it.
+	RepoName  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$`)
 	plainKey  = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 	labelText = "precisa ser um rotulo so: minusculas, numeros e hifen no meio, ate 63 caracteres, sem ponto"
 )
@@ -184,7 +185,7 @@ func (r *reader) app(field string, v any, projects map[string]SecretsProject) Ap
 		return app
 	}
 	app.Repo = r.required(block, prefix, "repo")
-	if _, name, _ := strings.Cut(app.Repo, "/"); app.Repo != "" && (!repoName.MatchString(app.Repo) || name == "." || name == "..") {
+	if _, name, _ := strings.Cut(app.Repo, "/"); app.Repo != "" && (!RepoName.MatchString(app.Repo) || name == "." || name == "..") {
 		r.add(prefix+"repo", "precisa ser dono/nome")
 	}
 	if v, ok := block["path"]; ok {

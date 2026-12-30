@@ -42,6 +42,9 @@ func Main() {
 	if err != nil {
 		panic(err)
 	}
+	if answer.Routes != nil {
+		answer = route(answer.Routes)
+	}
 	time.Sleep(answer.Delay)
 	if len(answer.Pages) > 1 && !slices.Contains(os.Args, "--paginate") {
 		answer.Pages = answer.Pages[:1]
@@ -49,6 +52,21 @@ func Main() {
 	fmt.Print(answer.Stdout, strings.Join(answer.Pages, ""))
 	fmt.Fprint(os.Stderr, answer.Stderr)
 	os.Exit(answer.Exit)
+}
+
+// route picks the answer for the address that `gh api` was asked for.
+func route(routes map[string]Answer) Answer {
+	for _, arg := range os.Args[1:] {
+		if path, _, _ := strings.Cut(arg, "?"); strings.HasPrefix(path, "repos/") {
+			if answer, ok := routes[arg]; ok {
+				return answer
+			}
+			if answer, ok := routes[path]; ok {
+				return answer
+			}
+		}
+	}
+	return Answer{Stdout: `{"message":"Not Found","status":"404"}`, Stderr: "gh: Not Found (HTTP 404)\n", Exit: 1}
 }
 
 // User and Password are what `gh auth git-credential` gives to git.
@@ -61,6 +79,9 @@ type Answer struct {
 	Pages          []string // after Stdout; only the first without --paginate
 	Exit           int
 	Delay          time.Duration
+	// Routes, for gh, has an answer for each address, with its query or
+	// without it. What is not in it is not found.
+	Routes map[string]Answer
 }
 
 type Secret struct {

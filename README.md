@@ -10,6 +10,9 @@
 - Um app com `checks` no cadastro tem esses endereços pedidos antes e depois da troca. Se um que respondia 200 passa a responder outra coisa, ou a não responder, a versão anterior volta. Falha de DNS, rede ou TLS vira só um aviso.
 - `homelab snapshots <app>` lista as cópias dos dados de um app.
 - `homelab restore <app> <copia>` diz o que mudaria e, com `--yes`, volta os dados de uma cópia sem mudar a versão do código. O que estava nos volumes fica em outra cópia.
+- `homelab daemon --list <dono/nome> --list-path <arquivo>` olha a cada 2 minutos a `main` de cada app ligado e sobe o commit que passou no CI. A lista de apps vem da `main` desse repo, pela mesma regra, e troca o `apps.yml` da máquina; a anterior fica em `apps.yml.old`. Sem `--list`, o daemon não segue app nenhum.
+- `homelab follow <app>` liga isso para um app, e nada se liga sozinho: mudar a lista não basta. `homelab follow <app> --off` desliga, `homelab follow` mostra cada app e por que a última versão não subiu, e `homelab follow --once` faz uma rodada só.
+- Um commit que falhou não é tentado de novo até haver commit novo, lista nova ou um `homelab deploy` à mão. GitHub ou Bitwarden fora do ar só adiam.
 - `homelab resume <app>` libera de novo o deploy de um app parado.
 - Os apps, o estado e a lista ficam em `/var/lib/homelab`. `HOMELAB_ROOT` troca essa pasta, para uma máquina onde ninguém criou a padrão, que pede `sudo`.
 - Reinicia contêiner doente e expõe estado e logs num socket unix, usado pela CLI `homelab`.

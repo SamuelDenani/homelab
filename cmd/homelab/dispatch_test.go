@@ -85,13 +85,7 @@ func TestDevFlagIsOnlyRecognizedBeforeTheSubcommand(t *testing.T) {
 // was wrong. Flag that changes behavior must never be swallowed quietly —
 // same principle as rejecting an unknown `logs` flag.
 //
-// "daemon" is included, unlike the coordinator's sketch (which left it out
-// to avoid actually starting the daemon): in this implementation the
-// no-args guard is a separate switch that runs and returns *before* the
-// routing switch that calls runDaemon, so dispatch(["daemon", "--dev"])
-// never reaches runDaemon — it fails the guard first, same as the other
-// three. Confirmed by reading dispatch: the guard's switch statement is
-// physically first, unconditional on which of the four subcommands matched.
+// "daemon" reads its own arguments, and refuses this one before it starts.
 func TestSubcommandsWithoutArgsRejectExtraTokens(t *testing.T) {
 	for _, sub := range []string{"daemon", "validate", "apply", "status"} {
 		err := dispatch([]string{sub, "--dev"})
