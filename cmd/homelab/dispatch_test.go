@@ -83,8 +83,7 @@ func TestDevFlagIsOnlyRecognizedBeforeTheSubcommand(t *testing.T) {
 // `--dev` to the right of the subcommand used to be exactly this: dev stayed
 // false and the command ran without the overlay, with no indication anything
 // was wrong. Flag that changes behavior must never be swallowed quietly —
-// same principle as rejecting a repeated --follow and an unrecognized
-// image-import token.
+// same principle as rejecting an unknown `logs` flag.
 //
 // "daemon" is included, unlike the coordinator's sketch (which left it out
 // to avoid actually starting the daemon): in this implementation the
@@ -119,7 +118,6 @@ func TestKnownSubcommandsAreRoutedNotRejected(t *testing.T) {
 		{"apply"},
 		{"status"},
 		{"logs"},
-		{"image"},
 	} {
 		err := dispatch(args)
 		if err != nil && strings.Contains(err.Error(), "subcomando desconhecido") {

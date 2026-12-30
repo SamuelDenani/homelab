@@ -12,14 +12,13 @@ import (
 	"strings"
 
 	"homelab/internal/apply"
-	"homelab/internal/image"
 	"homelab/internal/paths"
 )
 
 func newApplier(dev bool) *apply.Applier {
-	// Marco 2: o portal existe, entao o forward_auth passa a ser emitido. No
-	// Marco 1 isto era false porque apontar para um servico inexistente daria
-	// 502 em toda rota.
+	// forward_auth stays on although this repo ships nothing that answers it:
+	// an auth=session route then fails with 502 instead of being served with
+	// no login at all.
 	return apply.New(composeFiles(dev), dev, true, apply.ExecRunner{})
 }
 
@@ -125,46 +124,4 @@ func runLogs(args []string) error {
 	}
 	_, err = io.Copy(os.Stdout, resp.Body)
 	return err
-}
-
-// parseImageFlags reads --as/--sha256 in any order, out of the tokens that
-// follow the source argument. Anything else — including a flag missing its
-// value — is a named error instead of being silently ignored, which is what
-// the previous loop (bounded to len(args)-1 precisely to avoid indexing past
-// the end) did with a trailing, unrecognized, or value-less token.
-func parseImageFlags(args []string) (ref, sum string, err error) {
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--as":
-			if i+1 >= len(args) {
-				return "", "", fmt.Errorf("--as precisa de um valor")
-			}
-			ref = args[i+1]
-			i++
-		case "--sha256":
-			if i+1 >= len(args) {
-				return "", "", fmt.Errorf("--sha256 precisa de um valor")
-			}
-			sum = args[i+1]
-			i++
-		default:
-			return "", "", fmt.Errorf("flag desconhecida %q em `homelab image import`", args[i])
-		}
-	}
-	return ref, sum, nil
-}
-
-func runImage(args []string) error {
-	if len(args) < 2 || args[0] != "import" {
-		return fmt.Errorf("uso: homelab image import <url|file> --as <ref> [--sha256 <digest>]")
-	}
-	src, err := image.ParseSource(args[1])
-	if err != nil {
-		return err
-	}
-	ref, sum, err := parseImageFlags(args[2:])
-	if err != nil {
-		return err
-	}
-	return image.Import(context.Background(), src, ref, sum)
 }

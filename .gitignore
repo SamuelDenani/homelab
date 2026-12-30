@@ -1,23 +1,16 @@
-# segredos — nunca versionar
+# secrets - never commit
 secrets.yml
 secrets.*.yml
-# ...mas o exemplo versionavel precisa entrar: o runbook do deploy/README.md
-# manda copia-lo, e sem ele um checkout limpo nao instala.
-!*.example.yml
 .env
 .env.*
 !.env.example
 
-# artefatos de build
+# build output
 /bin/
 /dist/
-*.tar
-*.oci.tar
 
-# estado de runtime
+# runtime state
 /run/
 
-# copia solta do binario, criada ao instalar na VM
+# stray copy of the binary at the repo root
 /homelab
-/portal
-/relatorios

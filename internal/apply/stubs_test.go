@@ -9,47 +9,24 @@ import (
 
 func stubIdentity(string) (*config.Identity, error) {
 	return &config.Identity{
-		Domain:   "denanis.lan",
-		LANCIDRs: []string{"192.168.0.0/16"},
-		Roles:    map[string]config.Role{"casa": {}},
-		Users:    map[string]config.User{"samuel": {Roles: []string{"casa"}}},
+		Domain:   "example.test",
+		LANCIDRs: []string{"192.0.2.0/24"},
+		Roles:    map[string]config.Role{"staff": {}},
+		Users:    map[string]config.User{"alice": {Roles: []string{"staff"}}},
 	}, nil
-}
-
-func stubSecrets(string) (config.Secrets, error) {
-	return config.Secrets{"relatorios_token": "abc"}, nil
 }
 
 func stubResolveValid(context.Context, []string) (*compose.Config, error) {
 	return &compose.Config{
-		Secrets: []string{"relatorios_token"},
 		Services: map[string]compose.Service{
 			"caddy": {Name: "caddy", Networks: []string{"netA"}},
-			"relatorios-semanais": {
-				Name: "relatorios-semanais", Networks: []string{"netA"},
-				Secrets: []string{"relatorios_token"},
+			"sample-app": {
+				Name: "sample-app", Networks: []string{"netA"},
 				Labels: map[string]string{
-					"homelab.exposure": "private", "homelab.roles": "casa",
-					"homelab.port": "8080", "homelab.title": "Relatorios",
+					"homelab.exposure": "private", "homelab.roles": "staff",
+					"homelab.port": "8080", "homelab.title": "Sample App",
 				},
 			},
-		},
-	}, nil
-}
-
-// stubIdentityWithUnresolvablePassword is used only by
-// TestApplyFailsWhenThePortalViewCannotBeBuilt: unlike stubIdentity, this
-// user's password is a !secret reference, and the name it references
-// ("senha_samuel") is deliberately absent from stubSecrets, so
-// portalview.Build fails to resolve it. A separate stub, not a change to
-// stubIdentity, so no existing test's meaning moves.
-func stubIdentityWithUnresolvablePassword(string) (*config.Identity, error) {
-	return &config.Identity{
-		Domain:   "denanis.lan",
-		LANCIDRs: []string{"192.168.0.0/16"},
-		Roles:    map[string]config.Role{"casa": {}},
-		Users: map[string]config.User{
-			"samuel": {Password: config.SecretRef{Name: "senha_samuel"}, Roles: []string{"casa"}},
 		},
 	}, nil
 }
@@ -57,8 +34,8 @@ func stubIdentityWithUnresolvablePassword(string) (*config.Identity, error) {
 func stubResolveInvalid(context.Context, []string) (*compose.Config, error) {
 	return &compose.Config{Services: map[string]compose.Service{
 		"caddy": {Name: "caddy", Networks: []string{"netA"}},
-		"quebrado": {
-			Name: "quebrado", Networks: []string{"netA"},
+		"broken": {
+			Name: "broken", Networks: []string{"netA"},
 			Labels: map[string]string{"homelab.exposure": "private"},
 		},
 	}}, nil

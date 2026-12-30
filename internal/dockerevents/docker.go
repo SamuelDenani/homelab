@@ -16,7 +16,7 @@ import (
 // caddy validate, regctl); a typed SDK client would be the only exception.
 // The github.com/docker/docker/client module also does not resolve cleanly
 // as a dependency, and a typed client would cost roughly 15 transitive
-// modules on a static binary built for a 1GB Pi.
+// modules to a static binary.
 type CLIRestarter struct{}
 
 func (CLIRestarter) Restart(ctx context.Context, containerID string) error {

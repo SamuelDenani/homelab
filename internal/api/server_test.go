@@ -19,16 +19,16 @@ type fakeState struct {
 }
 
 func (f *fakeState) Services() ([]compose.Managed, error) {
-	return []compose.Managed{{Name: "relatorios", Title: "Relatorios", Port: 8080}}, nil
+	return []compose.Managed{{Name: "sample", Title: "Sample", Port: 8080}}, nil
 }
 func (f *fakeState) Status(name string) (Status, error) {
-	if name != "relatorios" {
+	if name != "sample" {
 		return Status{}, ErrNotFound
 	}
 	return Status{Name: name, State: "running", Health: "healthy"}, nil
 }
 func (f *fakeState) Logs(_ context.Context, name string, _ int, _ bool) (io.ReadCloser, error) {
-	if name != "relatorios" {
+	if name != "sample" {
 		return nil, ErrNotFound
 	}
 	return io.NopCloser(strings.NewReader("linha um\nlinha dois\n")), nil
@@ -58,7 +58,7 @@ func TestListServices(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 1 || got[0].Name != "relatorios" {
+	if len(got) != 1 || got[0].Name != "sample" {
 		t.Errorf("corpo = %s", rec.Body)
 	}
 }
@@ -72,7 +72,7 @@ func TestStatusUnknownServiceIs404(t *testing.T) {
 
 func TestLogsStream(t *testing.T) {
 	h, _ := srv()
-	rec := do(t, h, http.MethodGet, "/services/relatorios/logs?tail=10")
+	rec := do(t, h, http.MethodGet, "/services/sample/logs?tail=10")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("codigo = %d", rec.Code)
 	}
@@ -83,32 +83,32 @@ func TestLogsStream(t *testing.T) {
 
 func TestRestartAndRedeploy(t *testing.T) {
 	h, f := srv()
-	if rec := do(t, h, http.MethodPost, "/services/relatorios/restart"); rec.Code != http.StatusNoContent {
+	if rec := do(t, h, http.MethodPost, "/services/sample/restart"); rec.Code != http.StatusNoContent {
 		t.Fatalf("restart: codigo = %d", rec.Code)
 	}
-	if f.restarted != "relatorios" {
+	if f.restarted != "sample" {
 		t.Errorf("restarted = %q", f.restarted)
 	}
-	if rec := do(t, h, http.MethodPost, "/services/relatorios/redeploy"); rec.Code != http.StatusNoContent {
+	if rec := do(t, h, http.MethodPost, "/services/sample/redeploy"); rec.Code != http.StatusNoContent {
 		t.Fatalf("redeploy: codigo = %d", rec.Code)
 	}
-	if f.redeployed != "relatorios" {
+	if f.redeployed != "sample" {
 		t.Errorf("redeployed = %q", f.redeployed)
 	}
 }
 
 func TestWriteRoutesRejectGET(t *testing.T) {
 	h, _ := srv()
-	if rec := do(t, h, http.MethodGet, "/services/relatorios/restart"); rec.Code != http.StatusMethodNotAllowed {
+	if rec := do(t, h, http.MethodGet, "/services/sample/restart"); rec.Code != http.StatusMethodNotAllowed {
 		t.Errorf("codigo = %d, quer 405", rec.Code)
 	}
 }
 
 func TestThereIsNoExecRoute(t *testing.T) {
-	// A superficie precisa continuar minima: mesmo um portal comprometido por
+	// A superficie precisa continuar minima: mesmo um cliente comprometido por
 	// inteiro nao pode virar execucao remota de codigo no host.
 	h, _ := srv()
-	for _, p := range []string{"/services/relatorios/exec", "/exec", "/containers"} {
+	for _, p := range []string{"/services/sample/exec", "/exec", "/containers"} {
 		if rec := do(t, h, http.MethodPost, p); rec.Code != http.StatusNotFound {
 			t.Errorf("%s devolveu %d, quer 404", p, rec.Code)
 		}

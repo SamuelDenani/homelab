@@ -19,7 +19,7 @@ import (
 
 func TestStatusSuccess(t *testing.T) {
 	h, _ := srv()
-	rec := do(t, h, http.MethodGet, "/services/relatorios/status")
+	rec := do(t, h, http.MethodGet, "/services/sample/status")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("codigo = %d", rec.Code)
 	}
@@ -27,7 +27,7 @@ func TestStatusSuccess(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	want := Status{Name: "relatorios", State: "running", Health: "healthy"}
+	want := Status{Name: "sample", State: "running", Health: "healthy"}
 	if got != want {
 		t.Errorf("status = %+v, quer %+v", got, want)
 	}
@@ -42,7 +42,7 @@ func TestLogsUnknownServiceIs404(t *testing.T) {
 
 func TestRedeployRouteRejectsGET(t *testing.T) {
 	h, _ := srv()
-	rec := do(t, h, http.MethodGet, "/services/relatorios/redeploy")
+	rec := do(t, h, http.MethodGet, "/services/sample/redeploy")
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Errorf("codigo = %d, quer 405", rec.Code)
 	}

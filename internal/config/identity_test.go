@@ -19,17 +19,17 @@ func writeTemp(t *testing.T, name, content string) string {
 const validIdentity = `
 version: 1
 homelab:
-  domain: denanis.lan
-  registry: registry.denanis.lan
+  domain: example.test
+  registry: registry.example.test
   lan_cidrs: [192.168.0.0/16, 10.0.0.0/8]
   auto_apply: true
 roles:
   admin:
     superuser: true
-  casa: {}
+  staff: {}
 users:
-  samuel:
-    password: !secret samuel_password
+  alice:
+    password: !secret alice_password
     roles: [admin]
     session_epoch: 1
 `
@@ -39,7 +39,7 @@ func TestLoadIdentityParsesEverything(t *testing.T) {
 	if err != nil {
 		t.Fatalf("erro inesperado: %v", err)
 	}
-	if id.Domain != "denanis.lan" {
+	if id.Domain != "example.test" {
 		t.Errorf("Domain = %q", id.Domain)
 	}
 	if len(id.LANCIDRs) != 2 {
@@ -51,11 +51,11 @@ func TestLoadIdentityParsesEverything(t *testing.T) {
 	if !id.Roles["admin"].Superuser {
 		t.Error("admin deveria ser superuser")
 	}
-	if su := id.Roles["casa"].Superuser; su {
-		t.Error("casa nao deveria ser superuser")
+	if su := id.Roles["staff"].Superuser; su {
+		t.Error("staff nao deveria ser superuser")
 	}
-	u := id.Users["samuel"]
-	if !u.Password.IsSecret() || u.Password.Name != "samuel_password" {
+	u := id.Users["alice"]
+	if !u.Password.IsSecret() || u.Password.Name != "alice_password" {
 		t.Errorf("Password = %+v, quer referencia !secret", u.Password)
 	}
 	if u.SessionEpoch != 1 {
@@ -80,7 +80,7 @@ func TestLoadIdentityRejects(t *testing.T) {
 	}{
 		{
 			"dominio vazio",
-			strings.Replace(validIdentity, "domain: denanis.lan", `domain: ""`, 1),
+			strings.Replace(validIdentity, "domain: example.test", `domain: ""`, 1),
 			"domain",
 		},
 		{
@@ -90,17 +90,17 @@ func TestLoadIdentityRejects(t *testing.T) {
 		},
 		{
 			"dominio com espaco vira dois enderecos de site no Caddyfile",
-			strings.Replace(validIdentity, "domain: denanis.lan", "domain: denanis lan", 1),
+			strings.Replace(validIdentity, "domain: example.test", "domain: example test", 1),
 			"homelab.domain",
 		},
 		{
 			"dominio com rotulo vazio",
-			strings.Replace(validIdentity, "domain: denanis.lan", "domain: denanis..lan", 1),
+			strings.Replace(validIdentity, "domain: example.test", "domain: example..test", 1),
 			"homelab.domain",
 		},
 		{
 			"dominio com virgula vira mais de um endereco de site no Caddyfile",
-			strings.Replace(validIdentity, "domain: denanis.lan", "domain: denanis.lan,evil.com", 1),
+			strings.Replace(validIdentity, "domain: example.test", "domain: example.test,evil.com", 1),
 			"homelab.domain",
 		},
 		{
@@ -110,7 +110,7 @@ func TestLoadIdentityRejects(t *testing.T) {
 		},
 		{
 			"senha em texto puro nao e !secret",
-			strings.Replace(validIdentity, "!secret samuel_password", "hunter2", 1),
+			strings.Replace(validIdentity, "!secret alice_password", "hunter2", 1),
 			"!secret",
 		},
 	}

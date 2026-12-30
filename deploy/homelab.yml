@@ -1,54 +1,20 @@
+# Example only. Replace the values before using it.
 version: 1
 
 homelab:
-  domain: denanis.lan
-  registry: registry.denanis.lan
-  # ::1/128 e so para sondas locais (ex.: alguma ferramenta que resolve
-  # "localhost" para o loopback IPv6 em vez de 127.0.0.1). Nao e uma allowlist
-  # de IPv6 de verdade: nao existe CIDR de LAN IPv6 aqui de proposito, porque
-  # um endereco global IPv6 vem de prefixo delegado pelo provedor, que muda, e
-  # manter isso atualizado a mao nao e viavel. A consequencia deliberada e que
-  # todo cliente IPv6 fora do loopback toma 403 -- ver a nota em
-  # deploy/dnsmasq-homelab.conf sobre por que isso e seguro hoje (nenhum AAAA
-  # e publicado) e o que quebra se alguem mudar isso sem estender esta lista.
-  # 172.16.0.0/12 e a faixa das bridges do Docker, e esta aqui por medicao, nao
-  # por precaucao. O Docker reescreve o IP de origem de toda requisicao que vem
-  # do PROPRIO host para uma porta publicada: o Caddy ve 172.18.0.1, o gateway
-  # da bridge, e nao 127.0.0.1. Sem esta faixa, qualquer coisa rodando no Pi que
-  # fale com um servico pelo proxy — healthcheck, script local, o homelabctl —
-  # toma 403.
-  #
-  # Cliente remoto de verdade NAO e afetado: o DNAT do Docker preserva o IP de
-  # origem para quem vem de fora, entao a allowlist continua barrando quem esta
-  # fora da LAN. O que esta faixa admite e trafego que ja atravessou a pilha de
-  # rede do host — do proprio Pi ou de um container —, nao um atacante remoto.
-  #
-  # Ver R11 no spec. Para a postura mais estrita, remova esta faixa e aceite que
-  # nada rodando no proprio Pi alcanca servico pelo proxy.
+  domain: home.example.test
+  # 172.16.0.0/12 covers the Docker bridges: a request from the host itself to
+  # a published port reaches Caddy with the bridge gateway as its source.
   lan_cidrs: [172.16.0.0/12, 192.168.0.0/16, 10.0.0.0/8, 127.0.0.0/8, "::1/128"]
   auto_apply: true
 
 roles:
   admin:
     superuser: true
-  # Usada pelo piloto (relatorios, deploy/compose.yml): homelab.roles: casa.
-  # Nao carrega superuser, entao um usuario com so esta role nao alcanca nada
-  # que exija admin (zot, eco de dev) -- e exatamente essa diferenca que
-  # test/e2e_test.sh usa para provar que a barreira de role de fato restringe
-  # o piloto a quem tem casa, sem depender de status code sozinho.
-  casa: {}
-  # Sem finalidade de produto nenhuma: existe so para o e2e ter uma
-  # identidade AUTENTICADA (login valido, cookie de sessao valido) mas SEM a
-  # role que o piloto exige. fulano (abaixo, roles: [casa]) prova o lado
-  # POSITIVO da barreira; sem uma segunda role nao-superuser, nao haveria
-  # como logar um usuario de verdade que ainda assim tome 403 no piloto --
-  # samuel e superuser e alcancaria de qualquer forma (ver authz.Decide,
-  # internal/authz/authz.go), entao ele nao serve para esse teste. Ver
-  # test/e2e_test.sh e o relatorio da Task 14.
-  visita: {}
 
 users:
-  samuel:
-    password: !secret samuel_password
+  alice:
+    # The parser still requires a !secret reference here. Nothing resolves it.
+    password: !secret alice_password
     roles: [admin]
     session_epoch: 1

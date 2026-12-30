@@ -127,7 +127,7 @@ func TestListenServesOverTheSocket(t *testing.T) {
 		t.Errorf("codigo = %d", resp.StatusCode)
 	}
 	body, _ := io.ReadAll(resp.Body)
-	if !strings.Contains(string(body), "relatorios") {
+	if !strings.Contains(string(body), "sample") {
 		t.Errorf("corpo = %s", body)
 	}
 

@@ -79,7 +79,7 @@ func (b *blockingState) Status(name string) (Status, error) {
 //     ceder o processador delibertadamente centenas de milhares de vezes e
 //     mais do que suficiente para uma delas rodar e ser flagrada -
 //     confirmado empiricamente rodando este teste repetidas vezes contra
-//     mutacoes de verdade (ver task-12-report.md).
+//     mutacoes de verdade.
 //  3. So entao libera todo mundo e confere o pico final, que nao pode ter
 //     mudado desde a fase 2 numa implementacao correta.
 func TestStatusConcurrencyIsBoundedByCap(t *testing.T) {
@@ -99,7 +99,7 @@ func TestStatusConcurrencyIsBoundedByCap(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/services/relatorios/status", nil))
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/services/sample/status", nil))
 			codigos <- rec.Code
 		}()
 	}

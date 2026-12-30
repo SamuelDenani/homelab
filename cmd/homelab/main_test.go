@@ -7,7 +7,7 @@ import (
 
 func TestUsageListsEverySubcommand(t *testing.T) {
 	got := usage()
-	for _, want := range []string{"daemon", "validate", "apply", "status", "logs", "image import"} {
+	for _, want := range []string{"daemon", "validate", "apply", "status", "logs"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("usage nao menciona %q:\n%s", want, got)
 		}

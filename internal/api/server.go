@@ -1,8 +1,7 @@
 // Package api exposes homelabd over a unix socket. The surface is deliberately
 // tiny: reads, plus restart and redeploy. No exec, no container creation from
-// user input, no arbitrary Docker access — a fully compromised portal (the
-// future, network-facing client of this socket) can cause unavailability, not
-// remote code execution on the host.
+// user input, no arbitrary Docker access — a fully compromised client of this
+// socket can cause unavailability, not remote code execution on the host.
 package api
 
 import (
@@ -40,58 +39,22 @@ type State interface {
 }
 
 // maxConcurrentDockerShellouts bounds how many goroutines may be inside
-// state.Status at once — which, on the real State (dockerState in
-// cmd/homelab/state.go), is exactly how many `docker ps`/`docker inspect`
-// child processes homelabd will have resident at once. This applies across
-// every client of this socket, not just the portal — the portal is only
-// the client that happened to reproduce the problem.
+// state.Status at once, which on the real State (dockerState in
+// cmd/homelab/state.go) is how many `docker ps`/`docker inspect` child
+// processes homelabd has resident at once. The limit applies across every
+// client of this socket. Those subprocesses are not free: under a tight
+// memory limit, a handful of concurrent status requests was enough to get the
+// daemon OOM-killed.
 //
-// homelabd runs under deploy/homelabd.service's MemoryMax=64M
-// (67,108,864 bytes). Measured on the reproduction VM, idle, `systemctl
-// show homelabd -p MemoryPeak` already reads 34,881,536 — leaving roughly
-// 30.7MB of headroom before the cgroup's hard ceiling for homelabd's own Go
-// heap PLUS every docker CLI child process combined. Firing five concurrent
-// GET /services/<name>/status requests at this exact handler (three times
-// over, on the same VM) drove MemoryPeak to exactly 67,108,864 and got the
-// unit OOM-killed by systemd — proof that these short-lived subprocesses
-// are not free, and that the daemon cannot assume a well-behaved caller.
-//
-// This is deliberately a SEPARATE number from maxConcurrentStatusFetches in
-// internal/portal/diag.go, not the same constant reused: the portal's cap
-// is about being a good citizen; this one is the real ceiling, because
-// anything with access to this unix socket can fan out, and homelabd is the
-// only party that owns the 64M cgroup budget being spent. 2 is deliberately
-// tighter than the portal's 3: with headroom this thin, and each docker CLI
-// invocation itself plausibly costing "tens of megabytes" (not confirmed
-// against a real per-process measurement on this hardware — see
-// task-12-report.md for exactly what to measure on the VM to pin this
-// down), even 2 resident subprocesses at once is a considered risk, not a
-// comfortable number, and MemoryMax itself may need to move rather than
-// this cap alone carrying the whole fix.
-//
-// Update: it did. Real VM measurement after this cap shipped showed 64M was
-// too tight independent of concurrency — even a SERIALIZED round of five
-// status calls (no overlap at all) peaked at 87% of the old ceiling.
-// deploy/homelabd.service now sets MemoryMax=128M (see that file's comment,
-// and task-12-report.md under "Teto de memoria do homelabd", for the
-// numbers). This constant did not change and does not need to: it bounds
-// concurrent docker CLI subprocesses, which is orthogonal to how much
-// headroom the cgroup gives each one — 2 was chosen as a conservative,
-// defense-in-depth number given "no client, however rude, gets to fan out
-// unboundedly," not as a value derived from fitting exactly under 64M.
-//
-// Scope: this only guards GET /services/{name}/status, the route the
-// incident above actually exercised and the one a page like /diag fans out
-// across every service. /logs is deliberately excluded from this same
-// semaphore — it is long-lived (follow=1 keeps `docker logs -f` running for
-// as long as a client keeps reading), and holding one of only 2 shared
-// slots for an indefinite tail would starve every other status check on the
-// box for no bounded amount of time. restart/redeploy are single,
-// operator-triggered actions that no current client fans out.
+// Scope: this only guards GET /services/{name}/status. /logs is deliberately
+// excluded: it is long-lived (follow keeps `docker logs -f` running for as
+// long as a client keeps reading), and holding one of only 2 slots for an
+// indefinite tail would starve every status check. restart and redeploy are
+// single, operator-triggered actions.
 const maxConcurrentDockerShellouts = 2
 
 // NewServer builds the full API surface. Every route is listed here, in one
-// place, on purpose: that makes "what can a portal do to this host" a
+// place, on purpose: that makes "what can a client do to this host" a
 // one-screen answer. Do not add a route that runs arbitrary commands, spawns
 // a shell in a container, or otherwise turns this into a general Docker
 // proxy — that is precisely the surface this package exists to deny.
@@ -246,21 +209,16 @@ func writeErr(w http.ResponseWriter, err error) {
 // stale socket file left behind by a previous run (otherwise net.Listen
 // fails with "address already in use" on every restart). Mode is 0660: the
 // owner (homelabd, running as root for the Docker socket) and its group can
-// use it, nobody else can — the portal process is expected to run as a
-// member of that group, never as root itself.
+// use it, nobody else can — a client process is expected to run as a member
+// of that group, never as root itself.
 //
 // It creates socketPath's parent directory first (0750, matching
 // RuntimeDirectoryMode in homelabd.service), the same defensive MkdirAll
-// lockApply (internal/apply/apply.go) and Materialize
-// (internal/config/secrets.go) already do for their own paths under RunDir,
-// and for the same two reasons: RuntimeDirectory only exists once systemd
-// has started homelabd, so a manual `homelab daemon` during bootstrap needs
-// to be able to create it; and paths.SocketDir is its own subdirectory of
-// RunDir (see that constant's comment) precisely so the portal container can
-// bind-mount the DIRECTORY instead of the socket file — unlinking and
-// recreating the socket here, as this function does on every start, would
-// otherwise pin a dead inode into any container that mounted the file
-// directly.
+// lockApply (internal/apply/apply.go) does: RuntimeDirectory only exists once
+// systemd has started homelabd, so a manual `homelab daemon` needs to be able
+// to create it. paths.SocketDir is its own subdirectory of RunDir so that a
+// client container can bind-mount the directory instead of the socket file,
+// which is unlinked and recreated here on every start.
 //
 // Listen does not serve: the caller owns the *http.Server (Handler: h,
 // Serve(l)) and its shutdown sequence. An earlier version of this function

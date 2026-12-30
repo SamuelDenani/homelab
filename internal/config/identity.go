@@ -1,5 +1,5 @@
-// Package config parses and validates the two files homelabd owns:
-// homelab.yml (identity) and secrets.yml. Nothing else in the system reads them.
+// Package config parses and validates homelab.yml, the identity file
+// homelabd owns.
 package config
 
 import (
@@ -13,7 +13,7 @@ import (
 )
 
 // SecretRef is a YAML value that is either a literal string or a `!secret name`
-// reference resolved against secrets.yml.
+// reference. The reference is only validated; nothing resolves it.
 type SecretRef struct {
 	Name    string // set when the value carried the !secret tag
 	Literal string // set when the value was a plain string

@@ -79,7 +79,7 @@ func runDaemon(dev bool) error {
 		case ev := <-fsw.Events:
 			base := filepath.Base(ev.Name)
 			if base != "compose.yml" && base != "compose.dev.yml" &&
-				base != "homelab.yml" && base != "secrets.yml" {
+				base != "homelab.yml" {
 				continue
 			}
 			if timer != nil {

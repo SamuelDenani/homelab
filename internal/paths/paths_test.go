@@ -13,12 +13,8 @@ func TestPathsAreAbsoluteAndUnderTheirRoots(t *testing.T) {
 		{"ComposeFile", ComposeFile, EtcDir},
 		{"ComposeDevFile", ComposeDevFile, EtcDir},
 		{"IdentityFile", IdentityFile, EtcDir},
-		{"SecretsFile", SecretsFile, EtcDir},
 		{"CaddyFile", CaddyFile, EtcDir},
-		{"SecretsDir", SecretsDir, RunDir},
-		{"PortalView", PortalView, RunDir},
 		{"Socket", Socket, RunDir},
-		{"SessionKeyFile", SessionKeyFile, DockerSecretsDir},
 	}
 	for _, c := range cases {
 		if !filepath.IsAbs(c.got) {
