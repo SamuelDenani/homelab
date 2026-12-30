@@ -239,7 +239,7 @@ func TestCommitThatTheMachineDoesNotSurvive(t *testing.T) {
 		a.close()
 	}
 	interrupt()
-	if on, _ := w.d.Following(); !on[0].Halfway {
+	if halfway, _ := w.d.Interrupted(); len(halfway) != 1 {
 		t.Error("nobody knows that it is halfway")
 	}
 	w.must(w.d.Recover(context.Background(), w.key, w.appsFile))

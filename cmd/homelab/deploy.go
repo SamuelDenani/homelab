@@ -8,11 +8,12 @@ import (
 	"strings"
 	"syscall"
 
+	"homelab/internal/api"
 	"homelab/internal/deploy"
-	"homelab/internal/paths"
 )
 
-// parseListed reads the arguments of a command on one app of the list.
+// parseListed reads the arguments of a command on one app of the list. The list
+// is empty when nobody named one.
 func parseListed(command string, args []string) (app, list string, err error) {
 	wrong := errors.New("uso: homelab " + command + " <app> [--apps <arquivo>]")
 	for i := 0; i < len(args); i++ {
@@ -31,9 +32,6 @@ func parseListed(command string, args []string) (app, list string, err error) {
 	if app == "" {
 		return "", "", wrong
 	}
-	if list == "" {
-		list = paths.AppsFile()
-	}
 	return app, list, nil
 }
 
@@ -42,7 +40,9 @@ func runDeploy(args []string) error {
 	if err != nil {
 		return err
 	}
-	return withDeployer(func(ctx context.Context, d *deploy.Deployer) error { return d.Deploy(ctx, app, list) })
+	return onApp("deploy", app, list, api.Ask{}, func(ctx context.Context, d *deploy.Deployer, list string) error {
+		return d.Deploy(ctx, app, list)
+	})
 }
 
 func runRollback(args []string) error {
@@ -50,14 +50,18 @@ func runRollback(args []string) error {
 	if err != nil {
 		return err
 	}
-	return withDeployer(func(ctx context.Context, d *deploy.Deployer) error { return d.Rollback(ctx, app, list) })
+	return onApp("rollback", app, list, api.Ask{}, func(ctx context.Context, d *deploy.Deployer, list string) error {
+		return d.Rollback(ctx, app, list)
+	})
 }
 
 func runResume(args []string) error {
 	if len(args) != 1 || strings.HasPrefix(args[0], "--") {
 		return errors.New("uso: homelab resume <app>")
 	}
-	return withDeployer(func(_ context.Context, d *deploy.Deployer) error { return d.Resume(args[0]) })
+	return onApp("resume", args[0], "", api.Ask{}, func(_ context.Context, d *deploy.Deployer, _ string) error {
+		return d.Resume(args[0])
+	})
 }
 
 func runSnapshots(args []string) error {
@@ -72,7 +76,9 @@ func runRestore(args []string) error {
 	if err != nil {
 		return err
 	}
-	return withDeployer(func(ctx context.Context, d *deploy.Deployer) error { return d.Restore(ctx, app, list, snapshot, yes) })
+	return onApp("restore", app, list, api.Ask{Snapshot: snapshot, Yes: yes}, func(ctx context.Context, d *deploy.Deployer, list string) error {
+		return d.Restore(ctx, app, list, snapshot, yes)
+	})
 }
 
 func parseRestore(args []string) (app, snapshot, list string, yes bool, err error) {
@@ -93,9 +99,6 @@ func parseRestore(args []string) (app, snapshot, list string, yes bool, err erro
 	}
 	if len(names) != 2 || strings.HasPrefix(list, "--") {
 		return "", "", "", false, wrong
-	}
-	if list == "" {
-		list = paths.AppsFile()
 	}
 	return names[0], names[1], list, yes, nil
 }

@@ -42,6 +42,9 @@ func Main() {
 	if err != nil {
 		panic(err)
 	}
+	if a, ok := answer.Commands[strings.Join(os.Args[1:min(3, len(os.Args))], " ")]; ok {
+		answer = a
+	}
 	if answer.Routes != nil {
 		answer = route(answer.Routes)
 	}
@@ -82,6 +85,9 @@ type Answer struct {
 	// Routes, for gh, has an answer for each address, with its query or
 	// without it. What is not in it is not found.
 	Routes map[string]Answer
+	// Commands has another answer for some of the first two words, like
+	// "project list".
+	Commands map[string]Answer
 }
 
 type Secret struct {

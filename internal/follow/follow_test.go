@@ -179,6 +179,7 @@ func TestOddAnswersOfGitHub(t *testing.T) {
 // machine stands in for the deploy.
 type machine struct {
 	apps     []deploy.Followed
+	halfway  []string
 	result   func(key, commit string) error
 	deployed []string
 	notes    []string
@@ -188,8 +189,12 @@ type machine struct {
 }
 
 func (m *machine) Following() ([]deploy.Followed, error) { return slices.Clone(m.apps), nil }
-func (m *machine) Recover(context.Context, string, string) error {
+func (m *machine) Interrupted() ([]string, error)        { return slices.Clone(m.halfway), nil }
+func (m *machine) Recover(_ context.Context, key, _ string) error {
 	m.recovers++
+	if m.recover == nil {
+		m.halfway = slices.DeleteFunc(m.halfway, func(k string) bool { return k == key })
+	}
 	return m.recover
 }
 func (m *machine) DeployCommit(_ context.Context, key, _, commit string) error {
@@ -405,13 +410,32 @@ func TestAppsThatStayAsTheyAre(t *testing.T) {
 }
 
 func TestInterruptedSwapIsFinishedEvenWithGitHubOut(t *testing.T) {
-	app := demoAt("a")
-	app.Halfway = true
-	r := newRound(t, demo, app)
+	r := newRound(t, demo, demoAt("a"))
+	r.m.halfway = []string{"demo"}
 	r.down()
 	r.after(0)
 	if r.m.recovers != 1 {
 		t.Errorf("recovered %d times", r.m.recovers)
+	}
+}
+
+// An app that nobody follows would stay down until somebody ran a command.
+func TestInterruptedSwapOfAnAppThatIsNotFollowed(t *testing.T) {
+	r := newRound(t, demo)
+	r.main["someone/demo"], r.checks[commit("b")] = commit("b"), green
+	r.open()
+	r.m.halfway, r.m.recover = []string{"demo", "gone"}, errors.New("bws is out")
+	r.after(0)
+	r.after(1) // too soon
+	r.m.recover = nil
+	r.after(2)
+	r.after(2)
+	r.went("a new version of what is not followed")
+	if r.m.recovers != 2 || !slices.Equal(r.m.halfway, []string{"gone"}) {
+		t.Errorf("tried %d times, left %q", r.m.recovers, r.m.halfway)
+	}
+	if n := strings.Count(r.log.String(), "nao esta na lista"); n != 1 {
+		t.Errorf("said %d times that an app left the list", n)
 	}
 }
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Rehearses install.sh, `homelab self-update` and --remove with the real systemd, Docker and git, and an app that is up.
+# Rehearses install.sh, the commands that go through the service, `homelab self-update` and --remove with the real systemd, Docker and git, and an app that is up.
 # GitHub and Bitwarden are stand-ins, and every secret has the same mark, so that a leak is easy to find.
 #
 # Usage: scripts/check-install.sh --throwaway
@@ -38,7 +38,7 @@ clean_up() {
   if [ -e "$UNIT" ]; then sudo systemctl disable --now homelabd.service >/dev/null 2>&1 || true; fi
   sudo rm -f "${UNIT:?}" "${SHORTCUT:?}"
   sudo systemctl daemon-reload || true
-  docker compose -p demo down --volumes --remove-orphans --timeout 0 >/dev/null 2>&1 || true
+  for app in demo fresh; do docker compose -p "$app" down --volumes --remove-orphans --timeout 0 >/dev/null 2>&1 || true; done
 }
 trap clean_up EXIT
 
@@ -75,7 +75,10 @@ GH
 cat >"$fakes/bws" <<BWS
 #!/usr/bin/env bash
 [ "\$BWS_ACCESS_TOKEN" = $MARK-token ] || { echo 'wrong token' >&2; exit 1; }
-echo '[{"key":"DEMO","value":"$MARK-secret"}]'
+case "\$1" in
+project) echo '[{"id":"00000000-0000-0000-0000-000000000002","name":"One place"}]' ;;
+secret) echo '[{"key":"DEMO","value":"$MARK-secret"},{"key":"FRESH__DEMO","value":"$MARK-secret"}]' ;;
+esac
 BWS
 chmod +x "$fakes"/*
 
@@ -102,34 +105,39 @@ B=$(push homelab)
 new_repo someone/list
 cat >"$work/list/apps.yml" <<'APPS'
 domain: example.test
-secrets_projects: { core: { id: 00000000-0000-0000-0000-000000000001 } }
+secrets_projects:
+  core: { id: 00000000-0000-0000-0000-000000000001 }
+  shared: { name: One place, prefixed: true }
 apps:
   demo: { repo: someone/demo, secrets_project: core }
+  fresh: { repo: someone/fresh, secrets_project: shared }
 APPS
 push list >/dev/null
 
 new_repo someone/demo
-# demo <version> <seconds until it is healthy>
-demo() {
-  printf 'FROM alpine:3.22\nRUN echo %s > /version\n' "$1" >"$work/demo/Dockerfile"
-  cat >"$work/demo/compose.yaml" <<COMPOSE
-name: demo
+new_repo someone/fresh
+# merge <app> <version> <seconds until it is healthy>
+merge() {
+  printf 'FROM alpine:3.22\nRUN echo %s > /version\n' "$2" >"$work/$1/Dockerfile"
+  cat >"$work/$1/compose.yaml" <<COMPOSE
+name: $1
 x-homelab: { version: 1, title: Demo, secrets: [DEMO] }
 services:
   app:
     build: .
     init: true
-    command: [sh, -c, "sleep $2; touch /tmp/ready; sleep 100000"]
+    command: [sh, -c, "sleep $3; touch /tmp/ready; sleep 100000"]
     environment: [DEMO]
     stop_grace_period: 0s
     healthcheck: { test: [CMD, test, -f, /tmp/ready], interval: 1s, retries: 1000 }
 COMPOSE
-  push demo
+  push "$1"
 }
+demo() { merge demo "$@"; }
 demo v1 0 >/dev/null
 
-container() { docker ps --quiet --no-trunc --filter label=com.docker.compose.project=demo; }
-up() { docker exec "$(container)" cat /version 2>/dev/null || true; }
+container() { docker ps --quiet --no-trunc --filter "label=com.docker.compose.project=${1:-demo}"; }
+up() { docker exec "$(container "${1:-demo}")" cat /version 2>/dev/null || true; }
 wait_for() {
   local what=$1
   shift
@@ -139,7 +147,7 @@ wait_for() {
   done
   bad "esperei 2 minutos: $what"
 }
-is_up() { [ "$(up)" = "$1" ]; }
+is_up() { [ "$(up "${2:-demo}")" = "$1" ]; }
 pid() { systemctl show --property=MainPID --value homelabd.service; }
 runs() { has "o servico: $1, e leu a credencial do Bitwarden" "$(homelab version)"; }
 install() { "$work/clone/install.sh" --root "$root" --credential "$credential" --list someone/list --list-path apps.yml >"$work/out" 2>&1; }
@@ -207,6 +215,54 @@ install || bad 'instalar de novo falhou'
 [ "$(pid)" = "$first" ] || bad 'instalar de novo reiniciou o servico a toa'
 without_root "$work/clone/install.sh" --root "$root" --credential "$credential" --list someone/list --list-path apps.yml || bad 'instalar de novo pediu sudo'
 ok 'instalar de novo nao mexe em nada, nem pede senha'
+
+# --- What somebody asks for by hand ---
+
+merge fresh v1 0 >/dev/null
+if homelab deploy fresh --apps "$work/list/apps.yml" >"$work/out" 2>&1; then bad 'subiu um app com segredo fora do servico'; fi
+grep -q 'sobe pelo servico' "$work/out" || bad 'nao disse que o segredo e so do servico'
+[ -z "$(container fresh)" ] || bad 'algo do app ficou no ar'
+homelab deploy fresh >"$work/out" 2>&1 || bad 'o deploy pelo servico falhou'
+is_up v1 fresh || bad 'o app novo nao esta no ar'
+docker exec "$(container fresh)" sh -c 'test "$DEMO" = '"$MARK-secret" || bad 'o app novo nao recebeu o segredo'
+grep -q 'fresh: versao .* no ar' "$work/out" || bad 'a saida do servico nao apareceu'
+ok 'app com segredo, que nunca subiu: sobe pelo servico, e com --apps recusa'
+
+# Up, and with no command on it: resume does nothing here, but it is refused while there is one.
+settled() { [ "$(docker inspect --format '{{.State.Health.Status}}' "$(container fresh)")" = healthy ] && homelab resume fresh >/dev/null 2>&1; }
+merge fresh v2 8 >/dev/null
+homelab deploy fresh >"$work/out" 2>&1 &
+client=$!
+wait_for 'a v2 comecar' is_up v2 fresh
+kill -KILL "$client"
+wait "$client" 2>/dev/null || true
+wait_for 'o deploy terminar sem quem pediu' settled
+is_up v2 fresh || bad 'o deploy nao terminou'
+ok 'quem pediu some no meio: o deploy termina'
+
+merge fresh v3 100000 >/dev/null
+# A shell that is not interactive starts what is in the background deaf to Ctrl+C.
+env --default-signal=INT homelab deploy fresh >"$work/out" 2>&1 &
+client=$!
+wait_for 'a v3 comecar' is_up v3 fresh
+if homelab deploy fresh >"$work/second" 2>&1 || ! grep -q 'ja esta mexendo no app fresh' "$work/second"; then bad 'o segundo pedido nao foi recusado'; fi
+kill -INT "$client"
+if wait "$client"; then bad 'o Ctrl+C terminou bem'; fi
+is_up v2 fresh || bad 'a v2 nao tinha voltado quando o comando saiu'
+grep -q 'Voltou para a versao' "$work/out" || bad 'nao disse que voltou'
+ok 'Ctrl+C: o comando so sai com a versao anterior de volta, e um segundo pedido e recusado na hora'
+
+merge fresh v4 100000 >/dev/null
+homelab deploy fresh >"$work/out" 2>&1 &
+client=$!
+wait_for 'a v4 comecar' is_up v4 fresh
+sudo systemctl kill --signal=KILL homelabd.service
+if wait "$client"; then bad 'o servico morreu e o comando terminou bem'; fi
+grep -q 'o servico parou no meio' "$work/out" || bad 'nao disse que o servico parou'
+wait_for 'a v2 voltar sozinha' is_up v2 fresh
+wait_for 'o app ficar livre' settled
+has 'fresh: desligado' "$(homelab follow)" || bad 'o app passou a ser seguido'
+ok 'servico que morre no meio: o comando da erro, e ao voltar ele desfaz a troca de um app que ninguem segue'
 
 # --- Update, without root ---
 

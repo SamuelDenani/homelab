@@ -27,7 +27,7 @@ func newDockerState(a *apply.Applier, log *slog.Logger) *dockerState {
 }
 
 func (d *dockerState) Version() api.Version {
-	return api.Version{Commit: version.Commit, Credential: secrets.FromEnvironment().Ready() == nil}
+	return api.Version{Commit: version.Commit, Credential: secrets.FromEnvironment().Ready() == nil, Root: paths.VarDir()}
 }
 
 func (d *dockerState) Services() ([]compose.Managed, error) {

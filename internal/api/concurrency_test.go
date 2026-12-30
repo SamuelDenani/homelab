@@ -90,7 +90,7 @@ func TestStatusConcurrencyIsBoundedByCap(t *testing.T) {
 		entered: make(chan struct{}, total),
 		release: make(chan struct{}, total),
 	}
-	h := NewServer(b, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	h := NewServer(b, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
 
 	var wg sync.WaitGroup
 	codigos := make(chan int, total)

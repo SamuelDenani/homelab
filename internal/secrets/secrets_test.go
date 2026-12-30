@@ -117,3 +117,30 @@ func TestRefusals(t *testing.T) {
 		})
 	}
 }
+
+func TestProjectByItsName(t *testing.T) {
+	b, fake := source(t)
+	byName := apps.SecretsProject{Name: "core", Title: "One place"}
+	const a, z = "00000000-0000-0000-0000-00000000000a", "00000000-0000-0000-0000-00000000000f"
+	project := func(id, name string) string { return `{"id":"` + id + `","organizationId":"x","name":"` + name + `"}` }
+	secrets := `[{"key":"TOKEN","value":"v"}]`
+	for list, want := range map[string]string{
+		"[" + project(z, "One place 2") + "," + project(a, "One place") + "]": "",
+		"[" + project(z, "one place") + "]":                                   `nenhum projeto do Bitwarden que o token ve se chama "One place"`,
+		"[]":                                                                  "nenhum projeto",
+		"[" + project(a, "One place") + "," + project(z, "One place") + "]": "2 projetos do Bitwarden se chamam",
+		"null": "nao e uma lista de projetos",
+	} {
+		fake.Answers(tooltest.Answer{Stdout: secrets, Commands: map[string]tooltest.Answer{"project list": {Stdout: list}}})
+		before := len(fake.Calls())
+		got, err := fetch(b, byName, "TOKEN")
+		calls := fake.Calls()[before:]
+		if want == "" {
+			if err != nil || got["TOKEN"] != "v" || len(calls) != 2 || calls[1].Args[2] != a {
+				t.Errorf("%s: %v, %v, %d calls", list, got, err, len(calls))
+			}
+		} else if err == nil || !strings.Contains(err.Error(), want) || len(calls) != 1 {
+			t.Errorf("%s: %v, want %q after %d calls", list, err, want, len(calls))
+		}
+	}
+}

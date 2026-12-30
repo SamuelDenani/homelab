@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"homelab/internal/api"
 	"homelab/internal/apply"
 	"homelab/internal/config"
+	"homelab/internal/control"
 	"homelab/internal/deploy"
 	"homelab/internal/dockerevents"
 	"homelab/internal/follow"
@@ -51,9 +53,18 @@ func runDaemon(dev bool, from listSource) error {
 	// The Handler must be set explicitly here: a bare http.Server{} has a nil
 	// Handler and falls back to http.DefaultServeMux, silently serving the
 	// wrong mux.
-	srv := &http.Server{Handler: api.NewServer(newDockerState(applier, log), log)}
+	f := newFollower(d, from, log)
+	byHand := newControl(d, f, log)
+	srv := &http.Server{Handler: api.NewServer(newDockerState(applier, log), byHand, log)}
 	go func() { _ = srv.Serve(l) }()
-	defer srv.Close()
+	defer func() {
+		// Whoever asked for something is still told how it ended.
+		byHand.Close()
+		ending, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ending)
+		srv.Close()
+	}()
 	log.Info("no ar", "commit", version.Commit)
 
 	if from.repo == "" {
@@ -62,7 +73,7 @@ func runDaemon(dev bool, from listSource) error {
 	if err := secrets.FromEnvironment().Ready(); err != nil {
 		log.Warn("a credencial do Bitwarden nao foi lida, e app com segredo nao sobe", "motivo", err.Error())
 	}
-	return alongside(ctx, newFollower(d, from, log), func(ctx context.Context) error {
+	return alongside(ctx, f, func(ctx context.Context) error {
 		if _, err := os.Stat(paths.EtcDir); errors.Is(err, fs.ErrNotExist) {
 			log.Info("sem " + paths.EtcDir + ", so os apps sao seguidos")
 			<-ctx.Done()
@@ -70,6 +81,21 @@ func runDaemon(dev bool, from listSource) error {
 		}
 		return runServices(ctx, applier, log)
 	})
+}
+
+// newControl runs what is asked for by hand, with the same list of apps that is
+// followed.
+func newControl(d *deploy.Deployer, f *follow.Follower, log *slog.Logger) *control.Control {
+	return &control.Control{
+		Machine: func(out io.Writer) control.Machine {
+			mine := *d // the output is of each command
+			mine.Out = out
+			return &mine
+		},
+		AppsFile: f.AppsFile,
+		Refresh:  f.Refresh,
+		Log:      log,
+	}
 }
 
 // alongside follows the apps while run does the rest of the daemon's work, and
