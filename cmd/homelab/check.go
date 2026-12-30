@@ -60,7 +60,7 @@ func runCheck(args []string) error {
 		if !ok {
 			problems = append(problems, manifest.Problem{Field: "apps", Message: fmt.Sprintf("o app %q nao esta na lista", c.app)})
 		}
-		entry = &manifest.Entry{Key: c.app, Allow: app.Allow}
+		entry = &manifest.Entry{Key: c.app, Allow: app.Allow, SecretsProject: app.SecretsProject != nil}
 	}
 
 	m, found, needs := manifest.Load(context.Background(), c.dir, entry)

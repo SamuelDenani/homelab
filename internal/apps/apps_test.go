@@ -26,12 +26,15 @@ func load(t *testing.T, content string) (*List, []string) {
 }
 
 const full = `domain: example.test
+secrets_projects:
+  core: { id: 00000000-0000-0000-0000-000000000001 }
+  shared: { id: 00000000-0000-0000-0000-000000000002, prefixed: true }
 apps:
   demo-app: { repo: someone/demo-app }
   demo-broker:
     repo: someone/demo-broker
     path: deploy/
-    secrets_project: 00000000-0000-0000-0000-000000000000
+    secrets_project: shared
     deploy: manual
     allow:
       lan_ports: [1883]
@@ -48,10 +51,12 @@ func TestFullList(t *testing.T) {
 	if problems != nil {
 		t.Fatalf("problems: %v", problems)
 	}
-	want := &List{Domain: "example.test", Apps: map[string]App{
+	core := SecretsProject{Name: "core", ID: "00000000-0000-0000-0000-000000000001"}
+	shared := SecretsProject{Name: "shared", ID: "00000000-0000-0000-0000-000000000002", Prefixed: true}
+	want := &List{Domain: "example.test", SecretsProjects: map[string]SecretsProject{"core": core, "shared": shared}, Apps: map[string]App{
 		"demo-app": {Repo: "someone/demo-app", Path: "."},
 		"demo-broker": {
-			Repo: "someone/demo-broker", Path: "deploy", SecretsProject: "00000000-0000-0000-0000-000000000000", Manual: true,
+			Repo: "someone/demo-broker", Path: "deploy", SecretsProject: &shared, Manual: true,
 			Allow: manifest.Allow{
 				LANPorts: []int{1883}, HostPaths: []string{"/srv/media"}, Devices: []string{"/dev/net/tun"},
 				CapAdd: []string{"NET_ADMIN"}, GPU: true, Names: []string{"shared-data"}, Public: []string{"demo-front"},
@@ -87,6 +92,19 @@ func TestProblems(t *testing.T) {
 		{"path that goes up", "deploy/", "a/../../b", []string{"apps.demo-broker.path: " + where}},
 		{"key that is not a label", "demo-app:", "Demo_App:",
 			[]string{"apps.Demo_App: a chave precisa ser um rotulo so: minusculas, numeros e hifen no meio, ate 63 caracteres, sem ponto"}},
+		{"secrets project that is not there", "secrets_project: shared", "secrets_project: missing",
+			[]string{"apps.demo-broker.secrets_project: missing nao esta em secrets_projects"}},
+		{"secrets project with an id that is not one", "00000000-0000-0000-0000-000000000002", "shared",
+			[]string{"secrets_projects.shared.id: precisa ser um UUID"}},
+		{"secrets project with no id", "{ id: 00000000-0000-0000-0000-000000000001 }", "{}", []string{"secrets_projects.core.id: obrigatorio"}},
+		{"unknown field in a secrets project", "prefixed: true }", "prefixed: true, token: x }", []string{"secrets_projects.shared.token: campo desconhecido"}},
+		{"prefixed that is not a flag", "prefixed: true }", "prefixed: maybe }", []string{"secrets_projects.shared.prefixed: precisa ser true ou false"}},
+		{"one project under two names", "00000000-0000-0000-0000-000000000002", "00000000-0000-0000-0000-000000000001",
+			[]string{"secrets_projects.shared.id: repetido, ja esta em secrets_projects.core"}},
+		{"two apps in a project of one", "{ repo: someone/demo-app }", "{ repo: someone/demo-app, secrets_project: core }\n  demo-other: { repo: someone/demo-other, secrets_project: core }",
+			[]string{"apps.demo-other.secrets_project: core ja e do app demo-app. Um projeto de varios apps precisa de prefixed: true"}},
+		{"key that would share names", "demo-broker:", "demo--broker:",
+			[]string{"apps.demo--broker.secrets_project: a chave do app nao pode ter -- num projeto com prefixed, porque o nome dos segredos seria igual ao de outro app"}},
 		{"other deploy", "deploy: manual", "deploy: never", []string{"apps.demo-broker.deploy: precisa ser auto ou manual"}},
 		{"ports out of range", "[1883]", "[0, 1, 65535, 65536, '80']",
 			[]string{"apps.demo-broker.allow.lan_ports[0]: " + port, "apps.demo-broker.allow.lan_ports[3]: " + port, "apps.demo-broker.allow.lan_ports[4]: " + port}},
@@ -122,5 +140,14 @@ func TestUnreadableList(t *testing.T) {
 		if _, got := load(t, content); len(got) != 1 {
 			t.Errorf("%q: %v", content, got)
 		}
+	}
+}
+
+func TestSecretName(t *testing.T) {
+	if got := (SecretsProject{}).SecretName("demo-app", "API_TOKEN"); got != "API_TOKEN" {
+		t.Errorf("alone = %q", got)
+	}
+	if got := (SecretsProject{Prefixed: true}).SecretName("demo-broker", "API_TOKEN"); got != "DEMO_BROKER__API_TOKEN" {
+		t.Errorf("prefixed = %q", got)
 	}
 }

@@ -23,6 +23,8 @@ type Allow struct {
 type Entry struct {
 	Key   string
 	Allow Allow
+	// SecretsProject says whether the list names where the app's secrets are.
+	SecretsProject bool
 }
 
 // Need is something the app asks for that only the app list can grant.

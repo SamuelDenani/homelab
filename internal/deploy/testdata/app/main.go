@@ -24,6 +24,8 @@ func main() {
 		if b, _ := os.ReadFile("/version"); strings.Contains(string(b), "broken") {
 			os.Exit(1)
 		}
+	case "env":
+		fmt.Print(os.Getenv(os.Args[2]))
 	case "cat":
 		b, err := os.ReadFile(os.Args[2])
 		if err != nil {
