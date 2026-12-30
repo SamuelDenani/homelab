@@ -37,7 +37,8 @@ type Deployer struct {
 	Secrets  SecretSource
 	Config   ConfigSource
 	Out      io.Writer
-	Settle   time.Duration // how long a version that came up is watched
+	Settle   time.Duration                   // how long a version that came up is watched
+	Free     func(dir string) (int64, error) // bytes left on the disk of dir; nil asks the system
 }
 
 func New(out io.Writer) (*Deployer, error) {
@@ -99,8 +100,8 @@ func (d *Deployer) openListed(key, appsFile string) (*app, error) {
 }
 
 func (d *Deployer) open(key string) (*app, error) {
-	if !manifest.HostLabel.MatchString(key) {
-		return nil, fmt.Errorf("%q nao e a chave de um app", key)
+	if err := validKey(key); err != nil {
+		return nil, err
 	}
 	a := &app{Deployer: d, key: key, dir: filepath.Join(d.Root, "apps", key), asked: map[string]bool{}, secret: map[string]string{}}
 	if err := errors.Join(os.MkdirAll(a.dir, 0o755), os.MkdirAll(d.stateDir(), 0o700)); err != nil {
@@ -119,6 +120,13 @@ func (d *Deployer) open(key string) (*app, error) {
 		return nil, err
 	}
 	return a, nil
+}
+
+func validKey(key string) error {
+	if !manifest.HostLabel.MatchString(key) {
+		return fmt.Errorf("%q nao e a chave de um app", key)
+	}
+	return nil
 }
 
 func (a *app) close() { unlock(a.lock) }
@@ -187,6 +195,7 @@ func (d *Deployer) Deploy(ctx context.Context, key, appsFile string) error {
 	if err := a.finish(ctx, before); err != nil {
 		return err
 	}
+	a.prune()
 	a.say("versao %s no ar", short(commit))
 	return nil
 }
@@ -235,6 +244,7 @@ func (d *Deployer) Rollback(ctx context.Context, key, appsFile string) error {
 	if err := a.finish(ctx, nil); err != nil {
 		return err
 	}
+	a.prune()
 	a.say("versao %s no ar. O app fica nela ate voce rodar: homelab resume %s", short(v.Commit), key)
 	return nil
 }
@@ -266,6 +276,7 @@ type release struct {
 	env      []string // set by fill, like all below by inspect
 	timeout  time.Duration
 	idle     []string           // services in the file that no active profile turns on
+	volumes  map[string]string  // what Docker calls each volume of the file
 	off      []string           // optional settings that are empty on purpose
 	stored   bool               // it was up before
 	refused  []manifest.Problem // only in a stored version: what the check says of it today
@@ -359,7 +370,7 @@ func (a *app) warn(r *release) {
 	for _, part := range []struct {
 		name  string
 		asked bool
-	}{{"web", m.Web != nil}, {"front", m.Front != nil}, {"snapshot", len(m.Snapshot) > 0}, {"checks", len(m.Checks) > 0}} {
+	}{{"web", m.Web != nil}, {"front", m.Front != nil}, {"checks", len(m.Checks) > 0}} {
 		if part.asked {
 			parts = append(parts, part.name)
 		}
@@ -369,8 +380,8 @@ func (a *app) warn(r *release) {
 	}
 }
 
-// inspect asks Compose what the version turns on, and fills in the timeout and
-// the idle services.
+// inspect asks Compose what the version turns on, and fills in the timeout, the
+// idle services and the names of the volumes.
 func (a *app) inspect(ctx context.Context, r *release) (*model, error) {
 	out, err := a.compose(ctx, r, r.root, "", "config", "--no-env-resolution", "--format", "json")
 	if err != nil {
@@ -383,14 +394,21 @@ func (a *app) inspect(ctx context.Context, r *release) (*model, error) {
 	if r.timeout, err = m.waitTimeout(); err != nil {
 		return nil, err
 	}
-	all, err := a.compose(ctx, r, r.root, "", "--profile", "*", "config", "--services")
-	if err != nil {
+	if out, err = a.compose(ctx, r, r.root, "", "--profile", "*", "config", "--no-env-resolution", "--format", "json"); err != nil {
 		return nil, err
 	}
-	for _, name := range strings.Fields(all) {
+	all := &model{}
+	if err := json.Unmarshal([]byte(out), all); err != nil {
+		return nil, errors.New("saida inesperada de `docker compose config`")
+	}
+	r.idle, r.volumes = nil, map[string]string{}
+	for _, name := range slices.Sorted(maps.Keys(all.Services)) {
 		if _, on := m.Services[name]; !on {
 			r.idle = append(r.idle, name)
 		}
+	}
+	for name, volume := range all.Volumes {
+		r.volumes[name] = volume.Name
 	}
 	return m, nil
 }
@@ -541,23 +559,47 @@ func (a *app) running(ctx context.Context) (*release, error) {
 	return a.stored(ctx, src, *current)
 }
 
-// swap trades the running version, back, for r. When r does not get healthy,
-// back goes up again, and the error says both things. On success the caller
-// records the version and calls finish.
+// swap trades the running version, back, for r, and copies the data in
+// between when the code is another. When r does not get healthy, back goes up
+// again, and the error says both things. On success the caller records the
+// version and calls finish.
 func (a *app) swap(ctx context.Context, r, back *release) error {
+	var volumes []volumeSetup
+	var snapshot string
+	var bytes int64
 	if back != nil {
 		// Found out now, and not after the running version is gone.
 		if _, err := a.inspect(ctx, back); err != nil {
 			return fmt.Errorf("nao daria para voltar se a versao nova falhasse: %w", err)
 		}
+		if back.Fingerprint != r.Fingerprint {
+			var err error
+			if volumes, err = a.kept(ctx, back, r); err != nil {
+				return err
+			}
+		}
 	}
-	if err := a.begin(r.Version); err != nil {
+	if len(volumes) > 0 {
+		var err error
+		if bytes, err = a.roomFor(ctx, back, volumes); err != nil {
+			return fmt.Errorf("a copia dos dados nao comecou, e nada mudou no que esta no ar: %w", err)
+		}
+		snapshot = a.newSnapshotName(back.Commit, "")
+	}
+	if err := a.begin(r.Version, snapshot); err != nil {
 		return err
 	}
-	a.say("subindo %s", short(r.Commit))
-	failed := a.up(ctx, r)
+	var failed error
+	if snapshot != "" {
+		if failed = a.copyBefore(ctx, back, volumes, bytes); failed != nil && ctx.Err() == nil {
+			failed = fmt.Errorf("os dados nao foram copiados: %w", failed)
+		}
+	}
 	if failed == nil {
-		return nil
+		a.say("subindo %s", short(r.Commit))
+		if failed = a.up(ctx, r); failed == nil {
+			return nil
+		}
 	}
 
 	if ctx.Err() != nil {
@@ -574,8 +616,12 @@ func (a *app) swap(ctx context.Context, r, back *release) error {
 	return fmt.Errorf("a versao %s falhou: %w\n%s", short(r.Commit), failed, outcome)
 }
 
-// undoInterrupted finishes going back from a swap that the machine stopped halfway.
+// undoInterrupted cleans up after a command that was killed, and finishes going
+// back from a swap that the machine stopped halfway.
 func (a *app) undoInterrupted(ctx context.Context) error {
+	if err := a.sweep(ctx); err != nil {
+		return err
+	}
 	if a.state.Swap == nil {
 		return nil
 	}
@@ -597,8 +643,16 @@ func (a *app) undoInterrupted(ctx context.Context) error {
 			return err
 		}
 	}
-	if a.state.Failure == nil || a.state.Failure.Commit != a.state.Swap.Commit {
+	if !a.state.Swap.ByHand && (a.state.Failure == nil || a.state.Failure.Commit != a.state.Swap.Commit) {
 		a.state.Failure = &Failure{Commit: a.state.Swap.Commit, Reason: "a troca foi interrompida", At: time.Now().UTC()}
+	}
+	if a.state.Swap.ByHand {
+		if err := a.trade(ctx, back); a.state.Swap != nil {
+			return err
+		} else if err != nil {
+			a.say("aviso: %s", err)
+		}
+		return nil
 	}
 	outcome, err := a.restore(ctx, back)
 	if err != nil {
@@ -621,10 +675,8 @@ func (a *app) restore(ctx context.Context, back *release) (string, error) {
 			return "", fmt.Errorf("e nao deu para tirar os containers dela: %w", err)
 		}
 	} else {
-		if err := a.dropStale(ctx, back.Version, swap.Commit); err != nil {
-			return "", fmt.Errorf("e a volta para %s tambem falhou: %w", short(back.Commit), err)
-		}
-		if err := a.up(ctx, back); err != nil {
+		why, err := a.goBack(ctx, back)
+		if err != nil {
 			return "", fmt.Errorf("e a volta para %s tambem falhou: %w", short(back.Commit), err)
 		}
 		// Refusing it would leave the app down, so it only gets said.
@@ -632,6 +684,11 @@ func (a *app) restore(ctx context.Context, back *release) (string, error) {
 			a.say("aviso: %s", refusal("a versao "+short(back.Commit)+" voltou, mas nao passa mais na conferencia", back.refused))
 		}
 		outcome = "Voltou para a versao " + short(back.Commit) + ", que esta no ar"
+		if swap.Restored {
+			outcome += fmt.Sprintf(".\nEla nao subiu com os dados que a outra deixou, entao voltaram os da copia %s. Os outros estao na copia %s", swap.Snapshot, swap.LeftOut)
+		} else if why != nil {
+			a.say("aviso: %s", why)
+		}
 	}
 	return outcome, a.finish(ctx, []Version{{Images: swap.Images}})
 }
@@ -656,6 +713,11 @@ func (a *app) dropStale(ctx context.Context, back Version, other string) error {
 	return a.remove(ctx, func(service string) bool { return stale[service] })
 }
 
+// unhealthy is a version that went up and is not well, and says which service.
+type unhealthy string
+
+func (u unhealthy) Error() string { return string(u) }
+
 // up puts a version in `src` and waits until it is healthy. The error is the
 // reason why it is not.
 func (a *app) up(ctx context.Context, r *release) error {
@@ -672,8 +734,8 @@ func (a *app) up(ctx context.Context, r *release) error {
 		"--wait", "--wait-timeout", strconv.Itoa(int((r.timeout+time.Second-1)/time.Second)),
 		"--remove-orphans")
 	if err != nil {
-		if reason := a.diagnose(ctx); reason != "" {
-			return errors.New(reason)
+		if reason := a.diagnose(ctx, r); reason != "" {
+			return unhealthy(reason)
 		}
 		return err
 	}

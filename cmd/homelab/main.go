@@ -23,6 +23,8 @@ func usage() string {
   homelab deploy <app> [--apps <arquivo>] sobe a main do repo do app, e volta sozinho se ela falhar
   homelab rollback <app> [--apps <arquivo>]  volta para a versao anterior e deixa o app parado nela
   homelab resume <app>                    libera o deploy de um app parado
+  homelab snapshots <app>                 lista as copias dos dados de um app
+  homelab restore <app> <copia> [--yes] [--apps <arquivo>]  volta os dados de uma copia, sem mudar a versao
   homelab daemon                          roda o control plane (systemd)
   homelab validate                        valida a config sem aplicar nada
   homelab apply                           forca um ciclo completo
@@ -95,6 +97,10 @@ func dispatch(args []string) error {
 		return runRollback(rest[1:])
 	case "resume":
 		return runResume(rest[1:])
+	case "snapshots":
+		return runSnapshots(rest[1:])
+	case "restore":
+		return runRestore(rest[1:])
 	case "daemon":
 		return runDaemon(dev)
 	case "validate":

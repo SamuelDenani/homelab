@@ -60,6 +60,46 @@ func runResume(args []string) error {
 	return withDeployer(func(_ context.Context, d *deploy.Deployer) error { return d.Resume(args[0]) })
 }
 
+func runSnapshots(args []string) error {
+	if len(args) != 1 || strings.HasPrefix(args[0], "--") {
+		return errors.New("uso: homelab snapshots <app>")
+	}
+	return withDeployer(func(_ context.Context, d *deploy.Deployer) error { return d.ListSnapshots(args[0]) })
+}
+
+func runRestore(args []string) error {
+	app, snapshot, list, yes, err := parseRestore(args)
+	if err != nil {
+		return err
+	}
+	return withDeployer(func(ctx context.Context, d *deploy.Deployer) error { return d.Restore(ctx, app, list, snapshot, yes) })
+}
+
+func parseRestore(args []string) (app, snapshot, list string, yes bool, err error) {
+	wrong := errors.New("uso: homelab restore <app> <copia> [--yes] [--apps <arquivo>]")
+	var names []string
+	for i := 0; i < len(args); i++ {
+		switch arg := args[i]; {
+		case arg == "--yes" && !yes:
+			yes = true
+		case arg == "--apps" && list == "" && i+1 < len(args):
+			i++
+			list = args[i]
+		case arg == "" || strings.HasPrefix(arg, "--"):
+			return "", "", "", false, wrong
+		default:
+			names = append(names, arg)
+		}
+	}
+	if len(names) != 2 || strings.HasPrefix(list, "--") {
+		return "", "", "", false, wrong
+	}
+	if list == "" {
+		list = paths.AppsFile()
+	}
+	return names[0], names[1], list, yes, nil
+}
+
 // withDeployer turns a Ctrl+C into a cancelled context, so that a deploy
 // halfway through can put the previous version back before leaving.
 func withDeployer(run func(context.Context, *deploy.Deployer) error) error {

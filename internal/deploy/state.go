@@ -54,6 +54,21 @@ type Swap struct {
 	Images    map[string]string `json:"images"`
 	Hosts     Hosts             `json:"hosts"`
 	StartedAt time.Time         `json:"started_at"`
+	// Snapshot is the copy of the data from before the swap. It may be missing,
+	// when the machine stopped while it was made.
+	Snapshot string   `json:"snapshot,omitempty"`
+	Restore  *Restore `json:"restore,omitempty"`
+	Restored bool     `json:"restored,omitempty"` // the data are the ones of Snapshot
+	LeftOut  string   `json:"left_out,omitempty"` // the copy of what was in their place
+	ByHand   bool     `json:"by_hand,omitempty"`  // only the data change, not the version
+}
+
+// Restore is there while the volumes trade what they hold for a copy.
+type Restore struct {
+	From string `json:"from"`
+	// Replaced is the copy that gets what they held. It is empty when that is
+	// already in another one.
+	Replaced string `json:"replaced,omitempty"`
 }
 
 type Failure struct {
@@ -182,8 +197,8 @@ func (a *app) freeHosts(hosts Hosts) error {
 
 // begin writes down that the swap started. The check of the hosts is repeated
 // under a lock that all apps share, because another one may have taken them
-// during the build.
-func (a *app) begin(v Version) error {
+// during the build. snapshot is the name of the copy that is about to be made.
+func (a *app) begin(v Version, snapshot string) error {
 	// The dot keeps it apart from the lock of an app called hosts.
 	shared, err := lock(filepath.Join(a.stateDir(), ".hosts.lock"), true)
 	if err != nil {
@@ -193,7 +208,7 @@ func (a *app) begin(v Version) error {
 	if err := a.freeHosts(v.Hosts); err != nil {
 		return err
 	}
-	a.state.Swap = &Swap{Commit: v.Commit, Images: v.Images, Hosts: v.Hosts, StartedAt: time.Now().UTC()}
+	a.state.Swap = &Swap{Commit: v.Commit, Images: v.Images, Hosts: v.Hosts, StartedAt: time.Now().UTC(), Snapshot: snapshot}
 	return a.save()
 }
 
