@@ -2,7 +2,8 @@
 - A cada mudança ele valida, sobe com `docker compose` e só então registra as rotas no Caddy, com certificado interno.
 - `homelab check <pasta>` diz se um app está pronto para o homelab, pelo bloco `x-homelab` do `compose.yaml` dele. Não precisa do daemon do Docker, de `homelab.yml` nem de segredo.
 - `homelab check` também recusa o que dá acesso ao resto da máquina. O que pode ter exceção sai como `precisa de allow...`, e com `--apps <arquivo> --app <chave>` só passa o que a lista de apps libera. `homelab check --apps <arquivo>` valida a lista.
-- `homelab deploy <app>` sobe a `main` do repo de um app da lista. Se a versão nova não ficar saudável, a anterior volta sozinha. Por enquanto só sobe app que não pede segredo nem configuração.
+- `homelab deploy <app>` sobe a `main` do repo de um app da lista. Se a versão nova não ficar saudável, a anterior volta sozinha. Por enquanto só sobe app que não pede configuração.
+- O repo do app lista só o nome de cada segredo. O valor vem do Bitwarden Secrets Manager na hora do deploy, pelo `bws` e do projeto que a lista de apps indica (`secrets_projects`), e não fica gravado em lugar nenhum do homelab.
 - `homelab rollback <app>` volta à versão anterior e deixa o app parado nela. Recusa a versão que pede mais do que a lista de apps libera hoje.
 - `homelab resume <app>` libera de novo o deploy de um app parado.
 - Os apps, o estado e a lista ficam em `/var/lib/homelab`. `HOMELAB_ROOT` troca essa pasta, para uma máquina onde ninguém criou a padrão, que pede `sudo`.

@@ -55,7 +55,7 @@ func (a *app) compose(ctx context.Context, r *release, dir, override string, arg
 // hide replaces each value by ***, also when Docker quotes it or shows only one
 // line of it.
 func (a *app) hide(text string) string {
-	for _, value := range a.values {
+	for _, value := range a.hidden {
 		text = strings.ReplaceAll(text, value, "***")
 	}
 	return text
@@ -75,12 +75,12 @@ func (a *app) remember(values map[string]string) {
 			}
 		}
 		for _, form := range forms {
-			if form != "" && !slices.Contains(a.values, form) {
-				a.values = append(a.values, form)
+			if form != "" && !slices.Contains(a.hidden, form) {
+				a.hidden = append(a.hidden, form)
 			}
 		}
 	}
-	slices.SortFunc(a.values, func(x, y string) int { return len(y) - len(x) })
+	slices.SortFunc(a.hidden, func(x, y string) int { return len(y) - len(x) })
 }
 
 // lastLines drops Docker's warnings and keeps the end, where the cause is.

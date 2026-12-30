@@ -51,7 +51,7 @@ func check(t *testing.T, dir string, allow *Allow) (problems, needs []string) {
 	requireCompose(t)
 	var entry *Entry
 	if allow != nil {
-		entry = &Entry{Key: "demo-app", Allow: *allow}
+		entry = &Entry{Key: "demo-app", Allow: *allow, SecretsProject: true}
 	}
 	_, found, asked := Load(context.Background(), dir, entry)
 	for _, n := range asked {

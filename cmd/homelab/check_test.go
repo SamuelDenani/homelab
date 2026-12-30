@@ -71,10 +71,21 @@ x-homelab: { version: 1, title: Demo }
 services:
   broker: { image: registry.example.test/broker:1, ports: ["1883:1883"] }
 `))
+	withSecret := filepath.Dir(writeFile(t, "compose.yaml", `name: demo-app
+x-homelab: { version: 1, title: Demo, optional_secrets: [API_TOKEN] }
+services:
+  app: { image: registry.example.test/app:1, environment: [API_TOKEN] }
+`))
 	list := writeFile(t, "apps.yaml", `domain: example.test
 apps:
   demo-app: { repo: someone/demo-app }
   demo-broker: { repo: someone/demo-broker, allow: { lan_ports: [1883] } }
+`)
+	withProject := writeFile(t, "apps.yaml", `domain: example.test
+secrets_projects:
+  core: { id: 00000000-0000-0000-0000-000000000001 }
+apps:
+  demo-app: { repo: someone/demo-app, secrets_project: core }
 `)
 	for _, c := range []struct {
 		name  string
@@ -85,6 +96,9 @@ apps:
 		{"granted", []string{app, "--apps", list, "--app", "demo-broker"}, true},
 		{"another app of the list", []string{app, "--apps", list, "--app", "demo-app"}, false},
 		{"not in the list", []string{app, "--apps", list, "--app", "missing"}, false},
+		{"a secret and no list", []string{withSecret}, true},
+		{"a secret and its project", []string{withSecret, "--apps", withProject, "--app", "demo-app"}, true},
+		{"a secret and no project", []string{withSecret, "--apps", list, "--app", "demo-app"}, false},
 		{"the list alone", []string{"--apps", list}, true},
 	} {
 		err := runCheck(c.args)

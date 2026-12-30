@@ -22,19 +22,37 @@ import (
 )
 
 type List struct {
-	Domain string
-	Apps   map[string]App
+	Domain          string
+	SecretsProjects map[string]SecretsProject
+	Apps            map[string]App
+}
+
+// SecretsProject is a place in the secret manager that apps read from.
+type SecretsProject struct {
+	Name     string // what the list calls it, which is what messages show
+	ID       string
+	Prefixed bool // shared by several apps, each name starting with its owner
 }
 
 type App struct {
-	Repo           string // owner/name
-	Path           string // folder of the compose file, "." for the root
-	SecretsProject string
-	Manual         bool // deploys only when asked to
+	Repo           string          // owner/name
+	Path           string          // folder of the compose file, "." for the root
+	SecretsProject *SecretsProject // nil when the app has no secret
+	Manual         bool            // deploys only when asked to
 	Allow          manifest.Allow
 }
 
+// SecretName is how the secret manager calls a variable of the app. The key of
+// an app in a shared project never has `--`, so two apps never meet.
+func (p SecretsProject) SecretName(key, variable string) string {
+	if !p.Prefixed {
+		return variable
+	}
+	return strings.ToUpper(strings.ReplaceAll(key, "-", "_")) + "__" + variable
+}
+
 var (
+	projectID = regexp.MustCompile(`^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$`)
 	repoName  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$`)
 	plainKey  = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 	labelText = "precisa ser um rotulo so: minusculas, numeros e hifen no meio, ate 63 caracteres, sem ponto"
@@ -44,7 +62,7 @@ var (
 // list comes back even with problems, holding what could be read.
 func Load(file string) (*List, []manifest.Problem) {
 	r := &reader{}
-	list := &List{Apps: map[string]App{}}
+	list := &List{SecretsProjects: map[string]SecretsProject{}, Apps: map[string]App{}}
 
 	b, err := os.ReadFile(file)
 	if err != nil {
@@ -61,13 +79,16 @@ func Load(file string) (*List, []manifest.Problem) {
 		r.add("apps", "o arquivo precisa ter um documento so")
 	}
 
-	top, ok := r.block("lista", "", doc, "domain", "apps")
+	top, ok := r.block("lista", "", doc, "domain", "secrets_projects", "apps")
 	if !ok {
 		return list, r.problems
 	}
 	list.Domain = r.required(top, "", "domain")
 	if list.Domain != "" && !isDomain(list.Domain) {
 		r.add("domain", "precisa ser um dominio, como example.test")
+	}
+	if v, ok := top["secrets_projects"]; ok {
+		r.secretsProjects(v, list.SecretsProjects)
 	}
 	entries, ok := top["apps"]
 	if !ok {
@@ -83,8 +104,9 @@ func Load(file string) (*List, []manifest.Problem) {
 		if !manifest.HostLabel.MatchString(key) {
 			r.add("apps."+plain(key), "a chave %s", labelText)
 		}
-		list.Apps[key] = r.app("apps."+plain(key), apps[key])
+		list.Apps[key] = r.app("apps."+plain(key), apps[key], list.SecretsProjects)
 	}
+	r.sharing(list.Apps)
 	return list, r.problems
 }
 
@@ -99,7 +121,62 @@ func (r *reader) add(field, format string, a ...any) {
 	r.problems = append(r.problems, manifest.Problem{Field: field, Message: fmt.Sprintf(format, a...)})
 }
 
-func (r *reader) app(field string, v any) App {
+func (r *reader) secretsProjects(v any, out map[string]SecretsProject) {
+	block, ok := v.(map[string]any)
+	if !ok {
+		r.add("secrets_projects", "precisa ser um bloco de campos")
+		return
+	}
+	first := map[string]string{}
+	for _, name := range slices.Sorted(maps.Keys(block)) {
+		field := "secrets_projects." + plain(name)
+		project := SecretsProject{Name: name}
+		fields, ok := r.block(field, field+".", block[name], "id", "prefixed")
+		if ok {
+			project.ID = strings.ToLower(r.required(fields, field+".", "id"))
+			if project.ID != "" && !projectID.MatchString(project.ID) {
+				r.add(field+".id", "precisa ser um UUID")
+			} else if other, repeated := first[project.ID]; repeated && project.ID != "" {
+				r.add(field+".id", "repetido, ja esta em %s", other)
+			} else {
+				first[project.ID] = field
+			}
+			if v, ok := fields["prefixed"]; ok {
+				if project.Prefixed, ok = v.(bool); !ok {
+					r.add(field+".prefixed", "precisa ser true ou false")
+				}
+			}
+		}
+		// Kept even with a problem, so that the apps that use it do not get
+		// another one for the same mistake.
+		out[name] = project
+	}
+}
+
+// sharing refuses the ways one app could read the secrets of another.
+func (r *reader) sharing(apps map[string]App) {
+	first := map[string]string{}
+	for _, key := range slices.Sorted(maps.Keys(apps)) {
+		p := apps[key].SecretsProject
+		if p == nil {
+			continue
+		}
+		field := "apps." + plain(key) + ".secrets_project"
+		if p.Prefixed {
+			if strings.Contains(key, "--") {
+				r.add(field, "a chave do app nao pode ter -- num projeto com prefixed, porque o nome dos segredos seria igual ao de outro app")
+			}
+			continue
+		}
+		if other, taken := first[p.Name]; taken {
+			r.add(field, "%s ja e do app %s. Um projeto de varios apps precisa de prefixed: true", plain(p.Name), plain(other))
+			continue
+		}
+		first[p.Name] = key
+	}
+}
+
+func (r *reader) app(field string, v any, projects map[string]SecretsProject) App {
 	app := App{Path: "."}
 	prefix := field + "."
 	block, ok := r.block(field, prefix, v, "repo", "path", "secrets_project", "deploy", "allow")
@@ -119,7 +196,13 @@ func (r *reader) app(field string, v any) App {
 		}
 	}
 	if v, ok := block["secrets_project"]; ok {
-		app.SecretsProject = r.text(prefix+"secrets_project", v)
+		if name := r.text(prefix+"secrets_project", v); name != "" {
+			if project, ok := projects[name]; ok {
+				app.SecretsProject = &project
+			} else {
+				r.add(prefix+"secrets_project", "%s nao esta em secrets_projects", plain(name))
+			}
+		}
 	}
 	if v, ok := block["deploy"]; ok {
 		switch v {
