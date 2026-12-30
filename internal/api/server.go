@@ -27,10 +27,17 @@ type Status struct {
 	Health string `json:"health"`
 }
 
+// Version is what tells one homelabd from another.
+type Version struct {
+	Commit     string `json:"commit"`     // it was built from
+	Credential bool   `json:"credential"` // whether it can read the token of Bitwarden
+}
+
 // State is everything the API needs from the rest of homelabd. It is an
 // interface, not a concrete type, so tests can fake it without a real Docker
 // socket.
 type State interface {
+	Version() Version
 	Services() ([]compose.Managed, error)
 	Status(name string) (Status, error)
 	Logs(ctx context.Context, name string, tail int, follow bool) (io.ReadCloser, error)
@@ -62,6 +69,10 @@ func NewServer(state State, log *slog.Logger) http.Handler {
 	mux := http.NewServeMux()
 	// See maxConcurrentDockerShellouts above for why this exists and why 2.
 	dockerSem := make(chan struct{}, maxConcurrentDockerShellouts)
+
+	mux.HandleFunc("GET /version", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, state.Version())
+	})
 
 	mux.HandleFunc("GET /services", func(w http.ResponseWriter, r *http.Request) {
 		// Services re-resolves the config from disk (it calls

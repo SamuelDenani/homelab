@@ -30,3 +30,14 @@ jobs:
         run: go test ./...
       - name: build linux/amd64
         run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./...
+      - name: shellcheck
+        run: shellcheck install.sh scripts/*.sh
+
+  service:
+    # The real systemd of this machine, which is thrown away after it.
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - name: install, update, go back and remove
+        run: scripts/check-install.sh --throwaway

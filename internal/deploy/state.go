@@ -16,9 +16,15 @@ import (
 
 const keptVersions = 3
 
+// stateFormat goes up only when an older homelab would lose something by reading
+// the state without knowing what is new in it, like a restore that is halfway. A
+// state without the number is 0.
+const stateFormat = 1
+
 // State is what is remembered about one app. Of the values an app gets, it
 // holds only the settings, never a secret.
 type State struct {
+	Format   int       `json:"format"`
 	Versions []Version `json:"versions"` // newest first
 	Current  int       `json:"current"`  // the one that is up; more than 0 after a rollback
 	Paused   bool      `json:"paused"`   // set by rollback, cleared by resume
@@ -106,6 +112,14 @@ func readState(file string) (state *State, exists bool, err error) {
 	if err != nil {
 		return nil, false, err
 	}
+	// Alone and first: what comes after it may not even be of the same type.
+	var written struct{ Format int }
+	if err := json.Unmarshal(b, &written); err != nil {
+		return nil, false, fmt.Errorf("o estado em %s nao pode ser lido: %w", file, err)
+	}
+	if written.Format > stateFormat {
+		return nil, false, fmt.Errorf("o estado em %s foi escrito por um homelab mais novo que este, e nada foi mexido. Atualize com: homelab self-update", file)
+	}
 	state = &State{}
 	if err := json.Unmarshal(b, state); err != nil {
 		return nil, false, fmt.Errorf("o estado em %s nao pode ser lido: %w", file, err)
@@ -119,6 +133,7 @@ func readState(file string) (state *State, exists bool, err error) {
 // save replaces the file in one step, and only after it reached the disk: this
 // is what gets read after a power cut.
 func (a *app) save() error {
+	a.state.Format = stateFormat
 	b, err := json.MarshalIndent(a.state, "", "  ")
 	if err != nil {
 		return err

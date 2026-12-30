@@ -83,6 +83,13 @@ func (b Bitwarden) Fetch(ctx context.Context, key string, project apps.SecretsPr
 	return values, nil
 }
 
+// Ready says why the access token cannot be read, or nil. It opens the file: the
+// variable alone may name a folder that is not there.
+func (b Bitwarden) Ready() error {
+	_, err := b.token()
+	return err
+}
+
 func (b Bitwarden) token() (string, error) {
 	const how = "um app com segredo sobe pelo servico, que e quem recebe o token do Bitwarden"
 	if b.Credentials == "" {
