@@ -29,4 +29,9 @@ const (
 	ApplyLock = RunDir + "/apply.lock"
 
 	ComposeProject = "homelab"
+
+	// VarDir holds what is kept about the apps: their code, the state of each
+	// deploy and the list of which ones run here.
+	VarDir   = "/var/lib/homelab"
+	AppsFile = VarDir + "/apps.yml"
 )

@@ -182,6 +182,10 @@ func TestRefusedWhateverTheListSays(t *testing.T) {
 		{"extra context outside", "build: { context: ., additional_contexts: { etc: /etc } }", "", []string{"services.app.build.additional_contexts: /etc" + outside}},
 		{"extra context from an address", "build: { context: ., additional_contexts: { other: 'https://example.test/x.git' } }", "",
 			[]string{"services.app.build.additional_contexts: other precisa ser uma pasta do repo, service: ou docker-image://"}},
+		{"extra context from an image built here", "build: { context: ., additional_contexts: { other: 'docker-image://homelab/other' } }", "",
+			[]string{"services.app.build.additional_contexts: " + built}},
+		{"extra context from an image built here, long name", "build: { context: ., additional_contexts: { other: 'docker-image://docker.io/homelab/other:1' } }", "",
+			[]string{"services.app.build.additional_contexts: " + built}},
 		{"build from git", "build: https://example.test/x.git", "", []string{"services.app.build.context: " + address}},
 		{"build from git over ssh", "build: git@example.test:x/y.git", "", []string{"services.app.build.context: " + address}},
 
@@ -296,6 +300,31 @@ func TestAccepted(t *testing.T) {
 			t.Parallel()
 			problems, needs := check(t, repo(t, map[string]string{"compose.yaml": compose}), nil)
 			expect(t, "output", append(problems, needs...), nil)
+		})
+	}
+}
+
+func TestSecretsStayOutOfTheImage(t *testing.T) {
+	refused := func(name string) []string {
+		return []string{`services.app.build.args: usa "` + name + `", que e segredo e ficaria gravado na imagem: use build.secrets`}
+	}
+	for name, c := range map[string]struct {
+		args string
+		want []string
+	}{
+		"secret":                   {`{ A: "x-${DEMO_TOKEN}" }`, refused("DEMO_TOKEN")},
+		"optional secret":          {`["A=${DEMO_EXTRA_TOKEN:-}"]`, refused("DEMO_EXTRA_TOKEN")},
+		"inside another default":   {`{ A: "${OTHER:-${DEMO_TOKEN}}" }`, refused("DEMO_TOKEN")},
+		"passed by name in a list": {"[DEMO_TOKEN]", refused("DEMO_TOKEN")},
+		"passed by name in a map":  {"{ DEMO_TOKEN: }", refused("DEMO_TOKEN")},
+		"config":                   {`{ A: "${DEMO_MODE}", B: "${DEMO_LOCALE:-}" }`, nil},
+		"config passed by name":    {"[DEMO_MODE]", nil},
+		"fixed value":              {"{ DEMO_TOKEN: none }", nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			_, got := load(t, edit(t, "build: .", "build: { context: ., args: "+c.args+" }"))
+			expect(t, "problems", got, c.want)
 		})
 	}
 }

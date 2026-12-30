@@ -2,6 +2,9 @@
 - A cada mudança ele valida, sobe com `docker compose` e só então registra as rotas no Caddy, com certificado interno.
 - `homelab check <pasta>` diz se um app está pronto para o homelab, pelo bloco `x-homelab` do `compose.yaml` dele. Não precisa do daemon do Docker, de `homelab.yml` nem de segredo.
 - `homelab check` também recusa o que dá acesso ao resto da máquina. O que pode ter exceção sai como `precisa de allow...`, e com `--apps <arquivo> --app <chave>` só passa o que a lista de apps libera. `homelab check --apps <arquivo>` valida a lista.
+- `homelab deploy <app>` sobe a `main` do repo de um app da lista. Se a versão nova não ficar saudável, a anterior volta sozinha. Por enquanto só sobe app que não pede segredo nem configuração.
+- `homelab rollback <app>` volta à versão anterior e deixa o app parado nela.
+- `homelab resume <app>` libera de novo o deploy de um app parado.
 - Reinicia contêiner doente e expõe estado e logs num socket unix, usado pela CLI `homelab`.
 - Ainda não há login na frente das rotas: serviço com `auth: session` (o padrão) responde erro, então use `homelab.auth: none`.
 - O desenho de setembro ficou no histórico do git.

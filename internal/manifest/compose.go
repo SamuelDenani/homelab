@@ -210,6 +210,17 @@ var dockerEnv = []string{
 	"USERPROFILE", "APPDATA", "LOCALAPPDATA", "ProgramData", "ProgramFiles", "SystemRoot", "TEMP", "TMP",
 }
 
+// DockerEnv returns those variables with the values they have here.
+func DockerEnv() []string {
+	env := []string{}
+	for _, name := range dockerEnv {
+		if v, ok := os.LookupEnv(name); ok {
+			env = append(env, name+"="+v)
+		}
+	}
+	return env
+}
+
 // runCompose runs `docker compose config` on file, or on stdin when file is "-".
 // env is what the compose file sees besides dockerEnv, as NAME=value.
 func runCompose(ctx context.Context, file string, stdin []byte, env []string, config ...string) ([]byte, error) {
@@ -222,13 +233,7 @@ func runCompose(ctx context.Context, file string, stdin []byte, env []string, co
 	}, config...)
 
 	cmd := exec.CommandContext(ctx, "docker", args...)
-	cmd.Env = []string{}
-	for _, name := range dockerEnv {
-		if v, ok := os.LookupEnv(name); ok {
-			cmd.Env = append(cmd.Env, name+"="+v)
-		}
-	}
-	cmd.Env = append(cmd.Env, env...)
+	cmd.Env = append(DockerEnv(), env...)
 	cmd.Stdin = bytes.NewReader(stdin)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr

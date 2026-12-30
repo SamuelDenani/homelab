@@ -67,7 +67,7 @@ func Load(ctx context.Context, dir string, entry *Entry) (*Manifest, []Problem, 
 }
 
 func (r *report) load(ctx context.Context, dir string) *Manifest {
-	file, err := composeFile(dir)
+	file, err := ComposeFile(dir)
 	if err != nil {
 		r.add("compose", "%s", err)
 		return nil
@@ -115,7 +115,8 @@ func (r *report) load(ctx context.Context, dir string) *Manifest {
 	return m
 }
 
-func composeFile(dir string) (string, error) {
+// ComposeFile returns the absolute path of the compose file of the app in dir.
+func ComposeFile(dir string) (string, error) {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
 		return "", err
