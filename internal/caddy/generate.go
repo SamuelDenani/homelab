@@ -26,20 +26,19 @@ import (
 
 // Options controls how Generate renders the Caddyfile.
 type Options struct {
-	// IncludeForwardAuth is false in Marco 1, where no portal exists yet:
-	// pointing forward_auth at a missing service would 502 every route.
+	// IncludeForwardAuth adds forward_auth to auth=session routes, pointed
+	// at PortalUpstream. If nothing answers there, those routes return 502.
 	IncludeForwardAuth bool
 	PortalUpstream     string
 }
 
 // identityHeaders names, exactly, the client-identity headers forward_auth's
 // response carries into the proxied request (copy_headers in Generate below
-// uses this same slice) — precisely the two portal/verify.go sets on a
-// successful /auth/verify. Every route strips a client-supplied copy of
-// these same names before anything else, because they only carry meaning
-// when set by our own forward_auth response, and a client sending them
-// itself is attempting the header-spoof class of bug that hit tinyauth,
-// Traefik, oauth2-proxy and authentik in 2026.
+// uses this same slice). Every route strips a client-supplied copy of these
+// same names before anything else, because they only carry meaning when set
+// by the forward_auth response, and a client sending them itself is
+// attempting the header-spoof class of bug that hit tinyauth, Traefik,
+// oauth2-proxy and authentik in 2026.
 //
 // This is an enumerated list, not a wildcard on "X-Homelab-*": Caddy's
 // request_header directive strips by exact name, and copy_headers copies by
@@ -47,15 +46,6 @@ type Options struct {
 // "the whole family" could make true by itself. A header added to this list
 // gets both protections (stripped on the way in, copied on forward_auth
 // success) for free; a header left out of it gets neither.
-//
-// X-Homelab-Login is deliberately NOT here: verify.go only ever sets it on
-// a 401 response going straight back to the client (never something
-// forward_auth's copy_headers moves into the proxied request), so there is
-// nothing downstream that trusts it and nothing here for a client-supplied
-// copy to spoof. If a later task makes some service trust X-Homelab-Login
-// the way routed services already trust X-Homelab-User and
-// X-Homelab-Roles, it has to be added to this list by hand at that time —
-// that is the whole point of this comment.
 var identityHeaders = []string{"X-Homelab-User", "X-Homelab-Roles"}
 
 // Generate renders a Caddyfile from the validated managed service list.

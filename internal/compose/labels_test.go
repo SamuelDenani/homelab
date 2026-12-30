@@ -9,10 +9,10 @@ import (
 
 func testIdentity() *config.Identity {
 	return &config.Identity{
-		Domain:   "denanis.lan",
+		Domain:   "example.test",
 		LANCIDRs: []string{"192.168.0.0/16"},
-		Roles:    map[string]config.Role{"admin": {Superuser: true}, "casa": {}},
-		Users:    map[string]config.User{"samuel": {Roles: []string{"admin"}}},
+		Roles:    map[string]config.Role{"admin": {Superuser: true}, "staff": {}},
+		Users:    map[string]config.User{"alice": {Roles: []string{"admin"}}},
 	}
 }
 
@@ -31,11 +31,11 @@ func svc(name string, labels map[string]string) Service {
 }
 
 func TestValidateAcceptsAWellFormedService(t *testing.T) {
-	got, err := Validate(cfg(svc("relatorios", map[string]string{
+	got, err := Validate(cfg(svc("sample", map[string]string{
 		"homelab.exposure": "private",
-		"homelab.roles":    "casa",
+		"homelab.roles":    "staff",
 		"homelab.port":     "8080",
-		"homelab.title":    "Relatorios",
+		"homelab.title":    "Sample",
 	})), testIdentity(), false)
 	if err != nil {
 		t.Fatalf("erro inesperado: %v", err)
@@ -47,14 +47,14 @@ func TestValidateAcceptsAWellFormedService(t *testing.T) {
 	if m.Exposure != ExposurePrivate || m.Auth != AuthSession || m.Port != 8080 {
 		t.Errorf("Managed = %+v", m)
 	}
-	if len(m.Roles) != 1 || m.Roles[0] != "casa" {
+	if len(m.Roles) != 1 || m.Roles[0] != "staff" {
 		t.Errorf("Roles = %v", m.Roles)
 	}
 }
 
 func TestAuthDefaultsToSession(t *testing.T) {
 	got, _ := Validate(cfg(svc("s", map[string]string{
-		"homelab.exposure": "private", "homelab.roles": "casa",
+		"homelab.exposure": "private", "homelab.roles": "staff",
 		"homelab.port": "8080", "homelab.title": "S",
 	})), testIdentity(), false)
 	if got[0].Auth != AuthSession {
@@ -63,7 +63,7 @@ func TestAuthDefaultsToSession(t *testing.T) {
 }
 
 func TestServiceWithoutHomelabLabelsIsNotManaged(t *testing.T) {
-	got, err := Validate(cfg(Service{Name: "zot", Image: "zot:latest", Networks: []string{"netA"}}),
+	got, err := Validate(cfg(Service{Name: "infra", Image: "infra:latest", Networks: []string{"netA"}}),
 		testIdentity(), false)
 	if err != nil {
 		t.Fatalf("erro inesperado: %v", err)
@@ -80,14 +80,14 @@ func TestValidateRejects(t *testing.T) {
 		wantSubstring string
 	}{
 		{"exposure faltando", map[string]string{"homelab.port": "8080"}, "homelab.exposure"},
-		{"exposure invalida", map[string]string{"homelab.exposure": "publica", "homelab.port": "8080", "homelab.title": "S", "homelab.roles": "casa"}, "publica"},
-		{"public recusada", map[string]string{"homelab.exposure": "public", "homelab.port": "8080", "homelab.title": "S", "homelab.roles": "casa"}, "dominio publico"},
-		{"typo no prefixo", map[string]string{"homelab.exposue": "private", "homelab.exposure": "private", "homelab.port": "8080", "homelab.title": "S", "homelab.roles": "casa"}, "homelab.exposue"},
+		{"exposure invalida", map[string]string{"homelab.exposure": "publica", "homelab.port": "8080", "homelab.title": "S", "homelab.roles": "staff"}, "publica"},
+		{"public recusada", map[string]string{"homelab.exposure": "public", "homelab.port": "8080", "homelab.title": "S", "homelab.roles": "staff"}, "dominio publico"},
+		{"typo no prefixo", map[string]string{"homelab.exposue": "private", "homelab.exposure": "private", "homelab.port": "8080", "homelab.title": "S", "homelab.roles": "staff"}, "homelab.exposue"},
 		{"role inexistente", map[string]string{"homelab.exposure": "private", "homelab.roles": "fantasma", "homelab.port": "8080", "homelab.title": "S"}, "fantasma"},
-		{"port ausente", map[string]string{"homelab.exposure": "private", "homelab.roles": "casa", "homelab.title": "S"}, "homelab.port"},
-		{"port nao numerica", map[string]string{"homelab.exposure": "private", "homelab.roles": "casa", "homelab.port": "oito", "homelab.title": "S"}, "homelab.port"},
-		{"title ausente", map[string]string{"homelab.exposure": "private", "homelab.roles": "casa", "homelab.port": "8080"}, "homelab.title"},
-		{"auth invalida", map[string]string{"homelab.exposure": "private", "homelab.auth": "talvez", "homelab.roles": "casa", "homelab.port": "8080", "homelab.title": "S"}, "talvez"},
+		{"port ausente", map[string]string{"homelab.exposure": "private", "homelab.roles": "staff", "homelab.title": "S"}, "homelab.port"},
+		{"port nao numerica", map[string]string{"homelab.exposure": "private", "homelab.roles": "staff", "homelab.port": "oito", "homelab.title": "S"}, "homelab.port"},
+		{"title ausente", map[string]string{"homelab.exposure": "private", "homelab.roles": "staff", "homelab.port": "8080"}, "homelab.title"},
+		{"auth invalida", map[string]string{"homelab.exposure": "private", "homelab.auth": "talvez", "homelab.roles": "staff", "homelab.port": "8080", "homelab.title": "S"}, "talvez"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -131,7 +131,7 @@ func TestRoutedServiceMustShareANetworkWithCaddy(t *testing.T) {
 	c := cfg(Service{
 		Name: "solto", Image: "img:1", Networks: []string{"outra"},
 		Labels: map[string]string{
-			"homelab.exposure": "private", "homelab.roles": "casa",
+			"homelab.exposure": "private", "homelab.roles": "staff",
 			"homelab.port": "8080", "homelab.title": "Solto",
 		},
 	})
@@ -157,7 +157,7 @@ func TestPortalIsReservedAndRejectsExposure(t *testing.T) {
 // still pass every other test in this file.
 func TestPortalIsReservedAndRejectsRoles(t *testing.T) {
 	_, err := Validate(cfg(svc("portal", map[string]string{
-		"homelab.roles": "casa", "homelab.port": "8080", "homelab.title": "Portal",
+		"homelab.roles": "staff", "homelab.port": "8080", "homelab.title": "Portal",
 	})), testIdentity(), false)
 	if err == nil || !strings.Contains(err.Error(), "reservado") {
 		t.Fatalf("erro = %v, quer dizer que portal e reservado (nao leva homelab.roles)", err)
@@ -181,7 +181,7 @@ func TestBuildIsRejectedOutsideDevMode(t *testing.T) {
 		Name: "app", Image: "img:1", Build: []byte(`{"context":"."}`),
 		Networks: []string{"netA"},
 		Labels: map[string]string{
-			"homelab.exposure": "private", "homelab.roles": "casa",
+			"homelab.exposure": "private", "homelab.roles": "staff",
 			"homelab.port": "8080", "homelab.title": "App",
 		},
 	})
@@ -249,7 +249,7 @@ func TestAFailingServicePoisonsTheWholeApply(t *testing.T) {
 		Services: map[string]Service{
 			"caddy": {Name: "caddy", Image: "caddy:2-alpine", Networks: []string{"netA"}},
 			"bom": svc("bom", map[string]string{
-				"homelab.exposure": "private", "homelab.roles": "casa",
+				"homelab.exposure": "private", "homelab.roles": "staff",
 				"homelab.port": "8080", "homelab.title": "Bom",
 			}),
 			"ruim": svc("ruim", map[string]string{
@@ -319,11 +319,11 @@ func TestErrorsAreOrderedByServiceName(t *testing.T) {
 
 func TestServicesCollidingOnlyByCaseAreRejected(t *testing.T) {
 	c := cfg(svc("App", map[string]string{
-		"homelab.exposure": "private", "homelab.roles": "casa",
+		"homelab.exposure": "private", "homelab.roles": "staff",
 		"homelab.port": "8080", "homelab.title": "App",
 	}))
 	c.Services["app"] = svc("app", map[string]string{
-		"homelab.exposure": "private", "homelab.roles": "casa",
+		"homelab.exposure": "private", "homelab.roles": "staff",
 		"homelab.port": "8081", "homelab.title": "app",
 	})
 	_, err := Validate(c, testIdentity(), false)

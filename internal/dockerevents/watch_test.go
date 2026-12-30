@@ -35,7 +35,7 @@ func discardLogger() *slog.Logger {
 func TestOnUnhealthyRestartsTheContainer(t *testing.T) {
 	r := &fakeRestarter{}
 	w := &Watcher{Restarter: r, Backoff: Backoff{Min: time.Millisecond, Max: time.Millisecond}, Log: discardLogger()}
-	if err := w.OnUnhealthy(context.Background(), "abc123", "relatorios"); err != nil {
+	if err := w.OnUnhealthy(context.Background(), "abc123", "sample"); err != nil {
 		t.Fatalf("erro inesperado: %v", err)
 	}
 	if len(r.calls) != 1 || r.calls[0] != "abc123" {
@@ -100,8 +100,8 @@ func TestOnUnhealthyReturnsRestartFailure(t *testing.T) {
 // (via %w, so errors.Is still works for callers upstream) instead of being
 // replaced by a generic message, and that the restart is attempted exactly
 // once even when it fails — not zero times (error fabricated without ever
-// calling Restart) and not retried inline (that is the caller loop's job in
-// Task 13, not OnUnhealthy's).
+// calling Restart) and not retried inline (that is the caller loop's job, not
+// OnUnhealthy's).
 func TestOnUnhealthyRestartFailureWrapsTheOriginalError(t *testing.T) {
 	cause := errors.New("sem permissao")
 	r := &fakeRestarter{err: cause}
@@ -130,19 +130,19 @@ func TestOnUnhealthyBackoffGrowsPerServiceAndResetClearsIt(t *testing.T) {
 	r := &fakeRestarter{}
 	w := &Watcher{Restarter: r, Backoff: Backoff{Min: time.Nanosecond, Max: time.Nanosecond}, Log: log}
 
-	if err := w.OnUnhealthy(context.Background(), "c1", "relatorios"); err != nil {
+	if err := w.OnUnhealthy(context.Background(), "c1", "sample"); err != nil {
 		t.Fatalf("erro inesperado: %v", err)
 	}
-	if err := w.OnUnhealthy(context.Background(), "c1", "relatorios"); err != nil {
+	if err := w.OnUnhealthy(context.Background(), "c1", "sample"); err != nil {
 		t.Fatalf("erro inesperado: %v", err)
 	}
 	if !strings.Contains(buf.String(), "tentativa=2") {
 		t.Errorf("esperava a segunda falha do mesmo servico contar como tentativa=2, log: %s", buf.String())
 	}
 
-	w.ResetAttempts("relatorios")
+	w.ResetAttempts("sample")
 	buf.Reset()
-	if err := w.OnUnhealthy(context.Background(), "c1", "relatorios"); err != nil {
+	if err := w.OnUnhealthy(context.Background(), "c1", "sample"); err != nil {
 		t.Fatalf("erro inesperado: %v", err)
 	}
 	if !strings.Contains(buf.String(), "tentativa=1") {

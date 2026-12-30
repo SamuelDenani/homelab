@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-// These lock in the two logsURL/parseImageFlags fixes at the unit level,
+// These lock in the two logsURL fixes at the unit level,
 // independent of any live docker/socket state, so the intent survives even
 // without running the mutation checks by hand.
 
@@ -15,7 +15,7 @@ func TestLogsURLRepeatedFollowFlagStaysIdempotent(t *testing.T) {
 	// `--follow -f` into "...logs?follow?follow", and only the first "?"
 	// starts a query string, so the server's r.URL.Query().Has("follow")
 	// missed it entirely. Building through net/url must not reproduce that.
-	got, err := logsURL("zot", []string{"--follow", "-f"})
+	got, err := logsURL("sample-app", []string{"--follow", "-f"})
 	if err != nil {
 		t.Fatalf("logsURL: %v", err)
 	}
@@ -32,7 +32,7 @@ func TestLogsURLRepeatedFollowFlagStaysIdempotent(t *testing.T) {
 }
 
 func TestLogsURLWithoutFlagsHasNoFollowKey(t *testing.T) {
-	got, err := logsURL("zot", nil)
+	got, err := logsURL("sample-app", nil)
 	if err != nil {
 		t.Fatalf("logsURL: %v", err)
 	}
@@ -46,46 +46,16 @@ func TestLogsURLWithoutFlagsHasNoFollowKey(t *testing.T) {
 }
 
 func TestLogsURLRejectsUnknownFlag(t *testing.T) {
-	_, err := logsURL("zot", []string{"--bogus"})
+	_, err := logsURL("sample-app", []string{"--bogus"})
 	if err == nil || !strings.Contains(err.Error(), "--bogus") {
 		t.Errorf("logsURL com flag desconhecida = %v, quer erro citando a flag", err)
 	}
 }
 
-func TestParseImageFlagsAcceptsEitherOrder(t *testing.T) {
-	ref, sum, err := parseImageFlags([]string{"--sha256", "abc123", "--as", "registry.denanis.lan/app:1.0.0"})
-	if err != nil {
-		t.Fatalf("parseImageFlags: %v", err)
-	}
-	if ref != "registry.denanis.lan/app:1.0.0" || sum != "abc123" {
-		t.Errorf("parseImageFlags fora de ordem = ref:%q sum:%q", ref, sum)
-	}
-
-	ref, sum, err = parseImageFlags([]string{"--as", "registry.denanis.lan/app:1.0.0", "--sha256", "abc123"})
-	if err != nil {
-		t.Fatalf("parseImageFlags: %v", err)
-	}
-	if ref != "registry.denanis.lan/app:1.0.0" || sum != "abc123" {
-		t.Errorf("parseImageFlags na ordem = ref:%q sum:%q", ref, sum)
-	}
-}
-
-func TestParseImageFlagsRejectsUnknownToken(t *testing.T) {
-	_, _, err := parseImageFlags([]string{"--as", "ref", "--extra"})
-	if err == nil || !strings.Contains(err.Error(), "--extra") {
-		t.Errorf("parseImageFlags com token desconhecido = %v, quer erro citando o token", err)
-	}
-}
-
-func TestParseImageFlagsMissingValueErrorsInsteadOfPanicking(t *testing.T) {
-	// The original loop was bounded to len(args)-1 specifically to avoid
-	// indexing past the end for a trailing flag with no value. This proves
-	// the replacement guards the same case explicitly instead of relying on
-	// that bound.
-	if _, _, err := parseImageFlags([]string{"--as"}); err == nil {
-		t.Error("--as sem valor deveria ser erro, nao silencio")
-	}
-	if _, _, err := parseImageFlags([]string{"--sha256"}); err == nil {
-		t.Error("--sha256 sem valor deveria ser erro, nao silencio")
+// Nothing here answers forward_auth, so turning it off would serve every
+// auth=session route with no login.
+func TestApplierKeepsForwardAuthOn(t *testing.T) {
+	if !newApplier(false).IncludeForwardAuth {
+		t.Error("IncludeForwardAuth = false: auth=session routes would be open")
 	}
 }

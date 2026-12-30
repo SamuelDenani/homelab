@@ -9,13 +9,13 @@
 	respond "host desconhecido" 421
 }
 
-relatorios-semanais.denanis.lan {
+sample-app.example.test {
 	tls internal
 	@fora not remote_ip 192.168.0.0/16 10.0.0.0/8
 	route {
 		request_header -X-Homelab-User
 		request_header -X-Homelab-Roles
 		respond @fora 403
-		reverse_proxy relatorios-semanais:8080
+		reverse_proxy sample-app:8080
 	}
 }

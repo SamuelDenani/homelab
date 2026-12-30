@@ -3,28 +3,28 @@
   "services": {
     "caddy": {
       "image": "caddy:2-alpine",
-      "networks": {"net_relatorios": null, "net_portal": null, "net_alpha": null}
+      "networks": {"net_sample": null, "net_portal": null, "net_alpha": null}
     },
-    "relatorios-semanais": {
-      "image": "registry.denanis.lan/relatorios-semanais:1.0.0",
-      "networks": {"net_relatorios": null},
-      "secrets": [{"source": "relatorios_token"}],
+    "sample-app": {
+      "image": "registry.example.test/sample-app:1.0.0",
+      "networks": {"net_sample": null},
+      "secrets": [{"source": "sample_token"}],
       "labels": {
         "homelab.exposure": "private",
-        "homelab.roles": "casa",
+        "homelab.roles": "staff",
         "homelab.port": "8080",
-        "homelab.title": "Relatorios semanais"
+        "homelab.title": "Sample App"
       }
     },
     "construido": {
       "build": {"context": "."},
       "image": "local/construido",
-      "networks": {"net_relatorios": null}
+      "networks": {"net_sample": null}
     }
   },
-  "networks": {"net_relatorios": {}, "net_portal": {}, "net_alpha": {}, "net_orfa": {}},
+  "networks": {"net_sample": {}, "net_portal": {}, "net_alpha": {}, "net_orfa": {}},
   "secrets": {
-    "relatorios_token": {"file": "/run/homelab/secrets/relatorios_token"},
+    "sample_token": {"file": "/run/homelab/secrets/sample_token"},
     "segredo_orfao": {"file": "/run/homelab/secrets/segredo_orfao"}
   }
 }

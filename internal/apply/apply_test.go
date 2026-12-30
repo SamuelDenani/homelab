@@ -10,8 +10,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"homelab/internal/portalview"
 )
 
 type fakeRunner struct {
@@ -30,15 +28,12 @@ func TestApplyDoesNotWriteOrRunWhenValidationFails(t *testing.T) {
 	r := &fakeRunner{}
 	wrote := false
 	a := &Applier{
-		Runner:     r,
-		SecretsDir: t.TempDir(),
-		LockFile:   filepath.Join(t.TempDir(), "apply.lock"),
-		CaddyFile:  existingCaddyfile(t),
-		PortalView: filepath.Join(t.TempDir(), "portal.json"),
-		WriteFile:  func(string, []byte, os.FileMode) error { wrote = true; return nil },
-		resolve:    stubResolveInvalid,
-		identity:   stubIdentity,
-		secrets:    stubSecrets,
+		Runner:    r,
+		LockFile:  filepath.Join(t.TempDir(), "apply.lock"),
+		CaddyFile: existingCaddyfile(t),
+		WriteFile: func(string, []byte, os.FileMode) error { wrote = true; return nil },
+		resolve:   stubResolveInvalid,
+		identity:  stubIdentity,
 	}
 	if _, err := a.Apply(context.Background()); err == nil {
 		t.Fatal("esperava erro de validacao")
@@ -51,40 +46,6 @@ func TestApplyDoesNotWriteOrRunWhenValidationFails(t *testing.T) {
 	}
 }
 
-func TestApplyDoesNotTouchSecretsWhenValidationFails(t *testing.T) {
-	// A mensagem de erro promete "nada foi alterado". Este teste e o que torna
-	// essa promessa verdadeira: com config invalida, o diretorio de segredos
-	// nao pode ganhar nem perder arquivo nenhum.
-	dir := t.TempDir()
-	obsoleto := filepath.Join(dir, "sobrou-de-antes")
-	if err := os.WriteFile(obsoleto, []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	a := &Applier{
-		Runner:        &fakeRunner{},
-		SecretsDir:    dir,
-		LockFile:      filepath.Join(t.TempDir(), "apply.lock"),
-		CaddyFile:     existingCaddyfile(t),
-		PortalView:    filepath.Join(t.TempDir(), "portal.json"),
-		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
-		ValidateCaddy: func(context.Context, string) error { return nil },
-		Rename:        func(string, string) error { return nil },
-		resolve:       stubResolveInvalid,
-		identity:      stubIdentity,
-		secrets:       stubSecrets,
-	}
-	if _, err := a.Apply(context.Background()); err == nil {
-		t.Fatal("esperava erro de validacao")
-	}
-	if _, err := os.Stat(obsoleto); err != nil {
-		t.Error("config invalida apagou um segredo existente - a ordem foi violada")
-	}
-	entries, _ := os.ReadDir(dir)
-	if len(entries) != 1 {
-		t.Errorf("diretorio de segredos tem %d arquivos, quer 1: nada pode ter sido escrito", len(entries))
-	}
-}
-
 // TestApplySuccessPathCallsWriteUpAndReload exercises the success path of
 // Apply end to end (Managed/Caddyfile content, WriteFile called, Up and
 // ReloadCaddy called). It does NOT prove any relative order between
@@ -92,17 +53,15 @@ func TestApplyDoesNotTouchSecretsWhenValidationFails(t *testing.T) {
 // ("...WritesCaddyfileBeforeComposeUp") claimed exactly that ordering, which
 // was false: fakeRunner.Up and fakeRunner.ReloadCaddy only flip booleans, so
 // this test would still pass if Apply called Runner.Up before WriteFile.
-// TestApplyOrdersWriteThenUpThenRenameThenReload is the test that actually
+// TestApplyOrdersValidateThenUpThenRegister is the test that actually
 // catches an inversion.
 func TestApplySuccessPathCallsWriteUpAndReload(t *testing.T) {
 	r := &fakeRunner{}
 	var order []string
 	a := &Applier{
-		Runner:     r,
-		SecretsDir: t.TempDir(),
-		LockFile:   filepath.Join(t.TempDir(), "apply.lock"),
-		CaddyFile:  existingCaddyfile(t),
-		PortalView: filepath.Join(t.TempDir(), "portal.json"),
+		Runner:    r,
+		LockFile:  filepath.Join(t.TempDir(), "apply.lock"),
+		CaddyFile: existingCaddyfile(t),
 		WriteFile: func(string, []byte, os.FileMode) error {
 			order = append(order, "write")
 			return nil
@@ -111,7 +70,6 @@ func TestApplySuccessPathCallsWriteUpAndReload(t *testing.T) {
 		Rename:        func(string, string) error { return nil },
 		resolve:       stubResolveValid,
 		identity:      stubIdentity,
-		secrets:       stubSecrets,
 	}
 	res, err := a.Apply(context.Background())
 	if err != nil {
@@ -120,7 +78,7 @@ func TestApplySuccessPathCallsWriteUpAndReload(t *testing.T) {
 	if len(res.Managed) != 1 {
 		t.Fatalf("gerenciados = %d", len(res.Managed))
 	}
-	if !strings.Contains(res.Caddyfile, "denanis.lan") {
+	if !strings.Contains(res.Caddyfile, "example.test") {
 		t.Error("Caddyfile nao contem o dominio")
 	}
 	if !r.upCalled || !r.reloadCalled {
@@ -139,7 +97,6 @@ func TestValidateNeverWritesNorRuns(t *testing.T) {
 		WriteFile: func(string, []byte, os.FileMode) error { wrote = true; return nil },
 		resolve:   stubResolveValid,
 		identity:  stubIdentity,
-		secrets:   stubSecrets,
 	}
 	if _, err := a.Validate(context.Background()); err != nil {
 		t.Fatalf("erro inesperado: %v", err)
@@ -153,16 +110,13 @@ func TestApplyPropagatesComposeFailure(t *testing.T) {
 	r := &fakeRunner{upErr: errors.New("healthcheck nunca passou")}
 	a := &Applier{
 		Runner:        r,
-		SecretsDir:    t.TempDir(),
 		LockFile:      filepath.Join(t.TempDir(), "apply.lock"),
 		CaddyFile:     existingCaddyfile(t),
-		PortalView:    filepath.Join(t.TempDir(), "portal.json"),
 		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
 		ValidateCaddy: func(context.Context, string) error { return nil },
 		Rename:        func(string, string) error { return nil },
 		resolve:       stubResolveValid,
 		identity:      stubIdentity,
-		secrets:       stubSecrets,
 	}
 	_, err := a.Apply(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "healthcheck") {
@@ -184,8 +138,8 @@ type orderingRunner struct {
 func (r *orderingRunner) Up(context.Context, []string) error { r.record("up"); return nil }
 func (r *orderingRunner) ReloadCaddy(context.Context) error  { r.record("reload"); return nil }
 
-// TestApplyOrdersWriteThenUpThenRenameThenReload also records Rename into the
-// same order slice, not just Up/ReloadCaddy: Up must run before Rename (Up
+// TestApplyOrdersValidateThenUpThenRegister records validation and Rename into
+// the same order slice, not just Up/ReloadCaddy: Up must run before Rename (Up
 // depends only on a.Files, never on the Caddyfile, and installing the
 // candidate before Up confirms success would leave a broken Caddyfile on
 // disk for a cold start to pick up if the container restarted for an
@@ -193,32 +147,32 @@ func (r *orderingRunner) ReloadCaddy(context.Context) error  { r.record("reload"
 // Without tracking Rename here, this test would keep passing even if Rename
 // moved back to before Up, because neither WriteFile nor Runner ever observe
 // Rename running.
-func TestApplyOrdersWriteThenUpThenRenameThenReload(t *testing.T) {
+func TestApplyOrdersValidateThenUpThenRegister(t *testing.T) {
 	var order []string
 	r := &orderingRunner{record: func(s string) { order = append(order, s) }}
 	a := &Applier{
-		Runner:     r,
-		SecretsDir: t.TempDir(),
-		LockFile:   filepath.Join(t.TempDir(), "apply.lock"),
-		CaddyFile:  existingCaddyfile(t),
-		PortalView: filepath.Join(t.TempDir(), "portal.json"),
+		Runner:    r,
+		LockFile:  filepath.Join(t.TempDir(), "apply.lock"),
+		CaddyFile: existingCaddyfile(t),
 		WriteFile: func(string, []byte, os.FileMode) error {
 			order = append(order, "write")
 			return nil
 		},
-		ValidateCaddy: func(context.Context, string) error { return nil },
+		ValidateCaddy: func(context.Context, string) error {
+			order = append(order, "validate")
+			return nil
+		},
 		Rename: func(string, string) error {
 			order = append(order, "rename")
 			return nil
 		},
 		resolve:  stubResolveValid,
 		identity: stubIdentity,
-		secrets:  stubSecrets,
 	}
 	if _, err := a.Apply(context.Background()); err != nil {
 		t.Fatalf("erro inesperado: %v", err)
 	}
-	want := []string{"write", "up", "rename", "reload"}
+	want := []string{"write", "validate", "up", "rename", "reload"}
 	if len(order) != len(want) {
 		t.Fatalf("ordem = %v, quer %v", order, want)
 	}
@@ -226,68 +180,6 @@ func TestApplyOrdersWriteThenUpThenRenameThenReload(t *testing.T) {
 		if order[i] != want[i] {
 			t.Fatalf("ordem = %v, quer %v", order, want)
 		}
-	}
-}
-
-// TestApplyMaterializesIntoTheConfiguredDirectory is a security property, not
-// a convenience one: Materialize deletes anything in its target directory
-// that the config does not ask for, so a test (or a misconfigured Applier)
-// pointed at the real /run/homelab/secrets would destroy live secrets.
-// SecretsDir must be configurable, and Apply must actually use it instead of
-// the paths constant.
-func TestApplyMaterializesIntoTheConfiguredDirectory(t *testing.T) {
-	dir := t.TempDir()
-	r := &fakeRunner{}
-	a := &Applier{
-		Runner:        r,
-		SecretsDir:    dir,
-		LockFile:      filepath.Join(t.TempDir(), "apply.lock"),
-		CaddyFile:     existingCaddyfile(t),
-		PortalView:    filepath.Join(t.TempDir(), "portal.json"),
-		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
-		ValidateCaddy: func(context.Context, string) error { return nil },
-		Rename:        func(string, string) error { return nil },
-		resolve:       stubResolveValid,
-		identity:      stubIdentity,
-		secrets:       stubSecrets,
-	}
-	if _, err := a.Apply(context.Background()); err != nil {
-		t.Fatalf("erro inesperado: %v", err)
-	}
-	if _, err := os.Stat("/run/homelab/secrets"); err == nil {
-		t.Error("Apply tocou o diretorio real de segredos em vez do configurado")
-	}
-}
-
-// TestApplyWritesTheResolvedSecretToDisk closes a gap a mutation found: with
-// stubResolveValid leaving the top-level Config.Secrets nil, swapping
-// Materialize(a.SecretsDir, cfg.Secrets) for Materialize(a.SecretsDir, nil)
-// passed the whole suite. Without this test, nothing proves Apply forwards
-// the right list or that the content actually reaches disk.
-func TestApplyWritesTheResolvedSecretToDisk(t *testing.T) {
-	dir := t.TempDir()
-	a := &Applier{
-		Runner:        &fakeRunner{},
-		SecretsDir:    dir,
-		LockFile:      filepath.Join(t.TempDir(), "apply.lock"),
-		CaddyFile:     existingCaddyfile(t),
-		PortalView:    filepath.Join(t.TempDir(), "portal.json"),
-		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
-		ValidateCaddy: func(context.Context, string) error { return nil },
-		Rename:        func(string, string) error { return nil },
-		resolve:       stubResolveValid,
-		identity:      stubIdentity,
-		secrets:       stubSecrets,
-	}
-	if _, err := a.Apply(context.Background()); err != nil {
-		t.Fatalf("erro inesperado: %v", err)
-	}
-	b, err := os.ReadFile(filepath.Join(dir, "relatorios_token"))
-	if err != nil {
-		t.Fatalf("segredo nao chegou ao disco: %v", err)
-	}
-	if string(b) != "abc" {
-		t.Errorf("conteudo = %q, quer %q", b, "abc")
 	}
 }
 
@@ -302,16 +194,13 @@ func TestInvalidGeneratedCaddyfileIsNotInstalled(t *testing.T) {
 	renamed := false
 	a := &Applier{
 		Runner:        r,
-		SecretsDir:    t.TempDir(),
 		LockFile:      filepath.Join(t.TempDir(), "apply.lock"),
 		CaddyFile:     existingCaddyfile(t),
-		PortalView:    filepath.Join(t.TempDir(), "portal.json"),
 		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
 		ValidateCaddy: func(context.Context, string) error { return errors.New("caddy: sintaxe invalida") },
 		Rename:        func(string, string) error { renamed = true; return nil },
 		resolve:       stubResolveValid,
 		identity:      stubIdentity,
-		secrets:       stubSecrets,
 	}
 	_, err := a.Apply(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "roteamento anterior foi mantido") {
@@ -328,22 +217,19 @@ func TestInvalidGeneratedCaddyfileIsNotInstalled(t *testing.T) {
 func TestFailedComposeUpLeavesTheActiveCaddyfileUntouched(t *testing.T) {
 	// O caddy em memoria nao e afetado na hora, porque ReloadCaddy nao chega a
 	// rodar. Mas se o container reiniciar por motivo externo — OOM, reboot, ou
-	// o restart-de-unhealthy da Task 9 — ele le o Caddyfile DO DISCO no cold
+	// o restart-de-unhealthy — ele le o Caddyfile DO DISCO no cold
 	// start. Instalar antes de o up confirmar deixaria a config quebrada
 	// esperando um evento nao relacionado para se manifestar.
 	renamed := false
 	a := &Applier{
 		Runner:        &fakeRunner{upErr: errors.New("healthcheck nunca passou")},
-		SecretsDir:    t.TempDir(),
 		LockFile:      filepath.Join(t.TempDir(), "apply.lock"),
 		CaddyFile:     existingCaddyfile(t),
-		PortalView:    filepath.Join(t.TempDir(), "portal.json"),
 		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
 		ValidateCaddy: func(context.Context, string) error { return nil },
 		Rename:        func(string, string) error { renamed = true; return nil },
 		resolve:       stubResolveValid,
 		identity:      stubIdentity,
-		secrets:       stubSecrets,
 	}
 	if _, err := a.Apply(context.Background()); err == nil {
 		t.Fatal("esperava a falha do compose up")
@@ -362,11 +248,9 @@ func TestApplyIsSerializedAgainstItself(t *testing.T) {
 	dir := t.TempDir()
 	var ativos, pico int32
 	a := &Applier{
-		Runner:     &fakeRunner{},
-		SecretsDir: t.TempDir(),
-		LockFile:   filepath.Join(dir, "apply.lock"),
-		CaddyFile:  existingCaddyfile(t),
-		PortalView: filepath.Join(t.TempDir(), "portal.json"),
+		Runner:    &fakeRunner{},
+		LockFile:  filepath.Join(dir, "apply.lock"),
+		CaddyFile: existingCaddyfile(t),
 		WriteFile: func(string, []byte, os.FileMode) error {
 			n := atomic.AddInt32(&ativos, 1)
 			if n > atomic.LoadInt32(&pico) {
@@ -380,7 +264,6 @@ func TestApplyIsSerializedAgainstItself(t *testing.T) {
 		Rename:        func(string, string) error { return nil },
 		resolve:       stubResolveValid,
 		identity:      stubIdentity,
-		secrets:       stubSecrets,
 	}
 
 	const n = 4
@@ -415,16 +298,13 @@ func TestApplyRefusesWhenAnotherProcessHoldsTheLock(t *testing.T) {
 
 	a := &Applier{
 		Runner:        &fakeRunner{},
-		SecretsDir:    t.TempDir(),
 		LockFile:      lock,
 		CaddyFile:     existingCaddyfile(t),
-		PortalView:    filepath.Join(t.TempDir(), "portal.json"),
 		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
 		ValidateCaddy: func(context.Context, string) error { return nil },
 		Rename:        func(string, string) error { return nil },
 		resolve:       stubResolveValid,
 		identity:      stubIdentity,
-		secrets:       stubSecrets,
 	}
 	_, err = a.Apply(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "apply em andamento") {
@@ -471,10 +351,8 @@ func TestApplyWritesABootstrapCaddyfileOnFirstRun(t *testing.T) {
 				existiaAntesDoUp = err == nil
 			}
 		}},
-		SecretsDir: t.TempDir(),
-		LockFile:   filepath.Join(dir, "apply.lock"),
-		CaddyFile:  caddyfile,
-		PortalView: filepath.Join(dir, "portal.json"),
+		LockFile:  filepath.Join(dir, "apply.lock"),
+		CaddyFile: caddyfile,
 		WriteFile: func(name string, b []byte, _ os.FileMode) error {
 			escritos[name] = string(b)
 			return os.WriteFile(name, b, 0o644)
@@ -483,7 +361,6 @@ func TestApplyWritesABootstrapCaddyfileOnFirstRun(t *testing.T) {
 		Rename:        os.Rename,
 		resolve:       stubResolveValid,
 		identity:      stubIdentity,
-		secrets:       stubSecrets,
 	}
 	if _, err := a.Apply(context.Background()); err != nil {
 		t.Fatalf("erro inesperado: %v", err)
@@ -498,173 +375,32 @@ func TestApplyWritesABootstrapCaddyfileOnFirstRun(t *testing.T) {
 	if !strings.Contains(boot, ":443 {") {
 		t.Errorf("o bootstrap nao tem o bloco catch-all:\n%s", boot)
 	}
-	if strings.Contains(boot, "relatorios-semanais") {
+	if strings.Contains(boot, "sample-app") {
 		t.Errorf("o bootstrap contem servico: um Up que falhasse deixaria rota para container que nao subiu:\n%s", boot)
 	}
 }
 
-func TestApplyWritesThePortalViewAfterSuccess(t *testing.T) {
-	// O portal e outro processo e nao le YAML. A view e o unico canal, e ela
-	// so pode refletir uma config que de fato subiu — por isso e escrita
-	// depois do reload, nao antes.
-	dir := t.TempDir()
-	view := filepath.Join(dir, "portal.json")
+func TestApplyPropagatesReloadFailure(t *testing.T) {
 	a := &Applier{
-		Runner:        &fakeRunner{},
-		SecretsDir:    t.TempDir(),
-		LockFile:      filepath.Join(dir, "apply.lock"),
-		CaddyFile:     existingCaddyfile(t),
-		PortalView:    view,
-		WriteFile:     os.WriteFile,
-		ValidateCaddy: func(context.Context, string) error { return nil },
-		Rename:        os.Rename,
-		resolve:       stubResolveValid,
-		identity:      stubIdentity,
-		secrets:       stubSecrets,
-	}
-	if _, err := a.Apply(context.Background()); err != nil {
-		t.Fatalf("erro inesperado: %v", err)
-	}
-	v, err := portalview.Load(view)
-	if err != nil {
-		t.Fatalf("view nao foi escrita: %v", err)
-	}
-	if v.Domain != "denanis.lan" {
-		t.Errorf("Domain = %q", v.Domain)
-	}
-	if len(v.Users) == 0 {
-		t.Error("view sem usuarios: o portal nao conseguiria autenticar ninguem")
-	}
-}
-
-func TestApplyDoesNotWriteThePortalViewWhenValidationFails(t *testing.T) {
-	// A view descreve o que esta roteado. Escreve-la a partir de uma config
-	// recusada faria a sidebar anunciar servico que nao existe.
-	dir := t.TempDir()
-	view := filepath.Join(dir, "portal.json")
-	a := &Applier{
-		Runner:        &fakeRunner{},
-		SecretsDir:    t.TempDir(),
-		LockFile:      filepath.Join(dir, "apply.lock"),
-		CaddyFile:     existingCaddyfile(t),
-		PortalView:    view,
-		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
-		ValidateCaddy: func(context.Context, string) error { return nil },
-		Rename:        func(string, string) error { return nil },
-		resolve:       stubResolveInvalid,
-		identity:      stubIdentity,
-		secrets:       stubSecrets,
-	}
-	if _, err := a.Apply(context.Background()); err == nil {
-		t.Fatal("esperava erro de validacao")
-	}
-	if _, err := os.Stat(view); !os.IsNotExist(err) {
-		t.Error("a view foi escrita apesar de a config ter sido recusada")
-	}
-}
-
-// TestApplyDoesNotWriteThePortalViewWhenReloadFails guards the ordering the
-// other two portal-view tests above cannot: both would still pass if the
-// Build/Write pair moved earlier in Apply, as long as it stayed after
-// resolve. ReloadCaddy is the step immediately before the write, so a fake
-// runner that fails it is the tightest check available that the view is
-// written after, not before, the config is actually serving.
-func TestApplyDoesNotWriteThePortalViewWhenReloadFails(t *testing.T) {
-	dir := t.TempDir()
-	view := filepath.Join(dir, "portal.json")
-	a := &Applier{
-		Runner:        &fakeRunner{reloadErr: errors.New("caddy nao respondeu ao reload")},
-		SecretsDir:    t.TempDir(),
-		LockFile:      filepath.Join(dir, "apply.lock"),
-		CaddyFile:     existingCaddyfile(t),
-		PortalView:    view,
-		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
-		ValidateCaddy: func(context.Context, string) error { return nil },
-		Rename:        func(string, string) error { return nil },
-		resolve:       stubResolveValid,
-		identity:      stubIdentity,
-		secrets:       stubSecrets,
-	}
-	if _, err := a.Apply(context.Background()); err == nil {
-		t.Fatal("esperava erro de reload")
-	}
-	if _, err := os.Stat(view); !os.IsNotExist(err) {
-		t.Error("a view foi escrita apesar de o reload do caddy ter falhado")
-	}
-}
-
-// TestApplyFailsWhenThePortalViewCannotBeBuilt closes a gap a mutation
-// found: swapping the "montando a view do portal" error for a silently-empty
-// view passed the whole suite, because nothing forced portalview.Build to
-// fail and checked that Apply surfaces it. By this point Up and ReloadCaddy
-// have both already succeeded - the fakeRunner assertions below are the
-// point of the test, not an afterthought: the services are live, and only
-// the view failed to come out of it.
-func TestApplyFailsWhenThePortalViewCannotBeBuilt(t *testing.T) {
-	r := &fakeRunner{}
-	a := &Applier{
-		Runner:        r,
-		SecretsDir:    t.TempDir(),
+		Runner:        &fakeRunner{reloadErr: errors.New("reload timed out")},
 		LockFile:      filepath.Join(t.TempDir(), "apply.lock"),
 		CaddyFile:     existingCaddyfile(t),
-		PortalView:    filepath.Join(t.TempDir(), "portal.json"),
-		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
-		ValidateCaddy: func(context.Context, string) error { return nil },
-		Rename:        func(string, string) error { return nil },
-		resolve:       stubResolveValid,
-		identity:      stubIdentityWithUnresolvablePassword,
-		secrets:       stubSecrets,
-	}
-	_, err := a.Apply(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "view do portal") {
-		t.Fatalf("erro = %v, quer mencionar a view do portal", err)
-	}
-	if !r.upCalled || !r.reloadCalled {
-		t.Errorf("upCalled=%v reloadCalled=%v, quer os dois true: os servicos ja subiram e o roteamento ja esta valendo quando a view falha", r.upCalled, r.reloadCalled)
-	}
-}
-
-// TestApplyFailsWhenThePortalViewCannotBeWritten closes the same kind of gap
-// as the test above, for portalview.Write instead of portalview.Build: a
-// mutation that replaced the "escrevendo a view do portal" error with
-// ignoring the write error passed the whole suite. PortalView here points
-// under a regular file, so portalview.Write's MkdirAll fails with ENOTDIR -
-// the simplest deterministic way to make Write fail without touching real
-// permissions. As above, Up and ReloadCaddy having already run is the point:
-// the services are live and only the write is what failed.
-func TestApplyFailsWhenThePortalViewCannotBeWritten(t *testing.T) {
-	dir := t.TempDir()
-	blocker := filepath.Join(dir, "bloqueado")
-	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	r := &fakeRunner{}
-	a := &Applier{
-		Runner:        r,
-		SecretsDir:    t.TempDir(),
-		LockFile:      filepath.Join(t.TempDir(), "apply.lock"),
-		CaddyFile:     existingCaddyfile(t),
-		PortalView:    filepath.Join(blocker, "portal.json"),
 		WriteFile:     func(string, []byte, os.FileMode) error { return nil },
 		ValidateCaddy: func(context.Context, string) error { return nil },
 		Rename:        func(string, string) error { return nil },
 		resolve:       stubResolveValid,
 		identity:      stubIdentity,
-		secrets:       stubSecrets,
 	}
 	_, err := a.Apply(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "view do portal") {
-		t.Fatalf("erro = %v, quer mencionar a view do portal", err)
-	}
-	if !r.upCalled || !r.reloadCalled {
-		t.Errorf("upCalled=%v reloadCalled=%v, quer os dois true: os servicos ja subiram e o roteamento ja esta valendo quando a view falha", r.upCalled, r.reloadCalled)
+	if err == nil || !strings.Contains(err.Error(), "reload timed out") {
+		t.Fatalf("error = %v, want the reload failure", err)
 	}
 }
 
 // existingCaddyfile devolve o caminho de um Caddyfile ja escrito. Os testes que
 // afirmam a ORDEM do regime permanente nao podem tambem disparar a escrita de
 // bootstrap da primeira aplicacao, senao o registro de passos vira
-// [write write up rename reload] e a assercao passa a medir duas coisas.
+// [write write validate up rename reload] e a assercao passa a medir duas coisas.
 func existingCaddyfile(t *testing.T) string {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), "Caddyfile")

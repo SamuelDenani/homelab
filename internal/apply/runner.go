@@ -20,9 +20,7 @@ func (ExecRunner) Up(ctx context.Context, files []string) error {
 		args = append(args, "-f", f)
 	}
 	// --wait-timeout has no default: without it, --wait blocks forever on a
-	// service that never becomes healthy. Neither caddy nor zot declares a
-	// healthcheck today, so this is latent in Marco 1 — it bites the moment
-	// Marco 2's pilot service adds one, and the symptom would be the worst
+	// service that never becomes healthy, and the symptom would be the worst
 	// kind: boot stuck AND homelab status/logs unavailable to explain why
 	// (mitigated separately by starting the API before this call runs).
 	args = append(args, "up", "-d", "--wait", "--wait-timeout", "120", "--remove-orphans")

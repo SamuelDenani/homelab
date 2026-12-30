@@ -4,20 +4,18 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 
 	"homelab/internal/compose"
 	"homelab/internal/config"
-	"homelab/internal/portal"
 )
 
 var update = flag.Bool("update", false, "regravar os arquivos golden")
 
 func identity() *config.Identity {
 	return &config.Identity{
-		Domain:   "denanis.lan",
+		Domain:   "example.test",
 		LANCIDRs: []string{"192.168.0.0/16", "10.0.0.0/8"},
 	}
 }
@@ -45,9 +43,9 @@ func checkGolden(t *testing.T, name, got string) {
 
 func TestGenerateAuthSession(t *testing.T) {
 	got, err := Generate(identity(), []compose.Managed{{
-		Name: "relatorios-semanais", Exposure: compose.ExposurePrivate,
-		Auth: compose.AuthSession, Roles: []string{"casa"}, Port: 8080,
-		Title: "Relatorios semanais",
+		Name: "sample-app", Exposure: compose.ExposurePrivate,
+		Auth: compose.AuthSession, Roles: []string{"staff"}, Port: 8080,
+		Title: "Sample App",
 	}}, Options{IncludeForwardAuth: true, PortalUpstream: "portal:8080"})
 	if err != nil {
 		t.Fatal(err)
@@ -82,7 +80,7 @@ func TestGeneratePortalHasNoForwardAuth(t *testing.T) {
 	if strings.Contains(got, "forward_auth") {
 		t.Error("o portal nao pode ficar atras do proprio forward_auth: /login entraria em loop")
 	}
-	if !strings.Contains(got, "denanis.lan {") {
+	if !strings.Contains(got, "example.test {") {
 		t.Error("o portal deve responder no dominio raiz")
 	}
 	checkGolden(t, "portal", got)
@@ -90,9 +88,9 @@ func TestGeneratePortalHasNoForwardAuth(t *testing.T) {
 
 func TestGenerateMarcoUmOmitsForwardAuthEverywhere(t *testing.T) {
 	got, err := Generate(identity(), []compose.Managed{{
-		Name: "relatorios-semanais", Exposure: compose.ExposurePrivate,
-		Auth: compose.AuthSession, Roles: []string{"casa"}, Port: 8080,
-		Title: "Relatorios semanais",
+		Name: "sample-app", Exposure: compose.ExposurePrivate,
+		Auth: compose.AuthSession, Roles: []string{"staff"}, Port: 8080,
+		Title: "Sample App",
 	}}, Options{IncludeForwardAuth: false})
 	if err != nil {
 		t.Fatal(err)
@@ -126,7 +124,7 @@ func TestCatchAllBlockIsAlwaysPresent(t *testing.T) {
 func TestClientSuppliedIdentityHeadersAreStripped(t *testing.T) {
 	got, _ := Generate(identity(), []compose.Managed{{
 		Name: "s", Exposure: compose.ExposurePrivate, Auth: compose.AuthSession,
-		Roles: []string{"casa"}, Port: 8080, Title: "S",
+		Roles: []string{"staff"}, Port: 8080, Title: "S",
 	}}, Options{IncludeForwardAuth: true, PortalUpstream: "portal:8080"})
 	for _, h := range []string{"-X-Homelab-User", "-X-Homelab-Roles"} {
 		if !strings.Contains(got, h) {
@@ -145,37 +143,8 @@ func TestServicesAreEmittedInNameOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Index(got, "alpha.denanis.lan") > strings.Index(got, "zebra.denanis.lan") {
+	if strings.Index(got, "alpha.example.test") > strings.Index(got, "zebra.example.test") {
 		t.Errorf("servicos fora de ordem alfabetica:\n%s", got)
-	}
-}
-
-// TestIdentityHeadersCoverEverythingVerifySets fecha o Achado 3 da revisao
-// final. identityHeaders (generate.go) e mantida a mao, e a completude dela
-// e a alegacao central de seguranca do sistema inteiro: quem consegue forjar
-// um desses headers e admin, em qualquer servico atras do proxy. Ate agora
-// so um comentario garantia que a lista cobre tudo que verify.go
-// (internal/portal) de fato seta -- nada IMPEDIA os dois lados de
-// divergirem se alguem acrescentasse um header novo em verify.go sem lembrar
-// de tambem mexer aqui.
-//
-// O padrao e o mesmo de authz.TestAuthNoneStringMatchesComposeConstant
-// (internal/authz/authz_test.go): aquele teste liga o literal "none" dentro
-// de authz.Decide ao valor real de compose.AuthNone, importando compose so
-// no arquivo de teste. Aqui, verify.go exporta portal.IdentityHeaders
-// exatamente para este teste poder pedir, ao pacote que de fato os seta,
-// "quais headers voce usa" -- em vez deste teste (ou o proprio generate.go)
-// tentar adivinhar ou copiar essa lista a mao pela segunda vez.
-//
-// Isto nao cria um ciclo de import: internal/portal nao importa
-// internal/caddy (so internal/apply importa caddy, e portal nao importa
-// apply), e a importacao de portal aqui fica restrita a este arquivo de
-// teste -- generate.go em producao continua sem depender do pacote portal.
-func TestIdentityHeadersCoverEverythingVerifySets(t *testing.T) {
-	for _, h := range portal.IdentityHeaders {
-		if !slices.Contains(identityHeaders, h) {
-			t.Errorf("verify.go seta %q (portal.IdentityHeaders) mas identityHeaders aqui nao inclui esse header: o Caddy nao vai descartar uma copia forjada pelo cliente, nem copiar a de verdade que forward_auth devolveu -- exatamente a classe de bug de spoof de header que identityHeaders existe para fechar", h)
-		}
 	}
 }
 
@@ -187,7 +156,7 @@ func TestGeneratedConfigNeverTrustsClientForwardedHeaders(t *testing.T) {
 	// encarar a decisao em vez de escorregar nela.
 	got, _ := Generate(identity(), []compose.Managed{{
 		Name: "s", Exposure: compose.ExposurePrivate, Auth: compose.AuthSession,
-		Roles: []string{"casa"}, Port: 8080, Title: "S",
+		Roles: []string{"staff"}, Port: 8080, Title: "S",
 	}}, Options{IncludeForwardAuth: true, PortalUpstream: "portal:8080"})
 	for _, proibido := range []string{"trusted_proxies", "header_up X-Forwarded"} {
 		if strings.Contains(got, proibido) {

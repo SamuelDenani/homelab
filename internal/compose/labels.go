@@ -138,7 +138,7 @@ func validateService(s Service, id *config.Identity, caddyNets []string, devMode
 	}
 
 	if s.Build != nil && !devMode {
-		fail("tem `build:`, que so e permitido no modo dev. No Pi nunca se builda imagem")
+		fail("tem `build:`, que so e permitido no modo dev")
 	}
 
 	m := Managed{Name: s.Name, Networks: s.Networks, Auth: AuthSession}

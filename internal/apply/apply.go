@@ -16,7 +16,6 @@ import (
 	"homelab/internal/compose"
 	"homelab/internal/config"
 	"homelab/internal/paths"
-	"homelab/internal/portalview"
 )
 
 type Runner interface {
@@ -50,29 +49,17 @@ type Applier struct {
 	// never touch the real /etc/homelab/Caddyfile.
 	Rename func(oldpath, newpath string) error
 
-	// SecretsDir is where secrets are materialized. It is a field, not the
-	// paths constant, because Materialize deletes anything in that directory
-	// that the config does not ask for: a test pointed at the real
-	// /run/homelab/secrets would destroy live secrets.
-	SecretsDir string
-
 	// LockFile is the advisory lock Apply takes against a concurrent
 	// `homelab apply` run over SSH as a separate process - mu below only
 	// serializes goroutines inside this process, it cannot see another one.
-	// It is a field, not the paths constant, for the same reason SecretsDir
-	// is: a test pointed at the real /run/homelab/apply.lock would collide
-	// with a real daemon holding it.
+	// It is a field, not the paths constant, so that a test never collides
+	// with a real daemon holding /run/homelab/apply.lock.
 	LockFile string
 
 	// CaddyFile is where the generated config is installed. A field, not the
-	// constant, for the same reason SecretsDir and LockFile are: a test
-	// pointed at the real path would fight the running daemon.
+	// constant, for the same reason LockFile is: a test pointed at the real
+	// path would fight the running daemon.
 	CaddyFile string
-
-	// PortalView is where the resolved view for the portal is installed. A
-	// field, like CaddyFile and SecretsDir, so a test never fights the
-	// running daemon over the real path.
-	PortalView string
 
 	// mu serializes Apply against itself. The daemon calls it from two
 	// independent goroutines: the debounce timer and the API's Redeploy
@@ -83,7 +70,6 @@ type Applier struct {
 	// seams for testing
 	resolve  func(context.Context, []string) (*compose.Config, error)
 	identity func(string) (*config.Identity, error)
-	secrets  func(string) (config.Secrets, error)
 }
 
 func New(files []string, devMode, includeForwardAuth bool, runner Runner) *Applier {
@@ -96,22 +82,17 @@ func New(files []string, devMode, includeForwardAuth bool, runner Runner) *Appli
 		WriteFile:          os.WriteFile,
 		ValidateCaddy:      ValidateCaddyfile,
 		Rename:             os.Rename,
-		SecretsDir:         paths.SecretsDir,
 		LockFile:           paths.ApplyLock,
 		CaddyFile:          paths.CaddyFile,
-		PortalView:         paths.PortalView,
 		resolve:            compose.Resolve,
 		identity:           config.LoadIdentity,
-		secrets:            config.LoadSecrets,
 	}
 }
 
 // validateResolved is the shared core of Validate and Apply: given an already
 // resolved config and identity, it decides whether the config is acceptable
 // and renders the Caddyfile that would result. It has no side effects of its
-// own. Apply resolves the config once, for materializing secrets, and passes
-// that same value in here instead of resolving a second time, so one apply
-// cycle never shells out to `docker compose config` twice.
+// own.
 func (a *Applier) validateResolved(id *config.Identity, cfg *compose.Config) (*Result, error) {
 	managed, err := compose.Validate(cfg, id, a.DevMode)
 	if err != nil {
@@ -154,8 +135,8 @@ func lockApply(path string) (func(), error) {
 	//
 	// 0750 on purpose, matching RuntimeDirectoryMode in homelabd.service: if
 	// this call is the one that creates /run/homelab, siblings that another
-	// process has to reach - portal.json, the API socket - must not end up
-	// behind a 0700 the operator never chose.
+	// process has to reach, such as the API socket, must not end up behind a
+	// 0700 the operator never chose.
 	if dir := filepath.Dir(path); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o750); err != nil {
 			return nil, fmt.Errorf("criando %s: %w", dir, err)
@@ -193,10 +174,6 @@ func (a *Applier) Apply(ctx context.Context) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	secrets, err := a.secrets(paths.SecretsFile)
-	if err != nil {
-		return nil, err
-	}
 	cfg, err := a.resolve(ctx, a.Files)
 	if err != nil {
 		return nil, err
@@ -204,17 +181,6 @@ func (a *Applier) Apply(ctx context.Context) (*Result, error) {
 
 	res, err := a.validateResolved(id, cfg)
 	if err != nil {
-		return nil, err
-	}
-
-	// Materialize only after validation passed. An earlier draft did it first,
-	// arguing Compose needed the files to resolve `secrets:` sources - measured
-	// and false: `docker compose config` resolves them fine while the files are
-	// missing, and only `docker compose up` needs them. Doing it first meant a
-	// compose.yml with an unrelated label error would still write and DELETE
-	// real files under SecretsDir, which in production is the directory mounted
-	// into running containers - while the error said "nada foi alterado".
-	if err := secrets.Materialize(a.SecretsDir, cfg.Secrets); err != nil {
 		return nil, err
 	}
 
@@ -259,9 +225,9 @@ func (a *Applier) Apply(ctx context.Context) (*Result, error) {
 	// unreloaded in the running caddy process (ReloadCaddy never runs either),
 	// but unchanged on disk. That matters beyond the immediate request: caddy
 	// only rereads the Caddyfile from disk on a cold start, so if the
-	// container restarts for any unrelated reason (an OOM kill on a 1GB box,
-	// `docker restart`, a host reboot, or the unhealthy-restart backoff Task 9
-	// adds) before the next successful apply, it must not come back up
+	// container restarts for any unrelated reason (an OOM kill, `docker
+	// restart`, a host reboot, or the unhealthy-restart backoff) before the
+	// next successful apply, it must not come back up
 	// pointed at a config describing services that never started.
 	if err := a.Runner.Up(ctx, a.Files); err != nil {
 		return nil, fmt.Errorf("docker compose up falhou: %w", err)
@@ -273,21 +239,5 @@ func (a *Applier) Apply(ctx context.Context) (*Result, error) {
 		return nil, fmt.Errorf("recarregando o caddy: %w", err)
 	}
 
-	// Written last, and only on success: the view describes what is routed and
-	// serving. Writing it earlier would let the sidebar announce a service that
-	// the apply then failed to bring up.
-	//
-	// By this point Up, Rename and ReloadCaddy have all already succeeded:
-	// the services are running and the new routing is live. A failure here
-	// is not "nada foi alterado" like the sibling error above - it is a
-	// partial success, and the message below says so, so an operator reading
-	// it knows the deploy itself worked and only the portal's view is stale.
-	view, err := portalview.Build(id, secrets, res.Managed)
-	if err != nil {
-		return nil, fmt.Errorf("servicos no ar e roteamento ja esta valendo, mas a view do portal nao pode ser montada: %w", err)
-	}
-	if err := portalview.Write(a.PortalView, view); err != nil {
-		return nil, fmt.Errorf("servicos no ar e roteamento ja esta valendo, mas a view do portal nao pode ser escrita: %w", err)
-	}
 	return res, nil
 }

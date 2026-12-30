@@ -9,7 +9,7 @@
 	respond "host desconhecido" 421
 }
 
-painel.denanis.lan {
+painel.example.test {
 	tls internal
 	@fora not remote_ip 192.168.0.0/16 10.0.0.0/8
 	route {

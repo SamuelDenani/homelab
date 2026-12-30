@@ -21,7 +21,6 @@ func usage() string {
   homelab apply                           forca um ciclo completo
   homelab status                          estado de cada servico
   homelab logs <servico> [--follow]       tail do log de um servico
-  homelab image import <url|file> --as <ref> [--sha256 <digest>]
 
 Flags globais:
   --dev    inclui o overlay compose.dev.yml e permite ` + "`build:`" + `
@@ -70,8 +69,8 @@ func dispatch(args []string) error {
 	// (it is not "--dev" at args[0] anymore, so the leading-strip above
 	// never sees it, and none of these four cases forward rest[1:] anywhere)
 	// and run without the dev overlay — a flag that changes behavior must
-	// never be swallowed quietly, the same principle behind rejecting a
-	// repeated --follow and an unrecognized image-import token.
+	// never be swallowed quietly, the same principle behind rejecting an
+	// unknown `logs` flag.
 	switch rest[0] {
 	case "daemon", "validate", "apply", "status":
 		if len(rest) > 1 {
@@ -89,8 +88,6 @@ func dispatch(args []string) error {
 		return runStatus()
 	case "logs":
 		return runLogs(rest[1:])
-	case "image":
-		return runImage(rest[1:])
 	case "help", "-h", "--help":
 		fmt.Print(usage())
 		return nil
