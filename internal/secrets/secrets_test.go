@@ -11,11 +11,11 @@ import (
 	"time"
 
 	"homelab/internal/apps"
-	"homelab/internal/bwstest"
+	"homelab/internal/tooltest"
 )
 
 func TestMain(m *testing.M) {
-	bwstest.Main()
+	tooltest.Main()
 	os.Exit(m.Run())
 }
 
@@ -26,9 +26,9 @@ var (
 	shared = apps.SecretsProject{Name: "shared", ID: "00000000-0000-0000-0000-000000000002", Prefixed: true}
 )
 
-func source(t *testing.T) (Bitwarden, *bwstest.Fake) {
+func source(t *testing.T) (Bitwarden, *tooltest.Fake) {
 	t.Helper()
-	fake := bwstest.New(t)
+	fake := tooltest.New(t, "bws")
 	credentials := t.TempDir()
 	if err := os.WriteFile(filepath.Join(credentials, tokenFile), []byte(token+"\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -63,12 +63,12 @@ func TestCall(t *testing.T) {
 
 func TestOnlyWhatWasAskedFor(t *testing.T) {
 	b, fake := source(t)
-	fake.Has(
-		bwstest.Secret{Key: "API_TOKEN", Value: "alone"},
-		bwstest.Secret{Key: "DEMO_BROKER__API_TOKEN", Value: "ours"},
-		bwstest.Secret{Key: "DEMO_BROKER__OTHER", Value: "not asked"},
-		bwstest.Secret{Key: "DEMO_BROKER__EMPTY"},
-		bwstest.Secret{Key: "DEMO_APP__API_TOKEN", Value: "theirs"},
+	fake.HasSecrets(
+		tooltest.Secret{Key: "API_TOKEN", Value: "alone"},
+		tooltest.Secret{Key: "DEMO_BROKER__API_TOKEN", Value: "ours"},
+		tooltest.Secret{Key: "DEMO_BROKER__OTHER", Value: "not asked"},
+		tooltest.Secret{Key: "DEMO_BROKER__EMPTY"},
+		tooltest.Secret{Key: "DEMO_APP__API_TOKEN", Value: "theirs"},
 	)
 	got, err := fetch(b, shared, "API_TOKEN", "EMPTY", "MISSING")
 	if want := map[string]string{"API_TOKEN": "ours"}; err != nil || !maps.Equal(got, want) {
@@ -82,26 +82,26 @@ func TestOnlyWhatWasAskedFor(t *testing.T) {
 
 func TestRefusals(t *testing.T) {
 	for name, c := range map[string]struct {
-		change func(*Bitwarden, *bwstest.Fake)
+		change func(*Bitwarden, *tooltest.Fake)
 		want   string
 	}{
-		"no credentials folder":  {func(b *Bitwarden, _ *bwstest.Fake) { b.Credentials = "" }, "sobe pelo servico"},
-		"no token in the folder": {func(b *Bitwarden, _ *bwstest.Fake) { b.Credentials = "/nonexistent" }, "sobe pelo servico"},
-		"no bws":                 {func(b *Bitwarden, _ *bwstest.Fake) { b.Path = "/nonexistent" }, "o bws nao esta instalado"},
-		"bws that fails": {func(_ *Bitwarden, f *bwstest.Fake) {
-			f.Answers(bwstest.Answer{Stderr: "Error: 404 for " + token + "\n", Exit: 1})
+		"no credentials folder":  {func(b *Bitwarden, _ *tooltest.Fake) { b.Credentials = "" }, "sobe pelo servico"},
+		"no token in the folder": {func(b *Bitwarden, _ *tooltest.Fake) { b.Credentials = "/nonexistent" }, "sobe pelo servico"},
+		"no bws":                 {func(b *Bitwarden, _ *tooltest.Fake) { b.Path = "/nonexistent" }, "o bws nao esta instalado"},
+		"bws that fails": {func(_ *Bitwarden, f *tooltest.Fake) {
+			f.Answers(tooltest.Answer{Stderr: "Error: 404 for " + token + "\n", Exit: 1})
 		}, "o bws nao leu o projeto shared: Error: 404 for ***"},
-		"bws that hangs": {func(b *Bitwarden, f *bwstest.Fake) {
+		"bws that hangs": {func(b *Bitwarden, f *tooltest.Fake) {
 			b.Timeout = 200 * time.Millisecond
-			f.Answers(bwstest.Answer{Delay: time.Minute})
+			f.Answers(tooltest.Answer{Delay: time.Minute})
 		}, "o bws nao respondeu em 200ms"},
-		"text":      {func(_ *Bitwarden, f *bwstest.Fake) { f.Answers(bwstest.Answer{Stdout: "marked words"}) }, "nao e uma lista"},
-		"null":      {func(_ *Bitwarden, f *bwstest.Fake) { f.Answers(bwstest.Answer{Stdout: "null"}) }, "nao e uma lista"},
-		"an object": {func(_ *Bitwarden, f *bwstest.Fake) { f.Answers(bwstest.Answer{Stdout: `{"key":"marked"}`}) }, "nao e uma lista"},
-		"nothing":   {func(_ *Bitwarden, f *bwstest.Fake) { f.Answers(bwstest.Answer{}) }, "nao e uma lista"},
-		"repeated": {func(_ *Bitwarden, f *bwstest.Fake) {
-			f.Has(bwstest.Secret{Key: "DEMO_BROKER__A", Value: "marked-1"}, bwstest.Secret{Key: "DEMO_BROKER__A", Value: "marked-2"},
-				bwstest.Secret{Key: "X", Value: "marked"}, bwstest.Secret{Key: "X", Value: "marked"})
+		"text":      {func(_ *Bitwarden, f *tooltest.Fake) { f.Answers(tooltest.Answer{Stdout: "marked words"}) }, "nao e uma lista"},
+		"null":      {func(_ *Bitwarden, f *tooltest.Fake) { f.Answers(tooltest.Answer{Stdout: "null"}) }, "nao e uma lista"},
+		"an object": {func(_ *Bitwarden, f *tooltest.Fake) { f.Answers(tooltest.Answer{Stdout: `{"key":"marked"}`}) }, "nao e uma lista"},
+		"nothing":   {func(_ *Bitwarden, f *tooltest.Fake) { f.Answers(tooltest.Answer{}) }, "nao e uma lista"},
+		"repeated": {func(_ *Bitwarden, f *tooltest.Fake) {
+			f.HasSecrets(tooltest.Secret{Key: "DEMO_BROKER__A", Value: "marked-1"}, tooltest.Secret{Key: "DEMO_BROKER__A", Value: "marked-2"},
+				tooltest.Secret{Key: "X", Value: "marked"}, tooltest.Secret{Key: "X", Value: "marked"})
 		}, "segredo repetido no projeto shared do Bitwarden, e nao da para saber qual vale: DEMO_BROKER__A"},
 	} {
 		t.Run(name, func(t *testing.T) {

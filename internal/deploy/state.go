@@ -16,8 +16,8 @@ import (
 
 const keptVersions = 3
 
-// State is what is remembered about one app. It never holds the value of a
-// variable.
+// State is what is remembered about one app. Of the values an app gets, it
+// holds only the settings, never a secret.
 type State struct {
 	Versions []Version `json:"versions"` // newest first
 	Current  int       `json:"current"`  // the one that is up; more than 0 after a rollback
@@ -32,11 +32,14 @@ type Version struct {
 	Compose string            `json:"compose"` // compose file, from the root of the repo
 	Images  map[string]string `json:"images"`  // by service
 	// Mounts are the files of the repo each service sees, from its root.
-	Mounts      map[string][]string `json:"mounts,omitempty"`
-	Override    string              `json:"override"`
-	Fingerprint string              `json:"fingerprint"`
-	Hosts       Hosts               `json:"hosts"`
-	DeployedAt  time.Time           `json:"deployed_at"`
+	Mounts map[string][]string `json:"mounts,omitempty"`
+	// Config has the settings it went up with, by variable, so that going back
+	// to it neither asks GitHub nor gets a value that was changed since.
+	Config      map[string]string `json:"config,omitempty"`
+	Override    string            `json:"override"`
+	Fingerprint string            `json:"fingerprint"`
+	Hosts       Hosts             `json:"hosts"`
+	DeployedAt  time.Time         `json:"deployed_at"`
 }
 
 type Hosts struct {

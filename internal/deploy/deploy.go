@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"homelab/internal/apps"
+	"homelab/internal/hostconfig"
 	"homelab/internal/manifest"
 	"homelab/internal/paths"
 	"homelab/internal/secrets"
@@ -54,7 +55,7 @@ func New(out io.Writer) (*Deployer, error) {
 		GitBase:  "https://github.com",
 		Hostname: hostname,
 		Secrets:  secrets.FromEnvironment(),
-		Config:   NoConfig{},
+		Config:   hostconfig.FromEnvironment(),
 		Out:      out,
 		Settle:   10 * time.Second,
 	}, nil
@@ -171,9 +172,10 @@ func (d *Deployer) Deploy(ctx context.Context, key, appsFile string) error {
 
 	before := slices.Clone(a.state.Versions)
 	if same {
-		// Only what the app does not use changed. Counting it as a version
-		// would push out the one to go back to.
-		a.state.Versions[a.state.Current].Commit = commit
+		// Only a setting, or something the app does not use, changed. Counting
+		// it as a version would push out the one to go back to.
+		v := &a.state.Versions[a.state.Current]
+		v.Commit, v.Config = commit, r.Config
 	} else {
 		// What is newer than the current version was left behind by a rollback.
 		older := before[min(a.state.Current, len(before)):]
@@ -264,6 +266,8 @@ type release struct {
 	env      []string // set by fill, like all below by inspect
 	timeout  time.Duration
 	idle     []string           // services in the file that no active profile turns on
+	off      []string           // optional settings that are empty on purpose
+	stored   bool               // it was up before
 	refused  []manifest.Problem // only in a stored version: what the check says of it today
 }
 
@@ -347,7 +351,7 @@ func (a *app) notRunningYet(ctx context.Context) error {
 func (a *app) warn(r *release) {
 	m := r.manifest
 	for _, name := range slices.Concat(m.OptionalSecrets, m.OptionalConfig) {
-		if !r.has(name) {
+		if !r.has(name) && !slices.Contains(r.off, name) {
 			a.say("aviso: %s e opcional e fica sem valor", name)
 		}
 	}
@@ -524,7 +528,7 @@ func (a *app) stored(ctx context.Context, worktree string, v Version) (*release,
 	if m == nil {
 		return nil, refusal("o cadastro da versao "+short(v.Commit)+" nao pode ser lido", refused)
 	}
-	return &release{Version: v, manifest: m, root: root, refused: refused}, nil
+	return &release{Version: v, manifest: m, root: root, stored: true, refused: refused}, nil
 }
 
 // running gets the version that is up, to go back to it. There is none (nil)
