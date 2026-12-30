@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"time"
 
 	"homelab/internal/apps"
@@ -28,6 +29,7 @@ const (
 // Machine is the part of the deploy that a round needs.
 type Machine interface {
 	Following() ([]deploy.Followed, error)
+	Interrupted() ([]string, error)
 	Recover(ctx context.Context, key, appsFile string) error
 	DeployCommit(ctx context.Context, key, appsFile, commit string) error
 	Note(key, commit, reason string) error
@@ -43,7 +45,8 @@ type Follower struct {
 	Log      *slog.Logger
 	Now      func() time.Time
 
-	listCommit string // what AppsFile was last taken from
+	mu         sync.Mutex // of the list, which a command asked for by hand refreshes too
+	listCommit string     // what AppsFile was last taken from
 	waits      map[string]wait
 	said       map[string]string
 }
@@ -88,6 +91,7 @@ func (f *Follower) Round(ctx context.Context) {
 	if f.waits == nil {
 		f.waits, f.said = map[string]wait{}, map[string]string{}
 	}
+	f.goBack(ctx)
 	if f.Repo != "" && !f.waiting(listKey) {
 		switch reason, err := f.refresh(ctx); {
 		case ctx.Err() != nil:
@@ -124,6 +128,32 @@ func (f *Follower) Round(ctx context.Context) {
 	}
 }
 
+// goBack finishes going back in every app whose swap was cut short, followed or
+// not: nobody else would do it before the next command on that app. It comes
+// before anything that needs GitHub, and never puts a new version up.
+func (f *Follower) goBack(ctx context.Context) {
+	halfway, err := f.Machine.Interrupted()
+	if err != nil || len(halfway) == 0 {
+		return // the round says what is wrong with the state
+	}
+	list, _ := apps.Load(f.AppsFile)
+	for _, key := range halfway {
+		if _, ok := list.Apps[key]; !ok {
+			f.warn(key, "o app ficou com uma troca pela metade, mas nao esta na lista", "sem a lista nao ha como voltar")
+			continue
+		}
+		if ctx.Err() != nil || f.waiting(key) {
+			continue
+		}
+		if err := f.Machine.Recover(ctx, key, f.AppsFile); err != nil {
+			f.failed(ctx, key, "", err)
+			continue
+		}
+		delete(f.waits, key)
+		f.Log.Info("a troca que tinha parado no meio foi desfeita", "app", key)
+	}
+}
+
 // one looks at one app.
 func (f *Follower) one(ctx context.Context, app deploy.Followed, list *apps.List, id string) {
 	listed, ok := list.Apps[app.Key]
@@ -134,12 +164,6 @@ func (f *Follower) one(ctx context.Context, app deploy.Followed, list *apps.List
 		}
 		f.Log.Warn("o app saiu da lista: deixou de ser seguido, e o que esta no ar continua", "app", app.Key)
 		return
-	}
-	if app.Halfway {
-		if err := f.Machine.Recover(ctx, app.Key, f.AppsFile); err != nil {
-			f.failed(ctx, app.Key, "", err)
-			return
-		}
 	}
 	if app.Paused || listed.Manual {
 		return
@@ -237,9 +261,24 @@ func (f *Follower) later(key string) time.Duration {
 	return last
 }
 
+// Refresh brings the list now, for a command asked for by hand, and says why
+// the one that is here is not the last one, if so.
+func (f *Follower) Refresh(ctx context.Context) (warning string) {
+	if f.Repo == "" {
+		return ""
+	}
+	reason, err := f.refresh(ctx)
+	if err != nil {
+		reason = err.Error()
+	}
+	return reason
+}
+
 // refresh brings the list of the `main` of its repo, if it passes the same rule
 // as the apps and can be read. The reason is why it did not come.
 func (f *Follower) refresh(ctx context.Context) (reason string, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	commit, err := f.GitHub.Main(ctx, f.Repo)
 	if err != nil {
 		return "", err

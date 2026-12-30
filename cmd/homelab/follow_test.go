@@ -55,6 +55,7 @@ type slow struct {
 	over    bool
 }
 
+func (*slow) Interrupted() ([]string, error) { return nil, nil }
 func (s *slow) Following() ([]deploy.Followed, error) {
 	close(s.started)
 	time.Sleep(200 * time.Millisecond)

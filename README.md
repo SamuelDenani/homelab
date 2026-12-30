@@ -3,7 +3,8 @@
 - `homelab check <pasta>` diz se um app está pronto para o homelab, pelo bloco `x-homelab` do `compose.yaml` dele. Não precisa do daemon do Docker, de `homelab.yml` nem de segredo.
 - `homelab check` também recusa o que dá acesso ao resto da máquina. O que pode ter exceção sai como `precisa de allow...`, e com `--apps <arquivo> --app <chave>` só passa o que a lista de apps libera. `homelab check --apps <arquivo>` valida a lista.
 - `homelab deploy <app>` sobe a `main` do repo de um app da lista. Se a versão nova não ficar saudável, a anterior volta sozinha.
-- O repo do app lista só o nome de cada segredo. O valor vem do Bitwarden Secrets Manager na hora do deploy, pelo `bws` e do projeto que a lista de apps indica (`secrets_projects`), e não fica gravado em lugar nenhum do homelab.
+- Com o serviço no ar, `deploy`, `rollback`, `resume` e `restore` rodam dentro dele, que é quem tem o token do Bitwarden: app com segredo só sobe assim. Fechar o terminal não para o comando, e Ctrl+C só sai depois que a versão anterior volta. Com `--apps <arquivo>`, rodam no próprio terminal, sem segredo.
+- O repo do app lista só o nome de cada segredo. O valor vem do Bitwarden Secrets Manager na hora do deploy, pelo `bws` e do projeto que a lista de apps indica (`secrets_projects`, pelo `id` ou pelo `name`), e não fica gravado em lugar nenhum do homelab.
 - A configuração vem das variáveis do environment `homelab` do repo do app no GitHub, lidas pelo `gh` a cada deploy. Cada versão guarda a dela, então voltar não depende do GitHub. Como o GitHub não guarda variável vazia, `off` quer dizer vazio.
 - `homelab rollback <app>` volta à versão anterior e deixa o app parado nela. Recusa a versão que pede mais do que a lista de apps libera hoje.
 - Um app com `snapshot` no cadastro tem esses volumes copiados antes de cada troca de versão, com ele parado durante a cópia. Se a versão anterior volta e não sobe com os dados de agora, os da cópia voltam também. Ficam as 5 últimas cópias, em `snapshots/`, no mesmo disco: isto não protege contra a perda dele.
@@ -12,6 +13,7 @@
 - `homelab restore <app> <copia>` diz o que mudaria e, com `--yes`, volta os dados de uma cópia sem mudar a versão do código. O que estava nos volumes fica em outra cópia.
 - `homelab daemon --list <dono/nome> --list-path <arquivo>` olha a cada 2 minutos a `main` de cada app ligado e sobe o commit que passou no CI. A lista de apps vem da `main` desse repo, pela mesma regra, e troca o `apps.yml` da máquina; a anterior fica em `apps.yml.old`. Sem `--list`, o daemon não segue app nenhum.
 - `homelab follow <app>` liga isso para um app, e nada se liga sozinho: mudar a lista não basta. `homelab follow <app> --off` desliga, `homelab follow` mostra cada app e por que a última versão não subiu, e `homelab follow --once` faz uma rodada só.
+- A cada rodada o serviço também desfaz a troca que parou no meio de qualquer app, ligado ou não.
 - Um commit que falhou não é tentado de novo até haver commit novo, lista nova ou um `homelab deploy` à mão. GitHub ou Bitwarden fora do ar só adiam.
 - `homelab resume <app>` libera de novo o deploy de um app parado.
 - Os apps, o estado e a lista ficam em `/var/lib/homelab`. `HOMELAB_ROOT` troca essa pasta, para uma máquina onde ninguém criou a padrão, que pede `sudo`.

@@ -1,7 +1,12 @@
 // Package api exposes homelabd over a unix socket. The surface is deliberately
-// tiny: reads, plus restart and redeploy. No exec, no container creation from
-// user input, no arbitrary Docker access — a fully compromised client of this
-// socket can cause unavailability, not remote code execution on the host.
+// tiny: reads, restart and redeploy of the services of homelab.yml, and the
+// commands of an app (deploy, rollback, resume, restore). No exec, no container
+// creation from user input, no arbitrary Docker access.
+//
+// A command names an app and at most one of its copies. It never carries a
+// path, a list of apps or a value, so a fully compromised client of this socket
+// can only put up what is in the list and in the `main` of its repo, or go back
+// to what was up before: unavailability, not remote code execution on the host.
 package api
 
 import (
@@ -31,6 +36,7 @@ type Status struct {
 type Version struct {
 	Commit     string `json:"commit"`     // it was built from
 	Credential bool   `json:"credential"` // whether it can read the token of Bitwarden
+	Root       string `json:"root"`       // where it keeps the apps
 }
 
 // State is everything the API needs from the rest of homelabd. It is an
@@ -65,8 +71,9 @@ const maxConcurrentDockerShellouts = 2
 // one-screen answer. Do not add a route that runs arbitrary commands, spawns
 // a shell in a container, or otherwise turns this into a general Docker
 // proxy — that is precisely the surface this package exists to deny.
-func NewServer(state State, log *slog.Logger) http.Handler {
+func NewServer(state State, apps Apps, log *slog.Logger) http.Handler {
 	mux := http.NewServeMux()
+	appRoutes(mux, apps)
 	// See maxConcurrentDockerShellouts above for why this exists and why 2.
 	dockerSem := make(chan struct{}, maxConcurrentDockerShellouts)
 

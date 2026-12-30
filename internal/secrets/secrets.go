@@ -47,7 +47,13 @@ func (b Bitwarden) Fetch(ctx context.Context, key string, project apps.SecretsPr
 		return nil, err
 	}
 	hide(token)
-	out, err := b.list(ctx, project, token)
+	id := project.ID
+	if id == "" {
+		if id, err = b.find(ctx, project, token); err != nil {
+			return nil, err
+		}
+	}
+	out, err := b.run(ctx, project, token, "secret", "list", id)
 	if err != nil {
 		return nil, err
 	}
@@ -103,11 +109,36 @@ func (b Bitwarden) token() (string, error) {
 	return token, nil
 }
 
-// list runs bws. The token goes in the environment, because the arguments of a
+// find looks for the ID of a project by its name, which has to be of one alone.
+func (b Bitwarden) find(ctx context.Context, project apps.SecretsProject, token string) (string, error) {
+	out, err := b.run(ctx, project, token, "project", "list")
+	if err != nil {
+		return "", err
+	}
+	var all *[]struct{ ID, Name string }
+	if err := json.Unmarshal(out, &all); err != nil || all == nil {
+		return "", errors.New("a resposta do bws nao e uma lista de projetos")
+	}
+	var ids []string
+	for _, p := range *all {
+		if p.Name == project.Title {
+			ids = append(ids, p.ID)
+		}
+	}
+	switch len(ids) {
+	case 0:
+		return "", fmt.Errorf("nenhum projeto do Bitwarden que o token ve se chama %q", project.Title)
+	case 1:
+		return ids[0], nil
+	}
+	return "", fmt.Errorf("%d projetos do Bitwarden se chamam %q, e nao da para saber qual vale. Troque o name pelo id na lista de apps", len(ids), project.Title)
+}
+
+// run runs bws. The token goes in the environment, because the arguments of a
 // process are there for any user of the machine to read.
-func (b Bitwarden) list(ctx context.Context, project apps.SecretsProject, token string) ([]byte, error) {
+func (b Bitwarden) run(ctx context.Context, project apps.SecretsProject, token string, args ...string) ([]byte, error) {
 	env := []string{"PATH=" + b.Path, "HOME=" + b.Home, "BWS_ACCESS_TOKEN=" + token}
-	out, err := tool.Run(ctx, b.Path, b.Timeout, env, "bws", "secret", "list", project.ID, "--output", "json", "--color", "no")
+	out, err := tool.Run(ctx, b.Path, b.Timeout, env, "bws", append(args, "--output", "json", "--color", "no")...)
 	var failed *tool.Failed
 	if errors.As(err, &failed) {
 		return nil, fmt.Errorf("o bws nao leu o projeto %s: %s", project.Name, strings.ReplaceAll(failed.Reason, token, "***"))

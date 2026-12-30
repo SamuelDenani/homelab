@@ -62,7 +62,6 @@ type Followed struct {
 	Key     string
 	Commit  string // that is up
 	Paused  bool
-	Halfway bool // a swap was interrupted, and the app may be down
 	Failure *Failure
 }
 
@@ -97,6 +96,27 @@ func (d *Deployer) states() (map[string]*State, error) {
 		all[strings.TrimSuffix(filepath.Base(file), ".json")] = state
 	}
 	return all, nil
+}
+
+// Available says at once whether a command could work on the app now. It changes
+// nothing, not even for an app that does not exist.
+func (d *Deployer) Available(key string) error {
+	if err := validKey(key); err != nil {
+		return err
+	}
+	file := filepath.Join(d.stateDir(), key+".lock")
+	if _, err := os.Stat(file); err != nil {
+		return nil // nobody ever worked on it
+	}
+	l, err := lock(file, false)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return &Busy{key}
+	}
+	if err != nil {
+		return err
+	}
+	unlock(l)
+	return nil
 }
 
 // Quiet makes sure that no app is being changed, and keeps it that way until
@@ -155,9 +175,25 @@ func (d *Deployer) Following() ([]Followed, error) {
 		if s.Follow == nil || !s.Follow.On || s.current() == nil {
 			continue
 		}
-		on = append(on, Followed{Key: key, Commit: s.current().Commit, Paused: s.Paused, Halfway: s.Swap != nil, Failure: s.Failure})
+		on = append(on, Followed{Key: key, Commit: s.current().Commit, Paused: s.Paused, Failure: s.Failure})
 	}
 	return on, nil
+}
+
+// Interrupted lists the apps with a swap that did not get to its end, followed
+// or not. They may be down.
+func (d *Deployer) Interrupted() ([]string, error) {
+	states, err := d.states()
+	if err != nil {
+		return nil, err
+	}
+	var keys []string
+	for _, key := range slices.Sorted(maps.Keys(states)) {
+		if states[key].Swap != nil {
+			keys = append(keys, key)
+		}
+	}
+	return keys, nil
 }
 
 // DeployCommit is Deploy for a commit that passed the CI, in an app that is

@@ -3,13 +3,11 @@ package main
 import (
 	"strings"
 	"testing"
-
-	"homelab/internal/paths"
 )
 
 func TestDeployArguments(t *testing.T) {
 	for args, want := range map[string][2]string{
-		"demo":             {"demo", paths.AppsFile()},
+		"demo":             {"demo", ""},
 		"demo --apps list": {"demo", "list"},
 		"--apps list demo": {"demo", "list"},
 	} {
@@ -38,8 +36,8 @@ func TestRestoreArguments(t *testing.T) {
 		yes                 bool
 	}
 	for args, want := range map[string]parsed{
-		"demo copy":                   {"demo", "copy", paths.AppsFile(), false},
-		"demo copy --yes":             {"demo", "copy", paths.AppsFile(), true},
+		"demo copy":                   {"demo", "copy", "", false},
+		"demo copy --yes":             {"demo", "copy", "", true},
 		"--yes --apps list demo copy": {"demo", "copy", "list", true},
 		"demo --apps list copy":       {"demo", "copy", "list", false},
 	} {

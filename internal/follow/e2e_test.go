@@ -282,7 +282,10 @@ func TestStoppingInTheMiddleOfASwap(t *testing.T) {
 	s.isUp("after the daemon left", "v1")
 	on, err := s.d.Following()
 	s.must(err)
-	if len(on) != 1 || on[0].Halfway || on[0].GaveUp(s.main[s.repo], deploy.ListID(s.f.AppsFile)) {
+	if len(on) != 1 || on[0].GaveUp(s.main[s.repo], deploy.ListID(s.f.AppsFile)) {
 		t.Errorf("following = %+v", on)
+	}
+	if halfway, err := s.d.Interrupted(); err != nil || len(halfway) > 0 {
+		t.Errorf("halfway = %v, %v", halfway, err)
 	}
 }

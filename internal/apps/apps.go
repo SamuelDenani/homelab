@@ -30,8 +30,9 @@ type List struct {
 // SecretsProject is a place in the secret manager that apps read from.
 type SecretsProject struct {
 	Name     string // what the list calls it, which is what messages show
-	ID       string
-	Prefixed bool // shared by several apps, each name starting with its owner
+	ID       string // empty when the list says how the manager calls it instead
+	Title    string // what the manager calls it, empty when the list has the ID
+	Prefixed bool   // shared by several apps, each name starting with its owner
 }
 
 type App struct {
@@ -132,15 +133,30 @@ func (r *reader) secretsProjects(v any, out map[string]SecretsProject) {
 	for _, name := range slices.Sorted(maps.Keys(block)) {
 		field := "secrets_projects." + plain(name)
 		project := SecretsProject{Name: name}
-		fields, ok := r.block(field, field+".", block[name], "id", "prefixed")
+		fields, ok := r.block(field, field+".", block[name], "id", "name", "prefixed")
 		if ok {
-			project.ID = strings.ToLower(r.required(fields, field+".", "id"))
-			if project.ID != "" && !projectID.MatchString(project.ID) {
-				r.add(field+".id", "precisa ser um UUID")
-			} else if other, repeated := first[project.ID]; repeated && project.ID != "" {
-				r.add(field+".id", "repetido, ja esta em %s", other)
+			_, byID := fields["id"]
+			_, byTitle := fields["name"]
+			same, by := "", "id"
+			switch {
+			case byID == byTitle:
+				r.add(field, "precisa de id ou de name, um so")
+			case byTitle:
+				by = "name"
+				project.Title = r.text(field+".name", fields["name"])
+				same = project.Title
+			default:
+				project.ID = strings.ToLower(r.text(field+".id", fields["id"]))
+				same = project.ID
+				if same != "" && !projectID.MatchString(same) {
+					r.add(field+".id", "precisa ser um UUID")
+					same = ""
+				}
+			}
+			if other, repeated := first[by+same]; repeated && same != "" {
+				r.add(field+"."+by, "repetido, ja esta em %s", other)
 			} else {
-				first[project.ID] = field
+				first[by+same] = field
 			}
 			if v, ok := fields["prefixed"]; ok {
 				if project.Prefixed, ok = v.(bool); !ok {

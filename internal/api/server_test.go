@@ -18,7 +18,7 @@ type fakeState struct {
 	restarted, redeployed string
 }
 
-func (f *fakeState) Version() Version { return Version{Commit: "abc", Credential: true} }
+func (f *fakeState) Version() Version { return Version{Commit: "abc", Credential: true, Root: "/root"} }
 func (f *fakeState) Services() ([]compose.Managed, error) {
 	return []compose.Managed{{Name: "sample", Title: "Sample", Port: 8080}}, nil
 }
@@ -39,7 +39,7 @@ func (f *fakeState) Redeploy(_ context.Context, name string) error { f.redeploye
 
 func srv() (http.Handler, *fakeState) {
 	f := &fakeState{}
-	return NewServer(f, slog.New(slog.NewTextHandler(io.Discard, nil))), f
+	return NewServer(f, nil, slog.New(slog.NewTextHandler(io.Discard, nil))), f
 }
 
 func do(t *testing.T, h http.Handler, method, path string) *httptest.ResponseRecorder {
@@ -51,7 +51,7 @@ func do(t *testing.T, h http.Handler, method, path string) *httptest.ResponseRec
 
 func TestVersion(t *testing.T) {
 	h, _ := srv()
-	if rec := do(t, h, http.MethodGet, "/version"); rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `{"commit":"abc","credential":true}` {
+	if rec := do(t, h, http.MethodGet, "/version"); rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `{"commit":"abc","credential":true,"root":"/root"}` {
 		t.Errorf("%d %s", rec.Code, rec.Body)
 	}
 	if rec := do(t, h, http.MethodPost, "/version"); rec.Code != http.StatusMethodNotAllowed {
@@ -143,7 +143,7 @@ func (e *erroringServicesState) Services() ([]compose.Managed, error) {
 // broke a label needs the loudest possible signal. A real error must reach
 // the client as a real error.
 func TestListServicesPropagatesResolveErrorAs500(t *testing.T) {
-	h := NewServer(&erroringServicesState{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	h := NewServer(&erroringServicesState{}, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	rec := do(t, h, http.MethodGet, "/services")
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("codigo = %d, quer 500: config quebrada nao pode virar lista vazia com 200", rec.Code)
