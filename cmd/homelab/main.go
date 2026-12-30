@@ -7,6 +7,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 
@@ -16,6 +17,7 @@ import (
 func usage() string {
 	return `homelab — plano de controle do homelab
 
+  homelab check <pasta>                   diz se um app esta pronto para o homelab
   homelab daemon                          roda o control plane (systemd)
   homelab validate                        valida a config sem aplicar nada
   homelab apply                           forca um ciclo completo
@@ -40,7 +42,9 @@ func composeFiles(dev bool) []string {
 
 func main() {
 	if err := dispatch(os.Args[1:]); err != nil {
-		fmt.Fprintln(os.Stderr, "erro:", err)
+		if !errors.Is(err, errNotReady) {
+			fmt.Fprintln(os.Stderr, "erro:", err)
+		}
 		os.Exit(1)
 	}
 }
@@ -78,6 +82,8 @@ func dispatch(args []string) error {
 		}
 	}
 	switch rest[0] {
+	case "check":
+		return runCheck(rest[1:])
 	case "daemon":
 		return runDaemon(dev)
 	case "validate":

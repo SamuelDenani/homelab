@@ -1,5 +1,6 @@
 - `homelabd` é um daemon que cuida dos serviços descritos em um `compose.yml` e um `homelab.yml`, numa máquina com Docker.
 - A cada mudança ele valida, sobe com `docker compose` e só então registra as rotas no Caddy, com certificado interno.
+- `homelab check <pasta>` diz se um app está pronto para o homelab, pelo bloco `x-homelab` do `compose.yaml` dele. Não precisa do daemon do Docker, de `homelab.yml` nem de segredo.
 - Reinicia contêiner doente e expõe estado e logs num socket unix, usado pela CLI `homelab`.
 - Ainda não há login na frente das rotas: serviço com `auth: session` (o padrão) responde erro, então use `homelab.auth: none`.
 - O desenho de setembro ficou no histórico do git.
