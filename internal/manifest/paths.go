@@ -5,8 +5,11 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
+
+	"homelab/internal/paths"
 )
 
 // protected gives control of the machine, or of every other app, to whoever can
@@ -32,7 +35,8 @@ func insideProtected(path string) bool {
 
 func anyProtected(path string, match func(path, secret string) bool) bool {
 	for _, p := range spellings(path) {
-		for _, secret := range protected {
+		// The folder of the homelab may be somewhere else (HOMELAB_ROOT).
+		for _, secret := range append(slices.Clone(protected), paths.VarDir()) {
 			for _, s := range spellings(secret) {
 				if match(p, s) {
 					return true

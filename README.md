@@ -5,6 +5,7 @@
 - `homelab deploy <app>` sobe a `main` do repo de um app da lista. Se a versão nova não ficar saudável, a anterior volta sozinha. Por enquanto só sobe app que não pede segredo nem configuração.
 - `homelab rollback <app>` volta à versão anterior e deixa o app parado nela. Recusa a versão que pede mais do que a lista de apps libera hoje.
 - `homelab resume <app>` libera de novo o deploy de um app parado.
+- Os apps, o estado e a lista ficam em `/var/lib/homelab`. `HOMELAB_ROOT` troca essa pasta, para uma máquina onde ninguém criou a padrão, que pede `sudo`.
 - Reinicia contêiner doente e expõe estado e logs num socket unix, usado pela CLI `homelab`.
 - Ainda não há login na frente das rotas: serviço com `auth: session` (o padrão) responde erro, então use `homelab.auth: none`.
 - O desenho de setembro ficou no histórico do git.

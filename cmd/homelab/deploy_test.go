@@ -9,7 +9,7 @@ import (
 
 func TestDeployArguments(t *testing.T) {
 	for args, want := range map[string][2]string{
-		"demo":             {"demo", paths.AppsFile},
+		"demo":             {"demo", paths.AppsFile()},
 		"demo --apps list": {"demo", "list"},
 		"--apps list demo": {"demo", "list"},
 	} {
@@ -35,5 +35,12 @@ func TestUsageListsTheDeployCommands(t *testing.T) {
 		if !strings.Contains(usage(), want) {
 			t.Errorf("usage does not mention %q", want)
 		}
+	}
+}
+
+func TestRelativeRootIsRefused(t *testing.T) {
+	t.Setenv("HOMELAB_ROOT", "homelab")
+	if err := dispatch([]string{"resume", "demo"}); err == nil || !strings.Contains(err.Error(), "HOMELAB_ROOT") {
+		t.Errorf("err = %v", err)
 	}
 }

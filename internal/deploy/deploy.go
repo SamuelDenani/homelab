@@ -55,8 +55,13 @@ func New(out io.Writer) (*Deployer, error) {
 	if err != nil {
 		return nil, err
 	}
+	root := paths.VarDir()
+	if !filepath.IsAbs(root) {
+		// Docker takes a relative path as the name of a volume.
+		return nil, errors.New("HOMELAB_ROOT precisa ser um caminho absoluto")
+	}
 	return &Deployer{
-		Root:     paths.VarDir,
+		Root:     root,
 		GitBase:  "https://github.com",
 		Hostname: hostname,
 		Values:   NoValues{},

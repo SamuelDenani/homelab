@@ -32,7 +32,7 @@ func parseListed(command string, args []string) (app, list string, err error) {
 		return "", "", wrong
 	}
 	if list == "" {
-		list = paths.AppsFile
+		list = paths.AppsFile()
 	}
 	return app, list, nil
 }
