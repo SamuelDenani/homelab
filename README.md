@@ -7,6 +7,7 @@
 - A configuração vem das variáveis do environment `homelab` do repo do app no GitHub, lidas pelo `gh` a cada deploy. Cada versão guarda a dela, então voltar não depende do GitHub. Como o GitHub não guarda variável vazia, `off` quer dizer vazio.
 - `homelab rollback <app>` volta à versão anterior e deixa o app parado nela. Recusa a versão que pede mais do que a lista de apps libera hoje.
 - Um app com `snapshot` no cadastro tem esses volumes copiados antes de cada troca de versão, com ele parado durante a cópia. Se a versão anterior volta e não sobe com os dados de agora, os da cópia voltam também. Ficam as 5 últimas cópias, em `snapshots/`, no mesmo disco: isto não protege contra a perda dele.
+- Um app com `checks` no cadastro tem esses endereços pedidos antes e depois da troca. Se um que respondia 200 passa a responder outra coisa, ou a não responder, a versão anterior volta. Falha de DNS, rede ou TLS vira só um aviso.
 - `homelab snapshots <app>` lista as cópias dos dados de um app.
 - `homelab restore <app> <copia>` diz o que mudaria e, com `--yes`, volta os dados de uma cópia sem mudar a versão do código. O que estava nos volumes fica em outra cópia.
 - `homelab resume <app>` libera de novo o deploy de um app parado.

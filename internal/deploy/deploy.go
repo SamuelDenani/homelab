@@ -38,6 +38,7 @@ type Deployer struct {
 	Config   ConfigSource
 	Out      io.Writer
 	Settle   time.Duration                   // how long a version that came up is watched
+	Checks   Checks                          // how the addresses in `checks` are asked for
 	Free     func(dir string) (int64, error) // bytes left on the disk of dir; nil asks the system
 }
 
@@ -59,6 +60,7 @@ func New(out io.Writer) (*Deployer, error) {
 		Config:   hostconfig.FromEnvironment(),
 		Out:      out,
 		Settle:   10 * time.Second,
+		Checks:   defaultChecks(),
 	}, nil
 }
 
@@ -79,6 +81,8 @@ type app struct {
 const (
 	src  = "src"  // the worktree the containers use; its path never changes
 	next = "next" // the one where a version is checked and built
+
+	overrideFile = "override.yaml" // what we add to the compose file of src
 )
 
 // openListed opens an app that is in the list, with what the list says of it.
@@ -370,7 +374,7 @@ func (a *app) warn(r *release) {
 	for _, part := range []struct {
 		name  string
 		asked bool
-	}{{"web", m.Web != nil}, {"front", m.Front != nil}, {"checks", len(m.Checks) > 0}} {
+	}{{"web", m.Web != nil}, {"front", m.Front != nil}} {
 		if part.asked {
 			parts = append(parts, part.name)
 		}
@@ -560,8 +564,8 @@ func (a *app) running(ctx context.Context) (*release, error) {
 }
 
 // swap trades the running version, back, for r, and copies the data in
-// between when the code is another. When r does not get healthy, back goes up
-// again, and the error says both things. On success the caller records the
+// between when the code is another. When r does not get healthy, or an address
+// stops answering with it, back goes up again, and the error says both things. On success the caller records the
 // version and calls finish.
 func (a *app) swap(ctx context.Context, r, back *release) error {
 	var volumes []volumeSetup
@@ -586,6 +590,14 @@ func (a *app) swap(ctx context.Context, r, back *release) error {
 		}
 		snapshot = a.newSnapshotName(back.Commit, "")
 	}
+	checking := len(r.manifest.Checks) > 0 && a.touches(ctx, r, back)
+	var answers map[string]answer
+	if checking {
+		var err error
+		if answers, err = a.answeredBefore(ctx, r, back); err != nil {
+			return err
+		}
+	}
 	if err := a.begin(r.Version, snapshot); err != nil {
 		return err
 	}
@@ -597,7 +609,13 @@ func (a *app) swap(ctx context.Context, r, back *release) error {
 	}
 	if failed == nil {
 		a.say("subindo %s", short(r.Commit))
-		if failed = a.up(ctx, r); failed == nil {
+		if failed = a.up(ctx, r); failed == nil && checking {
+			failed = a.verify(ctx, r, answers)
+		}
+		if failed == nil {
+			if len(r.manifest.Checks) == 0 {
+				a.state.Unanswered = nil
+			}
 			return nil
 		}
 	}
@@ -607,12 +625,12 @@ func (a *app) swap(ctx context.Context, r, back *release) error {
 	}
 
 	// Going back has to happen even when what failed was a Ctrl+C.
-	ctx = context.WithoutCancel(ctx)
 	a.state.Failure = &Failure{Commit: r.Commit, Reason: failed.Error(), At: time.Now().UTC()}
-	outcome, err := a.restore(ctx, back)
+	outcome, err := a.restore(context.WithoutCancel(ctx), back)
 	if err != nil {
 		return fmt.Errorf("a versao %s falhou: %w\n%w", short(r.Commit), failed, err)
 	}
+	outcome += a.verifyBack(ctx, answers)
 	return fmt.Errorf("a versao %s falhou: %w\n%s", short(r.Commit), failed, outcome)
 }
 
@@ -724,7 +742,7 @@ func (a *app) up(ctx context.Context, r *release) error {
 	if err := a.checkout(ctx, src, r.Commit); err != nil {
 		return err
 	}
-	override := filepath.Join(a.dir, "override.yaml")
+	override := filepath.Join(a.dir, overrideFile)
 	if err := os.WriteFile(override, []byte(r.Override), 0o600); err != nil {
 		return err
 	}

@@ -24,6 +24,9 @@ type State struct {
 	Paused   bool      `json:"paused"`   // set by rollback, cleared by resume
 	Swap     *Swap     `json:"swap,omitempty"`
 	Failure  *Failure  `json:"failure,omitempty"`
+	// Unanswered are the addresses that were out after the last swap that
+	// checked them, and did not make it fail.
+	Unanswered []Unanswered `json:"unanswered,omitempty"`
 }
 
 // Version is all it takes to put a version back up.
