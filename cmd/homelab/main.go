@@ -20,6 +20,9 @@ func usage() string {
   homelab check <pasta>                   diz se um app esta pronto para o homelab
                 [--apps <arquivo> --app <chave>]  cobra so o que a lista de apps nao libera
   homelab check --apps <arquivo>          valida a lista de apps
+  homelab deploy <app> [--apps <arquivo>] sobe a main do repo do app, e volta sozinho se ela falhar
+  homelab rollback <app>                  volta o app para a versao anterior e o deixa parado nela
+  homelab resume <app>                    libera o deploy de um app parado
   homelab daemon                          roda o control plane (systemd)
   homelab validate                        valida a config sem aplicar nada
   homelab apply                           forca um ciclo completo
@@ -86,6 +89,12 @@ func dispatch(args []string) error {
 	switch rest[0] {
 	case "check":
 		return runCheck(rest[1:])
+	case "deploy":
+		return runDeploy(rest[1:])
+	case "rollback":
+		return runRollback(rest[1:])
+	case "resume":
+		return runResume(rest[1:])
 	case "daemon":
 		return runDaemon(dev)
 	case "validate":

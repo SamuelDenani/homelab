@@ -1,0 +1,203 @@
+package deploy
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"homelab/internal/manifest"
+)
+
+const keptVersions = 3
+
+// State is what is remembered about one app. It never holds the value of a
+// variable.
+type State struct {
+	Versions []Version `json:"versions"` // newest first
+	Current  int       `json:"current"`  // the one that is up; more than 0 after a rollback
+	Paused   bool      `json:"paused"`   // set by rollback, cleared by resume
+	Swap     *Swap     `json:"swap,omitempty"`
+	Failure  *Failure  `json:"failure,omitempty"`
+}
+
+// Version is all it takes to put a version back up.
+type Version struct {
+	Commit  string            `json:"commit"`
+	Compose string            `json:"compose"` // compose file, from the root of the repo
+	Images  map[string]string `json:"images"`  // by service
+	// Mounts are the files of the repo each service sees, from its root.
+	Mounts      map[string][]string `json:"mounts,omitempty"`
+	Override    string              `json:"override"`
+	Fingerprint string              `json:"fingerprint"`
+	Hosts       Hosts               `json:"hosts"`
+	DeployedAt  time.Time           `json:"deployed_at"`
+}
+
+type Hosts struct {
+	Web   string `json:"web,omitempty"`
+	Front string `json:"front,omitempty"`
+}
+
+// Swap is there from just before the running version is touched until either
+// version is known to be up. Finding one means the machine stopped halfway.
+type Swap struct {
+	Commit    string            `json:"commit"`
+	Images    map[string]string `json:"images"`
+	Hosts     Hosts             `json:"hosts"`
+	StartedAt time.Time         `json:"started_at"`
+}
+
+type Failure struct {
+	Commit string    `json:"commit"`
+	Reason string    `json:"reason"`
+	At     time.Time `json:"at"`
+}
+
+// current is the version that is up, or nil.
+func (s *State) current() *Version {
+	if s.Current >= len(s.Versions) {
+		return nil
+	}
+	return &s.Versions[s.Current]
+}
+
+func (d *Deployer) stateDir() string { return filepath.Join(d.Root, "state") }
+
+func readState(file string) (state *State, exists bool, err error) {
+	b, err := os.ReadFile(file)
+	if errors.Is(err, fs.ErrNotExist) {
+		return &State{}, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	state = &State{}
+	if err := json.Unmarshal(b, state); err != nil {
+		return nil, false, fmt.Errorf("o estado em %s nao pode ser lido: %w", file, err)
+	}
+	if state.Current < 0 || (state.Current > 0 && state.Current >= len(state.Versions)) {
+		return nil, false, fmt.Errorf("o estado em %s aponta para uma versao que nao existe", file)
+	}
+	return state, true, nil
+}
+
+// save replaces the file in one step, and only after it reached the disk: this
+// is what gets read after a power cut.
+func (a *app) save() error {
+	b, err := json.MarshalIndent(a.state, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(a.stateDir(), ".tmp-*") // always 0600
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, err = tmp.Write(append(b, '\n'))
+	if err := errors.Join(err, tmp.Sync(), tmp.Close()); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp.Name(), a.stateFile()); err != nil {
+		return err
+	}
+	a.known = true
+	dir, err := os.Open(a.stateDir())
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
+}
+
+func (a *app) stateFile() string { return filepath.Join(a.stateDir(), a.key+".json") }
+
+// lock takes an exclusive lock that ends with the process, whatever ends it.
+func lock(file string, wait bool) (*os.File, error) {
+	f, err := os.OpenFile(file, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	how := syscall.LOCK_EX
+	if !wait {
+		how |= syscall.LOCK_NB
+	}
+	if err := syscall.Flock(int(f.Fd()), how); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// unlock lets go at once. Closing alone would not, while a child process that
+// is just starting still has a copy of the file.
+func unlock(f *os.File) {
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	f.Close()
+}
+
+// freeHosts refuses a host that another app has, or is about to have.
+func (a *app) freeHosts(hosts Hosts) error {
+	files, err := filepath.Glob(filepath.Join(a.stateDir(), "*.json"))
+	if err != nil {
+		return err
+	}
+	claims := func(h Hosts) *manifest.Manifest {
+		return &manifest.Manifest{Web: &manifest.Web{Host: h.Web}, Front: &manifest.Front{Host: h.Front}}
+	}
+	repeated := manifest.RepeatedHosts(map[string]*manifest.Manifest{a.key: claims(hosts)})
+	for _, file := range files {
+		other := strings.TrimSuffix(filepath.Base(file), ".json")
+		if other == a.key {
+			continue
+		}
+		state, _, err := readState(file)
+		if err != nil {
+			return err
+		}
+		var taken []Hosts
+		if v := state.current(); v != nil {
+			taken = append(taken, v.Hosts)
+		}
+		if state.Swap != nil {
+			taken = append(taken, state.Swap.Hosts)
+		}
+		for _, h := range taken {
+			repeated = append(repeated, manifest.RepeatedHosts(map[string]*manifest.Manifest{a.key: claims(hosts), other: claims(h)})...)
+		}
+	}
+	if len(repeated) > 0 {
+		return refusal("o endereco ja tem dono", repeated)
+	}
+	return nil
+}
+
+// begin writes down that the swap started. The check of the hosts is repeated
+// under a lock that all apps share, because another one may have taken them
+// during the build.
+func (a *app) begin(v Version) error {
+	// The dot keeps it apart from the lock of an app called hosts.
+	shared, err := lock(filepath.Join(a.stateDir(), ".hosts.lock"), true)
+	if err != nil {
+		return err
+	}
+	defer unlock(shared)
+	if err := a.freeHosts(v.Hosts); err != nil {
+		return err
+	}
+	a.state.Swap = &Swap{Commit: v.Commit, Images: v.Images, Hosts: v.Hosts, StartedAt: time.Now().UTC()}
+	return a.save()
+}
+
+func refusal(title string, problems []manifest.Problem) error {
+	lines := []string{title + ":"}
+	for _, p := range problems {
+		lines = append(lines, "  "+p.String())
+	}
+	return errors.New(strings.Join(lines, "\n"))
+}

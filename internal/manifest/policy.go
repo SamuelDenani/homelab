@@ -87,6 +87,7 @@ type modelService struct {
 		Context            string            `json:"context"`
 		Dockerfile         string            `json:"dockerfile"`
 		AdditionalContexts map[string]string `json:"additional_contexts"`
+		Args               map[string]any    `json:"args"`
 		Labels             map[string]any    `json:"labels"`
 	} `json:"build"`
 	CapAdd        []string `json:"cap_add"`
@@ -146,6 +147,7 @@ func (r *report) refusals(ctx context.Context, file, root string, p *project, li
 	c := &policy{report: r, root: root, raw: raw, listed: listed}
 	c.fields()
 	misplaced := c.variables()
+	c.bakedSecrets()
 
 	// Compose opens a label_file while it reads the project, and would report
 	// or merge in lines of a file from anywhere on the machine.
@@ -269,6 +271,47 @@ func (c *policy) variables() (misplaced bool) {
 	return misplaced
 }
 
+// bakedSecrets refuses a secret in build.args, whose values stay readable in
+// the image for as long as it exists.
+func (c *policy) bakedSecrets() {
+	for service, s := range mappings(c.raw["services"]) {
+		build, _ := s["build"].(map[string]any)
+		for name := range c.uses(build["args"]) {
+			if c.isSecret(name) {
+				c.bakedSecret(service, name)
+			}
+		}
+	}
+}
+
+func (c *policy) isSecret(name string) bool {
+	list := c.listed[name]
+	return list == "secrets" || list == "optional_secrets"
+}
+
+func (c *policy) bakedSecret(service, name string) {
+	c.refuse("services."+plain(service)+".build.args",
+		"usa %q, que e segredo e ficaria gravado na imagem: use build.secrets", name)
+}
+
+// argNames reads the names of build.args that have a value in the file.
+func argNames(args any) map[string]bool {
+	names := map[string]bool{}
+	switch args := args.(type) {
+	case map[string]any:
+		for name := range args {
+			names[name] = true
+		}
+	case []any:
+		for _, item := range args {
+			text, _ := item.(string)
+			name, _, _ := strings.Cut(text, "=")
+			names[name] = true
+		}
+	}
+	return names
+}
+
 // uses returns the variables of the lists, and the host id, that appear in any
 // text inside v.
 func (c *policy) uses(v any) map[string]bool {
@@ -289,6 +332,14 @@ func (c *policy) service(ctx context.Context, name string, s modelService) {
 	if s.Build != nil {
 		c.build(field("build."), s.Build.Context, s.Build.Dockerfile, s.Build.AdditionalContexts)
 		c.labels(field("build.labels"), s.Build.Labels)
+		// `args: [NAME]` takes the value of NAME, and only shows up here.
+		raw, _ := mappings(c.raw["services"])[name]["build"].(map[string]any)
+		written := argNames(raw["args"])
+		for arg := range s.Build.Args {
+			if !written[arg] && c.isSecret(arg) {
+				c.bakedSecret(name, arg)
+			}
+		}
 	}
 	for _, item := range s.CapAdd {
 		if normalCap(item) == "ALL" {
@@ -376,7 +427,11 @@ func (c *policy) build(field, buildContext, dockerfile string, additional map[st
 	}
 	for name, path := range additional {
 		switch {
-		case strings.HasPrefix(path, "service:"), strings.HasPrefix(path, "docker-image://"):
+		case strings.HasPrefix(path, "service:"):
+		case strings.HasPrefix(path, "docker-image://"):
+			if startsWithAny(strings.TrimPrefix(path, "docker-image://"), builtHere) {
+				c.refuse(field+"additional_contexts", builtHereRefused)
+			}
 		case filepath.IsAbs(path):
 			c.inside(field+"additional_contexts", path)
 		default:
@@ -437,13 +492,15 @@ func (c *policy) gpu(field string, d deviceRequest, named bool) {
 // as the same name.
 var builtHere = []string{"homelab/", "docker.io/homelab/", "index.docker.io/homelab/"}
 
+const builtHereRefused = "homelab/ e o nome das imagens construidas na maquina"
+
 // systemLabels are read by the homelab and by Compose to tell containers apart.
 var systemLabels = []string{"homelab.", "com.docker."}
 
 func (c *policy) image(ctx context.Context, service, field, image string) {
 	raw, _ := mappings(c.raw["services"])[service]["image"].(string)
 	if startsWithAny(image, builtHere) || c.mayStartWith(ctx, raw, builtHere) {
-		c.refuse(field, "homelab/ e o nome das imagens construidas na maquina")
+		c.refuse(field, builtHereRefused)
 	}
 }
 
