@@ -91,7 +91,7 @@ func appDir(t *testing.T, files map[string]string) string {
 func load(t *testing.T, compose string) (*Manifest, []string) {
 	t.Helper()
 	requireCompose(t)
-	m, problems := Load(context.Background(), appDir(t, map[string]string{"compose.yaml": compose}))
+	m, problems, _ := Load(context.Background(), appDir(t, map[string]string{"compose.yaml": compose}), nil)
 	return m, lines(problems)
 }
 
@@ -153,7 +153,7 @@ func TestThreeServicesPass(t *testing.T) {
 
 func TestComposeYmlIsAccepted(t *testing.T) {
 	requireCompose(t)
-	_, problems := Load(context.Background(), appDir(t, map[string]string{"compose.yml": example}))
+	_, problems, _ := Load(context.Background(), appDir(t, map[string]string{"compose.yml": example}), nil)
 	if len(problems) > 0 {
 		t.Fatalf("problems: %v", problems)
 	}
@@ -256,6 +256,7 @@ func TestProblems(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
 			_, got := load(t, edit(t, c.edits...))
 			if !reflect.DeepEqual(got, c.want) {
 				t.Errorf("problems:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(c.want, "\n"))
@@ -289,7 +290,7 @@ secrets:
 func TestNoComposeFile(t *testing.T) {
 	want := []string{"compose: a pasta nao tem compose.yaml nem compose.yml"}
 	for _, dir := range []string{t.TempDir(), filepath.Join(t.TempDir(), "missing")} {
-		if _, problems := Load(context.Background(), dir); !reflect.DeepEqual(lines(problems), want) {
+		if _, problems, _ := Load(context.Background(), dir, nil); !reflect.DeepEqual(lines(problems), want) {
 			t.Errorf("problems = %v, want %v", problems, want)
 		}
 	}
@@ -316,7 +317,7 @@ func TestEnvironmentDoesNotChangeTheResult(t *testing.T) {
 		"compose.yaml": threeServices,
 		".env":         "COMPOSE_PROJECT_NAME=from-file\nCOMPOSE_FILE=elsewhere.yaml\nCOMPOSE_PROFILES=nothing\n",
 	})
-	m, problems := Load(context.Background(), dir)
+	m, problems, _ := Load(context.Background(), dir, nil)
 	if len(problems) > 0 {
 		t.Fatalf("problems: %v", problems)
 	}
@@ -338,7 +339,7 @@ func TestValuesAreNeverReported(t *testing.T) {
 		"unreadable include": edit(t, "name: demo-app\n", "name: demo-app\ninclude: [\"${OTHER}.yaml\"]\n"),
 	} {
 		dir := appDir(t, map[string]string{"compose.yaml": compose, ".env": dotenv})
-		_, problems := Load(context.Background(), dir)
+		_, problems, _ := Load(context.Background(), dir, nil)
 		if len(problems) == 0 {
 			t.Errorf("%s: no problem", name)
 		}

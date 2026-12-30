@@ -1,0 +1,126 @@
+package apps
+
+import (
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+
+	"homelab/internal/manifest"
+)
+
+func load(t *testing.T, content string) (*List, []string) {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "apps.yaml")
+	if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	list, problems := Load(file)
+	var out []string
+	for _, p := range problems {
+		out = append(out, p.String())
+	}
+	return list, out
+}
+
+const full = `domain: example.test
+apps:
+  demo-app: { repo: someone/demo-app }
+  demo-broker:
+    repo: someone/demo-broker
+    path: deploy/
+    secrets_project: 00000000-0000-0000-0000-000000000000
+    deploy: manual
+    allow:
+      lan_ports: [1883]
+      host_paths: [/srv/media]
+      devices: [/dev/net/tun]
+      cap_add: [NET_ADMIN]
+      gpu: true
+      names: [shared-data]
+      public: [demo-front]
+`
+
+func TestFullList(t *testing.T) {
+	got, problems := load(t, full)
+	if problems != nil {
+		t.Fatalf("problems: %v", problems)
+	}
+	want := &List{Domain: "example.test", Apps: map[string]App{
+		"demo-app": {Repo: "someone/demo-app", Path: "."},
+		"demo-broker": {
+			Repo: "someone/demo-broker", Path: "deploy", SecretsProject: "00000000-0000-0000-0000-000000000000", Manual: true,
+			Allow: manifest.Allow{
+				LANPorts: []int{1883}, HostPaths: []string{"/srv/media"}, Devices: []string{"/dev/net/tun"},
+				CapAdd: []string{"NET_ADMIN"}, GPU: true, Names: []string{"shared-data"}, Public: []string{"demo-front"},
+			},
+		},
+	}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("list = %+v, want %+v", got, want)
+	}
+}
+
+func TestProblems(t *testing.T) {
+	const (
+		never = "da acesso a maquina inteira e nunca pode ser liberado"
+		port  = "precisa ser um numero de 1 a 65535"
+		where = "precisa ser uma pasta dentro do repo, sem / no comeco e sem .."
+	)
+	cases := []struct {
+		name, old, new string
+		want           []string
+	}{
+		{"unknown field at the top", "domain:", "owner: x\ndomain:", []string{"owner: campo desconhecido"}},
+		{"unknown field in an app", "deploy: manual", "deploy: manual\n    branch: x", []string{"apps.demo-broker.branch: campo desconhecido"}},
+		{"unknown field in allow", "gpu: true", "gpu: true\n      root: true", []string{"apps.demo-broker.allow.root: campo desconhecido"}},
+		{"no domain", "domain: example.test\n", "", []string{"domain: obrigatorio"}},
+		{"domain that is an address", "example.test", "https://example.test", []string{"domain: precisa ser um dominio, como example.test"}},
+		{"no repo", "{ repo: someone/demo-app }", "{}", []string{"apps.demo-app.repo: obrigatorio"}},
+		{"repo that is an address", "someone/demo-app", "https://example.test/someone/demo-app", []string{"apps.demo-app.repo: precisa ser dono/nome"}},
+		{"repo with no owner", "someone/demo-app", "demo-app", []string{"apps.demo-app.repo: precisa ser dono/nome"}},
+		{"repo that is a folder", "someone/demo-app", "someone/..", []string{"apps.demo-app.repo: precisa ser dono/nome"}},
+		{"app with nothing", "{ repo: someone/demo-app }", "", []string{"apps.demo-app: precisa ser um bloco de campos"}},
+		{"absolute path", "deploy/", "/deploy", []string{"apps.demo-broker.path: " + where}},
+		{"path that goes up", "deploy/", "a/../../b", []string{"apps.demo-broker.path: " + where}},
+		{"key that is not a label", "demo-app:", "Demo_App:",
+			[]string{"apps.Demo_App: a chave precisa ser um rotulo so: minusculas, numeros e hifen no meio, ate 63 caracteres, sem ponto"}},
+		{"other deploy", "deploy: manual", "deploy: never", []string{"apps.demo-broker.deploy: precisa ser auto ou manual"}},
+		{"ports out of range", "[1883]", "[0, 1, 65535, 65536, '80']",
+			[]string{"apps.demo-broker.allow.lan_ports[0]: " + port, "apps.demo-broker.allow.lan_ports[3]: " + port, "apps.demo-broker.allow.lan_ports[4]: " + port}},
+		{"relative host path", "[/srv/media]", "[srv/media]", []string{"apps.demo-broker.allow.host_paths[0]: precisa ser um caminho absoluto"}},
+		{"relative device", "[/dev/net/tun]", "[net/tun]", []string{"apps.demo-broker.allow.devices[0]: precisa ser um caminho absoluto"}},
+		{"protected host paths", "[/srv/media]", "[/, /var/run/docker.sock, /var/lib, /var/lib/homelab/x, /srv/../run]",
+			[]string{"apps.demo-broker.allow.host_paths[0]: " + never, "apps.demo-broker.allow.host_paths[1]: " + never,
+				"apps.demo-broker.allow.host_paths[2]: " + never, "apps.demo-broker.allow.host_paths[3]: " + never,
+				"apps.demo-broker.allow.host_paths[4]: " + never}},
+		{"gpu that is not a flag", "gpu: true", "gpu: all", []string{"apps.demo-broker.allow.gpu: precisa ser true ou false"}},
+		{"list that is not one", "[NET_ADMIN]", "NET_ADMIN", []string{"apps.demo-broker.allow.cap_add: precisa ser uma lista"}},
+		{"public with a dot", "[demo-front]", "[demo.example.test]",
+			[]string{"apps.demo-broker.allow.public[0]: precisa ser um rotulo so: minusculas, numeros e hifen no meio, ate 63 caracteres, sem ponto"}},
+		{"two documents", "domain:", "---\nx: 1\n---\ndomain:", []string{"apps: o arquivo precisa ter um documento so", "x: campo desconhecido", "domain: obrigatorio", "apps: obrigatorio"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if !strings.Contains(full, c.old) {
+				t.Fatalf("the list has no %q", c.old)
+			}
+			if _, got := load(t, strings.Replace(full, c.old, c.new, 1)); !slices.Equal(got, c.want) {
+				t.Errorf("problems:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(c.want, "\n"))
+			}
+		})
+	}
+}
+
+func TestUnreadableList(t *testing.T) {
+	if _, problems := Load(filepath.Join(t.TempDir(), "missing.yaml")); len(problems) != 1 {
+		t.Errorf("missing file: %v", problems)
+	}
+	for _, content := range []string{"", "apps: [", "a: 1\na: 2", "- x"} {
+		if _, got := load(t, content); len(got) != 1 {
+			t.Errorf("%q: %v", content, got)
+		}
+	}
+}

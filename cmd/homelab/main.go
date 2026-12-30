@@ -18,6 +18,8 @@ func usage() string {
 	return `homelab — plano de controle do homelab
 
   homelab check <pasta>                   diz se um app esta pronto para o homelab
+                [--apps <arquivo> --app <chave>]  cobra so o que a lista de apps nao libera
+  homelab check --apps <arquivo>          valida a lista de apps
   homelab daemon                          roda o control plane (systemd)
   homelab validate                        valida a config sem aplicar nada
   homelab apply                           forca um ciclo completo

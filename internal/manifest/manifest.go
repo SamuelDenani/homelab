@@ -6,6 +6,7 @@
 package manifest
 
 import (
+	"cmp"
 	"context"
 	"os"
 	"path/filepath"
@@ -47,37 +48,71 @@ type Problem struct {
 
 func (p Problem) String() string { return p.Field + ": " + p.Message }
 
+func (p Problem) compare(q Problem) int {
+	return cmp.Or(cmp.Compare(p.Field, q.Field), cmp.Compare(p.Message, q.Message))
+}
+
 // Load reads the app in dir and reports every problem found, in a stable order.
 // The app is ready only when there are none; otherwise the manifest holds what
 // could be read, and is nil when Compose could not read the folder at all.
 //
+// entry is what the app list says about the app. Without one (nil), whatever
+// the list could grant comes back as needs, which do not make the app unready.
+//
 // No problem ever carries the value of a variable.
-func Load(ctx context.Context, dir string) (*Manifest, []Problem) {
+func Load(ctx context.Context, dir string, entry *Entry) (*Manifest, []Problem, []Need) {
+	r := &report{entry: entry}
+	m := r.load(ctx, dir)
+	return m, r.problems, r.needs
+}
+
+func (r *report) load(ctx context.Context, dir string) *Manifest {
 	file, err := composeFile(dir)
 	if err != nil {
-		return nil, []Problem{{"compose", err.Error()}}
+		r.add("compose", "%s", err)
+		return nil
+	}
+	root, err := repoRoot(filepath.Dir(file))
+	if err != nil {
+		r.add("compose", "nao foi possivel ler a pasta")
+		return nil
+	}
+	if !inRepo(root, file) {
+		r.add("compose", "o arquivo do compose e um link para fora do repo")
+		return nil
 	}
 
+	source, err := readSource(file)
+	if err != nil {
+		r.add("compose", "%s", oneLine(err.Error()))
+		return nil
+	}
 	// Compose makes a name up from the folder when `name:` is absent, so its
 	// output cannot show that it is missing.
-	r := &report{}
-	name, readable := topLevelName(file)
-	if readable && name == "" {
+	if source.Name == "" {
 		r.add("name", "falta o `name:` no topo do compose")
+	} else if r.entry != nil && source.Name != r.entry.Key {
+		r.add("name", "precisa ser %q, a chave do app na lista", r.entry.Key)
+	}
+	if source.Include {
+		r.add("include", "nao e aceito, porque traz outro arquivo para dentro do compose")
+	}
+	for _, service := range source.Extends {
+		r.add("services."+plain(service)+".extends", "so pode apontar para um service do mesmo arquivo, sem `file`")
+	}
+	if source.Include || len(source.Extends) > 0 {
+		return nil // Compose would open, or download, the other file
 	}
 
 	project, err := readCompose(ctx, file)
 	if err != nil {
 		r.add("compose", "%s", err)
-		return nil, r.problems
+		return nil
 	}
-	if !readable {
-		r.add("name", "nao foi possivel ler o `name:` do compose")
-	}
-
-	m := r.validate(project)
-	m.Name = name
-	return m, r.problems
+	m, listed := r.validate(project)
+	m.Name = source.Name
+	r.refusals(ctx, file, root, project, listed)
+	return m
 }
 
 func composeFile(dir string) (string, error) {
