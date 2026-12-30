@@ -18,9 +18,11 @@ func TestDeployArguments(t *testing.T) {
 		}
 	}
 	for command, wrong := range map[string][]string{
-		"deploy":   {"", "a b", "demo --apps", "--apps list", "demo --other", "demo --apps a --apps b"},
-		"rollback": {"", "a b", "demo --apps", "--apps list", "demo --other"},
-		"resume":   {"", "a b", "--all", "demo --apps list"},
+		"deploy":    {"", "a b", "demo --apps", "--apps list", "demo --other", "demo --apps a --apps b"},
+		"rollback":  {"", "a b", "demo --apps", "--apps list", "demo --other"},
+		"resume":    {"", "a b", "--all", "demo --apps list"},
+		"snapshots": {"", "a b", "--all"},
+		"restore":   {"", "demo", "a b c", "demo copy --apps", "demo copy --apps --yes", "demo copy --other", "demo copy --yes --yes", "demo copy --apps a --apps b"},
 	} {
 		for _, args := range wrong {
 			if err := dispatch(append([]string{command}, strings.Fields(args)...)); err == nil || !strings.Contains(err.Error(), "uso: homelab "+command) {
@@ -30,8 +32,26 @@ func TestDeployArguments(t *testing.T) {
 	}
 }
 
+func TestRestoreArguments(t *testing.T) {
+	type parsed struct {
+		app, snapshot, list string
+		yes                 bool
+	}
+	for args, want := range map[string]parsed{
+		"demo copy":                   {"demo", "copy", paths.AppsFile(), false},
+		"demo copy --yes":             {"demo", "copy", paths.AppsFile(), true},
+		"--yes --apps list demo copy": {"demo", "copy", "list", true},
+		"demo --apps list copy":       {"demo", "copy", "list", false},
+	} {
+		app, snapshot, list, yes, err := parseRestore(strings.Fields(args))
+		if got := (parsed{app, snapshot, list, yes}); err != nil || got != want {
+			t.Errorf("%q = %+v, %v", args, got, err)
+		}
+	}
+}
+
 func TestUsageListsTheDeployCommands(t *testing.T) {
-	for _, want := range []string{"homelab deploy <app>", "homelab rollback <app>", "homelab resume <app>"} {
+	for _, want := range []string{"homelab deploy <app>", "homelab rollback <app>", "homelab resume <app>", "homelab snapshots <app>", "homelab restore <app> <copia>"} {
 		if !strings.Contains(usage(), want) {
 			t.Errorf("usage does not mention %q", want)
 		}

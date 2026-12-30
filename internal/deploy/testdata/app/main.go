@@ -3,8 +3,11 @@ package main
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -24,6 +27,30 @@ func main() {
 		if b, _ := os.ReadFile("/version"); strings.Contains(string(b), "broken") {
 			os.Exit(1)
 		}
+	case "seed": // files that a careless copy would bring back wrong
+		must(os.Remove("/data/from-image"))
+		must(os.WriteFile("/data/private", []byte("p"), 0o600))
+		must(os.MkdirAll("/data/folder/empty", 0o711))
+		must(os.Symlink("../private", "/data/folder/link"))
+		must(os.Link("/data/private", "/data/hard"))
+		must(os.Chtimes("/data/private", time.Unix(1e9, 0), time.Unix(1e9, 0)))
+		must(os.Chmod("/data", os.ModeSetgid|0o750))
+	case "write":
+		must(os.WriteFile(os.Args[2], []byte(os.Args[3]), 0o600))
+	case "tree":
+		must(filepath.WalkDir("/data", func(path string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			s := info.Sys().(*syscall.Stat_t)
+			target, _ := os.Readlink(path)
+			fmt.Println(path, info.Mode(), s.Uid, s.Gid, s.Nlink, info.ModTime().Unix(), target)
+			return nil
+		}))
 	case "env":
 		fmt.Print(os.Getenv(os.Args[2]))
 	case "cat":
@@ -33,5 +60,12 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Print(string(b))
+	}
+}
+
+func must(err error) {
+	if err != nil {
+		fmt.Println(err)
+		os.Exit(1)
 	}
 }

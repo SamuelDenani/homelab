@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"os/exec"
@@ -28,19 +29,28 @@ const (
 // docker runs one command with a closed environment. Its error is what Docker
 // said, with every value of the app's variables hidden.
 func (a *app) docker(ctx context.Context, env []string, args ...string) (string, error) {
+	var stdout bytes.Buffer
+	if err := a.stream(ctx, env, nil, &stdout, args...); err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(stdout.String()), nil
+}
+
+// stream is docker for what does not fit in memory.
+func (a *app) stream(ctx context.Context, env []string, stdin io.Reader, stdout io.Writer, args ...string) error {
 	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.WaitDelay = killDelay
 	cmd.Dir = a.dir // has no compose file for Compose to find by itself
 	cmd.Env = append(manifest.DockerEnv(), env...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	var stderr bytes.Buffer
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, &stderr
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
-			return "", ctx.Err()
+			return ctx.Err()
 		}
-		return "", errors.New(orElse(lastLines(a.hide(stderr.String()), 20), err.Error()))
+		return errors.New(orElse(lastLines(a.hide(stderr.String()), 20), err.Error()))
 	}
-	return strings.TrimSpace(stdout.String()), nil
+	return nil
 }
 
 // compose runs `docker compose` on the app's file in dir plus our override.
@@ -96,9 +106,12 @@ func lastLines(text string, n int) string {
 
 // model is what the deploy needs from `docker compose config`.
 type model struct {
-	Services map[string]service  `json:"services"`
-	Secrets  map[string]fileItem `json:"secrets"`
-	Configs  map[string]fileItem `json:"configs"`
+	Services map[string]service `json:"services"`
+	Volumes  map[string]struct {
+		Name string `json:"name"`
+	} `json:"volumes"`
+	Secrets map[string]fileItem `json:"secrets"`
+	Configs map[string]fileItem `json:"configs"`
 }
 
 type service struct {
@@ -207,7 +220,10 @@ type container struct {
 		StartedAt string
 		Health    *struct{ Status string }
 	}
-	Config struct{ Labels map[string]string }
+	Config struct {
+		Image  string
+		Labels map[string]string
+	}
 }
 
 func (c container) service() string { return c.Config.Labels[serviceLabel] }
@@ -258,15 +274,20 @@ func (a *app) remove(ctx context.Context, wanted func(service string) bool) erro
 	return nil
 }
 
-// diagnose says which service is to blame. Log lines never get in: they are
-// the app's, and may hold anything.
-func (a *app) diagnose(ctx context.Context) string {
+// diagnose says which service of the version is to blame, or nothing when it is
+// not one of them. A container of the other version may still be there.
+//
+// Log lines never get in: they are the app's, and may hold anything.
+func (a *app) diagnose(ctx context.Context, r *release) string {
 	all, err := a.containers(ctx)
 	if err != nil {
 		return ""
 	}
 	var reasons []string
 	for _, c := range all {
+		if c.Config.Image != r.Images[c.service()] {
+			continue
+		}
 		reason := ""
 		switch {
 		case c.State.Status == "restarting" || (c.State.Running && c.RestartCount > 0 && c.health() != "healthy"):
@@ -309,17 +330,19 @@ func (a *app) settle(ctx context.Context) error {
 		c, there := now[old.ID]
 		switch {
 		case !there:
-			return fmt.Errorf("um container do service %s sumiu", old.service())
+			return sickf("um container do service %s sumiu", old.service())
 		case c.State.Status == "restarting" || c.RestartCount != old.RestartCount || (c.State.Running && c.State.StartedAt != old.State.StartedAt):
-			return fmt.Errorf("o service %s cai e religa sem parar", c.service())
+			return sickf("o service %s cai e religa sem parar", c.service())
 		case !c.State.Running:
-			return fmt.Errorf("o service %s terminou com codigo %d", c.service(), c.State.ExitCode)
+			return sickf("o service %s terminou com codigo %d", c.service(), c.State.ExitCode)
 		case c.health() == "unhealthy":
-			return fmt.Errorf("o service %s nao ficou saudavel", c.service())
+			return sickf("o service %s nao ficou saudavel", c.service())
 		}
 	}
 	return nil
 }
+
+func sickf(format string, args ...any) error { return unhealthy(fmt.Sprintf(format, args...)) }
 
 // imageName has a slash between app and service: with a hyphen, the service
 // b-c of the app a and the service c of the app a-b would be the same image.

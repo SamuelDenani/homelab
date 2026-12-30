@@ -25,7 +25,7 @@ import (
 // The tests here use Docker and git for real. The only image is made of a
 // binary built right here, so nothing is downloaded.
 
-var binary []byte
+var binary, sqlite []byte
 
 const dockerfile = "FROM scratch\nCOPY --chmod=755 app /app\nCOPY version /version\nENTRYPOINT [\"/app\"]\n"
 
@@ -38,14 +38,23 @@ func TestMain(m *testing.M) {
 				panic(err)
 			}
 			defer os.RemoveAll(dir)
-			build := exec.Command("go", "build", "-trimpath", "-ldflags=-s -w", "-o", filepath.Join(dir, "app"), "./testdata/app")
-			build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux")
-			if out, err := build.CombinedOutput(); err != nil {
-				panic(string(out))
+			build := func(name string) []byte {
+				cmd := exec.Command("go", "build", "-trimpath", "-ldflags=-s -w", "-o", filepath.Join(dir, name), ".")
+				cmd.Dir = filepath.Join("testdata", name)
+				cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux")
+				if name == "sqlite" {
+					cmd.Env = append(cmd.Env, "GOFLAGS=") // it is another module
+				}
+				if out, err := cmd.CombinedOutput(); err != nil {
+					panic(string(out))
+				}
+				b, err := os.ReadFile(filepath.Join(dir, name))
+				if err != nil {
+					panic(err)
+				}
+				return b
 			}
-			if binary, err = os.ReadFile(filepath.Join(dir, "app")); err != nil {
-				panic(err)
-			}
+			binary, sqlite = build("app"), build("sqlite")
 		}
 		return m.Run()
 	}()
@@ -96,6 +105,10 @@ func addApp(t *testing.T, root, key string) *world {
 	t.Cleanup(func() {
 		if t.Failed() {
 			t.Logf("output:\n%s", out)
+		}
+		if left := docker("ps", "--all", "--quiet", "--filter", "label="+helperLabel+"="+key); left != "" {
+			t.Errorf("helper containers left behind: %s", left)
+			docker(append([]string{"rm", "--force"}, strings.Fields(left)...)...)
 		}
 		_ = exec.Command("docker", "compose", "-p", key, "down", "--volumes", "--remove-orphans", "--timeout", "0").Run()
 		if images := w.images(); len(images) > 0 {
@@ -418,7 +431,7 @@ func TestInterruptedSwap(t *testing.T) {
 	ctx := context.Background()
 	_, err = a.fetch(ctx, "someone/"+w.key)
 	w.must(err)
-	w.must(a.begin(Version{Commit: v2}))
+	w.must(a.begin(Version{Commit: v2}, ""))
 	w.must(a.checkout(ctx, src, v2))
 	w.must(os.WriteFile(filepath.Join(a.repo(), "worktrees", src, "index.lock"), nil, 0o600))
 	a.close()
@@ -440,7 +453,7 @@ func TestInterruptedFirstSwap(t *testing.T) {
 	w.must(err)
 	_, err = a.fetch(context.Background(), "someone/"+w.key)
 	w.must(err)
-	w.must(a.begin(Version{Commit: commit}))
+	w.must(a.begin(Version{Commit: commit}, ""))
 	a.close()
 	w.must(w.deploy())
 	w.equal("version", w.cat("app", "/version"), "v1")
@@ -652,7 +665,7 @@ func TestInterruptedSwapNeedsTheSecretsAgain(t *testing.T) {
 	w.must(w.deploy())
 	a, err := w.d.open(w.key)
 	w.must(err)
-	w.must(a.begin(Version{Commit: a.state.current().Commit}))
+	w.must(a.begin(Version{Commit: a.state.current().Commit}, ""))
 	a.close()
 
 	fake.Answers(tooltest.Answer{Exit: 1})
@@ -842,7 +855,7 @@ func TestGoingBackDoesNotNeedGitHub(t *testing.T) {
 	// The power went out in the middle of a swap.
 	a, err := w.d.open(w.key)
 	w.must(err)
-	w.must(a.begin(Version{Commit: a.state.Versions[0].Commit}))
+	w.must(a.begin(Version{Commit: a.state.Versions[0].Commit}, ""))
 	a.close()
 	docker("rm", "--force", w.id("app"))
 	w.fails(w.deploy(), "o app esta parado")
