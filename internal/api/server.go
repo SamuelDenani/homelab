@@ -1,12 +1,13 @@
 // Package api exposes homelabd over a unix socket. The surface is deliberately
 // tiny: reads, restart and redeploy of the services of homelab.yml, and the
-// commands of an app (deploy, rollback, resume, restore). No exec, no container
+// commands of an app (adopt, deploy, rollback, resume, restore). No exec, no container
 // creation from user input, no arbitrary Docker access.
 //
-// A command names an app and at most one of its copies. It never carries a
-// path, a list of apps or a value, so a fully compromised client of this socket
-// can only put up what is in the list and in the `main` of its repo, or go back
-// to what was up before: unavailability, not remote code execution on the host.
+// A command names an app and at most one of its copies, or one commit of its
+// `main`. It never carries a path, a list of apps or a value, so a fully
+// compromised client of this socket can only put up what is in the list and in
+// the `main` of its repo, or go back to what was up before: unavailability, not
+// remote code execution on the host.
 package api
 
 import (

@@ -45,6 +45,60 @@ func runDeploy(args []string) error {
 	})
 }
 
+type adoptArgs struct {
+	app, commit, list string
+	yes, undo         bool
+}
+
+func parseAdopt(args []string) (a adoptArgs, err error) {
+	wrong := errors.New("uso: homelab adopt <app> [--yes] [--commit <sha>] [--apps <arquivo>], ou homelab adopt <app> --undo")
+	for i := 0; i < len(args); i++ {
+		dst := &a.app
+		switch args[i] {
+		case "--yes", "--undo":
+			flag := &a.yes
+			if args[i] == "--undo" {
+				flag = &a.undo
+			}
+			if *flag {
+				return a, wrong
+			}
+			*flag = true
+			continue
+		case "--commit", "--apps":
+			dst = &a.commit
+			if args[i] == "--apps" {
+				dst = &a.list
+			}
+			if i++; i == len(args) {
+				return a, wrong
+			}
+		}
+		if *dst != "" || args[i] == "" || strings.HasPrefix(args[i], "--") {
+			return a, wrong
+		}
+		*dst = args[i]
+	}
+	if a.app == "" || a.undo && (a.yes || a.commit != "" || a.list != "") {
+		return a, wrong
+	}
+	return a, nil
+}
+
+func runAdopt(args []string) error {
+	a, err := parseAdopt(args)
+	if err != nil {
+		return err
+	}
+	if a.undo {
+		// Never through the service: it has to work when there is none.
+		return withDeployer(func(_ context.Context, d *deploy.Deployer) error { return d.Forget(a.app) })
+	}
+	return onApp("adopt", a.app, a.list, api.Ask{Yes: a.yes, Commit: a.commit}, func(ctx context.Context, d *deploy.Deployer, list string) error {
+		return d.Adopt(ctx, a.app, list, a.commit, a.yes)
+	})
+}
+
 func runRollback(args []string) error {
 	app, list, err := parseListed("rollback", args)
 	if err != nil {

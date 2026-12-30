@@ -203,6 +203,11 @@ func (a *app) deployCommit(ctx context.Context, commit string, pinned bool) erro
 	if err != nil {
 		return err
 	}
+	if !a.known {
+		if err := a.notRunningYet(ctx); err != nil {
+			return err
+		}
+	}
 	back, err := a.running(ctx)
 	if err != nil {
 		return err
@@ -369,12 +374,6 @@ func (a *app) check(ctx context.Context, commit string) (*release, error) {
 	if err := a.freeHosts(v.Hosts); err != nil {
 		return nil, err
 	}
-	if !a.known {
-		if err := a.notRunningYet(ctx); err != nil {
-			return nil, err
-		}
-	}
-
 	return &release{Version: v, manifest: m, root: root}, nil
 }
 
@@ -411,7 +410,7 @@ func (a *app) notRunningYet(ctx context.Context) error {
 		return err
 	}
 	if containers+volumes != "" {
-		return fmt.Errorf("ja existe container ou volume do projeto %s nesta maquina, e o deploy nao assume um app que ja roda", a.key)
+		return fmt.Errorf("ja existe container ou volume do projeto %s nesta maquina, e o deploy nao assume um app que ja roda. Para ver se da para assumir: homelab adopt %s", a.key, a.key)
 	}
 	return nil
 }

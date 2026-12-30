@@ -217,6 +217,8 @@ func inside(dir, path string) (string, bool) {
 
 type container struct {
 	ID           string `json:"Id"`
+	Created      time.Time
+	Image        string // the ID it had when the container was made
 	RestartCount int
 	State        struct {
 		Status    string
@@ -227,7 +229,21 @@ type container struct {
 	}
 	Config struct {
 		Image  string
+		Env    []string
 		Labels map[string]string
+	}
+	Mounts []struct {
+		Type, Name, Source, Destination string
+	}
+	HostConfig struct {
+		NetworkMode  string
+		PortBindings map[string][]struct{ HostIP, HostPort string }
+	}
+	NetworkSettings struct{ Networks map[string]struct{} }
+	// ImageManifestDescriptor is only there with the containerd image store.
+	ImageManifestDescriptor struct {
+		Digest   string
+		Platform struct{ OS, Architecture, Variant string }
 	}
 }
 
