@@ -139,6 +139,8 @@ func (w *world) commit(files map[string]string) string {
 
 func (w *world) deploy() error { return w.d.Deploy(context.Background(), w.key, w.appsFile) }
 
+func (w *world) rollback() error { return w.d.Rollback(context.Background(), w.key, w.appsFile) }
+
 func (w *world) state() *State {
 	w.Helper()
 	s, _, err := readState(filepath.Join(w.d.stateDir(), w.key+".json"))
@@ -304,14 +306,13 @@ func TestRollbackAndResume(t *testing.T) {
 	w.must(w.deploy())
 	w.commit(map[string]string{"version": "v3"})
 	w.must(w.deploy())
-	ctx := context.Background()
 
-	w.must(w.d.Rollback(ctx, w.key))
+	w.must(w.rollback())
 	w.equal("version", w.cat("app", "/version"), "v2")
 	w.fails(w.deploy(), "homelab resume "+w.key)
-	w.must(w.d.Rollback(ctx, w.key))
+	w.must(w.rollback())
 	w.equal("version", w.cat("app", "/version"), "v1")
-	w.fails(w.d.Rollback(ctx, w.key), "nao ha versao anterior")
+	w.fails(w.rollback(), "nao ha versao anterior")
 	if s := w.state(); !s.Paused || s.Current != 2 || len(s.Versions) != 3 {
 		t.Errorf("state = %+v", s)
 	}
@@ -323,7 +324,7 @@ func TestRollbackAndResume(t *testing.T) {
 	w.must(w.deploy())
 	w.equal("version", w.cat("app", "/version"), "v4")
 	// v2 and v3 were left behind, so v1 is what comes before v4.
-	w.must(w.d.Rollback(ctx, w.key))
+	w.must(w.rollback())
 	w.equal("version", w.cat("app", "/version"), "v1")
 }
 
@@ -333,10 +334,60 @@ func TestRollbackToAVersionThatNoLongerWorks(t *testing.T) {
 	w.commit(map[string]string{"version": "v2"})
 	w.must(w.deploy())
 	docker("image", "rm", w.state().Versions[1].Images["app"])
-	w.fails(w.d.Rollback(context.Background(), w.key), "Voltou para a versao")
+	w.fails(w.rollback(), "Voltou para a versao")
 	w.equal("version", w.cat("app", "/version"), "v2")
 	if s := w.state(); s.Paused || s.Current != 0 {
 		t.Errorf("state = %+v", s)
+	}
+}
+
+// granted deploys v1 with a permission that the list gives it, and returns a
+// compose file that does not need it.
+func (w *world) granted() (plain string) {
+	w.Helper()
+	w.list(grant)
+	needs := strings.Replace(w.compose(""), "command: [serve]\n", "command: [serve]\n    cap_add: [NET_RAW]\n", 1)
+	w.commit(map[string]string{"compose.yaml": needs, "conf/text": "one"})
+	w.must(w.deploy())
+	return w.compose("")
+}
+
+const grant = ", allow: { cap_add: [NET_RAW] }"
+
+const lostGrant = "services.app.cap_add: pede a permissao NET_RAW do kernel. Libera: allow.cap_add: [NET_RAW]"
+
+func TestRollbackRespectsTheListOfToday(t *testing.T) {
+	w := newWorld(t)
+	plain := w.granted()
+	w.commit(map[string]string{"compose.yaml": plain, "version": "v2"})
+	w.must(w.deploy())
+	id := w.id("app")
+
+	w.list("")
+	w.fails(w.rollback(), "nao passa mais na conferencia, e nada mudou no que esta no ar", lostGrant)
+	w.equal("container", w.id("app"), id)
+	if s := w.state(); s.Paused || s.Current != 0 || s.Swap != nil {
+		t.Errorf("state = %+v", s)
+	}
+
+	// Out of the list, nothing is granted at all.
+	w.must(os.WriteFile(w.appsFile, []byte("domain: example.test\napps: {}\n"), 0o600))
+	w.fails(w.rollback(), "nao esta na lista")
+
+	w.list(grant)
+	w.must(w.rollback())
+	w.equal("version", w.cat("app", "/version"), "v1")
+}
+
+func TestFailedDeployGoesBackEvenWithoutThePermission(t *testing.T) {
+	w := newWorld(t)
+	plain := w.granted()
+	w.list("")
+	w.commit(map[string]string{"compose.yaml": plain, "version": "broken"})
+	w.fails(w.deploy(), "Voltou para a versao")
+	w.equal("version", w.cat("app", "/version"), "v1")
+	if out := w.out.String(); !strings.Contains(out, "aviso: a versao") || !strings.Contains(out, lostGrant) {
+		t.Errorf("no warning:\n%s", out)
 	}
 }
 
@@ -358,7 +409,7 @@ func TestInterruptedSwap(t *testing.T) {
 	w.must(os.WriteFile(filepath.Join(a.repo(), "worktrees", running, "index.lock"), nil, 0o600))
 	a.close()
 
-	w.fails(w.d.Rollback(ctx, w.key), "nao ha versao anterior")
+	w.fails(w.rollback(), "nao ha versao anterior")
 	w.equal("mounted file", w.cat("app", "/conf/text"), "one")
 	s := w.state()
 	if s.Swap != nil || s.Failure == nil || s.Failure.Commit != v2 {
@@ -567,8 +618,8 @@ func TestOneServiceUsesTheImageOfAnother(t *testing.T) {
 func TestBadArguments(t *testing.T) {
 	w := newWorld(t)
 	w.fails(w.d.Deploy(context.Background(), "missing", w.appsFile), "nao esta na lista")
-	w.fails(w.d.Rollback(context.Background(), "../x"), "nao e a chave de um app")
-	w.fails(w.d.Rollback(context.Background(), w.key), "nao ha versao anterior")
+	w.fails(w.d.Resume("../x"), "nao e a chave de um app")
+	w.fails(w.rollback(), "nao ha versao anterior")
 	w.fails(w.deploy(), "git:") // the repo has no commit
 }
 

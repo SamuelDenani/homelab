@@ -69,7 +69,8 @@ func New(out io.Writer) (*Deployer, error) {
 type app struct {
 	*Deployer
 	key    string
-	dir    string // apps/<key>
+	allow  manifest.Allow // what the app list grants today
+	dir    string         // apps/<key>
 	state  *State
 	known  bool     // the state file exists
 	values []string // to hide from what Docker says
@@ -80,6 +81,24 @@ const (
 	running = "src"  // the worktree the containers use; its path never changes
 	next    = "next" // the one where a version is checked and built
 )
+
+// openListed opens an app that is in the list, with what the list says of it.
+func (d *Deployer) openListed(key, appsFile string) (*app, apps.App, error) {
+	list, problems := apps.Load(appsFile)
+	if len(problems) > 0 {
+		return nil, apps.App{}, refusal("a lista de apps tem erro", problems)
+	}
+	listed, ok := list.Apps[key]
+	if !ok {
+		return nil, apps.App{}, fmt.Errorf("o app %q nao esta na lista", key)
+	}
+	a, err := d.open(key)
+	if err != nil {
+		return nil, apps.App{}, err
+	}
+	a.allow = listed.Allow
+	return a, listed, nil
+}
 
 func (d *Deployer) open(key string) (*app, error) {
 	if !manifest.HostLabel.MatchString(key) {
@@ -112,15 +131,7 @@ func (a *app) say(format string, args ...any) {
 
 // Deploy puts the `main` of the app up. appsFile is the list of apps.
 func (d *Deployer) Deploy(ctx context.Context, key, appsFile string) error {
-	list, problems := apps.Load(appsFile)
-	if len(problems) > 0 {
-		return refusal("a lista de apps tem erro", problems)
-	}
-	listed, ok := list.Apps[key]
-	if !ok {
-		return fmt.Errorf("o app %q nao esta na lista", key)
-	}
-	a, err := d.open(key)
+	a, listed, err := d.openListed(key, appsFile)
 	if err != nil {
 		return err
 	}
@@ -171,9 +182,10 @@ func (d *Deployer) Deploy(ctx context.Context, key, appsFile string) error {
 }
 
 // Rollback puts up the version stored right before the current one, and stops
-// Deploy from undoing it.
-func (d *Deployer) Rollback(ctx context.Context, key string) error {
-	a, err := d.open(key)
+// Deploy from undoing it. The version has to fit what the list grants today,
+// which may be less than when it first went up.
+func (d *Deployer) Rollback(ctx context.Context, key, appsFile string) error {
+	a, _, err := d.openListed(key, appsFile)
 	if err != nil {
 		return err
 	}
@@ -192,6 +204,9 @@ func (d *Deployer) Rollback(ctx context.Context, key string) error {
 	r, err := a.stored(ctx, next, v)
 	if err != nil {
 		return err
+	}
+	if len(r.refused) > 0 {
+		return refusal("a versao "+short(v.Commit)+" nao passa mais na conferencia, e nada mudou no que esta no ar", r.refused)
 	}
 	if err := a.swap(ctx, r); err != nil {
 		return err
@@ -228,7 +243,8 @@ type release struct {
 	Version
 	env     []string
 	timeout time.Duration
-	idle    []string // services in the file that no active profile turns on
+	idle    []string           // services in the file that no active profile turns on
+	refused []manifest.Problem // only in a stored version: what the check says of it today
 }
 
 // build checks the commit and leaves its images ready, all of it in `next`.
@@ -238,7 +254,7 @@ func (a *app) build(ctx context.Context, commit string, listed apps.App) (*relea
 	}
 	root := filepath.Join(a.dir, next)
 	dir := filepath.Join(root, filepath.FromSlash(listed.Path))
-	m, problems, _ := manifest.Load(ctx, dir, &manifest.Entry{Key: a.key, Allow: listed.Allow})
+	m, problems, _ := manifest.Load(ctx, dir, a.entry())
 	if len(problems) > 0 {
 		return nil, refusal("a versao "+short(commit)+" nao passou na conferencia", problems)
 	}
@@ -506,15 +522,18 @@ func (a *app) describe(ctx context.Context, r *release, file string) error {
 	return nil
 }
 
+func (a *app) entry() *manifest.Entry { return &manifest.Entry{Key: a.key, Allow: a.allow} }
+
 // stored gets a version that was up before ready to go up again. It passed the
-// check back then, so only its variables are read.
+// check back then, but the list may have changed: what the check says today is
+// left in refused, for the caller to decide.
 func (a *app) stored(ctx context.Context, worktree string, v Version) (*release, error) {
 	root := filepath.Join(a.dir, worktree)
-	m, _, _ := manifest.Load(ctx, filepath.Dir(filepath.Join(root, v.Compose)), nil)
+	m, refused, _ := manifest.Load(ctx, filepath.Dir(filepath.Join(root, v.Compose)), a.entry())
 	if m == nil {
-		return nil, fmt.Errorf("o cadastro da versao %s nao pode ser lido", short(v.Commit))
+		return nil, refusal("o cadastro da versao "+short(v.Commit)+" nao pode ser lido", refused)
 	}
-	r := &release{Version: v}
+	r := &release{Version: v, refused: refused}
 	var err error
 	if r.env, err = a.environment(ctx, m); err != nil {
 		return nil, fmt.Errorf("versao %s: %w", short(v.Commit), err)
@@ -603,6 +622,10 @@ func (a *app) restore(ctx context.Context, back *release) (string, error) {
 		}
 		if err := a.up(ctx, back); err != nil {
 			return "", fmt.Errorf("e a volta para %s tambem falhou: %w", short(back.Commit), err)
+		}
+		// Refusing it would leave the app down, so it only gets said.
+		if len(back.refused) > 0 {
+			a.say("aviso: %s", refusal("a versao "+short(back.Commit)+" voltou, mas nao passa mais na conferencia", back.refused))
 		}
 		outcome = "Voltou para a versao " + short(back.Commit) + ", que esta no ar"
 	}
