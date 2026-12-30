@@ -12,8 +12,9 @@ import (
 	"homelab/internal/paths"
 )
 
-func parseDeploy(args []string) (app, list string, err error) {
-	wrong := errors.New("uso: homelab deploy <app> [--apps <arquivo>]")
+// parseListed reads the arguments of a command on one app of the list.
+func parseListed(command string, args []string) (app, list string, err error) {
+	wrong := errors.New("uso: homelab " + command + " <app> [--apps <arquivo>]")
 	for i := 0; i < len(args); i++ {
 		dst, value := &app, args[i]
 		if args[i] == "--apps" {
@@ -36,15 +37,8 @@ func parseDeploy(args []string) (app, list string, err error) {
 	return app, list, nil
 }
 
-func parseApp(command string, args []string) (string, error) {
-	if len(args) != 1 || strings.HasPrefix(args[0], "--") {
-		return "", errors.New("uso: homelab " + command + " <app>")
-	}
-	return args[0], nil
-}
-
 func runDeploy(args []string) error {
-	app, list, err := parseDeploy(args)
+	app, list, err := parseListed("deploy", args)
 	if err != nil {
 		return err
 	}
@@ -52,19 +46,18 @@ func runDeploy(args []string) error {
 }
 
 func runRollback(args []string) error {
-	app, err := parseApp("rollback", args)
+	app, list, err := parseListed("rollback", args)
 	if err != nil {
 		return err
 	}
-	return withDeployer(func(ctx context.Context, d *deploy.Deployer) error { return d.Rollback(ctx, app) })
+	return withDeployer(func(ctx context.Context, d *deploy.Deployer) error { return d.Rollback(ctx, app, list) })
 }
 
 func runResume(args []string) error {
-	app, err := parseApp("resume", args)
-	if err != nil {
-		return err
+	if len(args) != 1 || strings.HasPrefix(args[0], "--") {
+		return errors.New("uso: homelab resume <app>")
 	}
-	return withDeployer(func(_ context.Context, d *deploy.Deployer) error { return d.Resume(app) })
+	return withDeployer(func(_ context.Context, d *deploy.Deployer) error { return d.Resume(args[0]) })
 }
 
 // withDeployer turns a Ctrl+C into a cancelled context, so that a deploy

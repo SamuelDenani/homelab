@@ -21,7 +21,7 @@ func usage() string {
                 [--apps <arquivo> --app <chave>]  cobra so o que a lista de apps nao libera
   homelab check --apps <arquivo>          valida a lista de apps
   homelab deploy <app> [--apps <arquivo>] sobe a main do repo do app, e volta sozinho se ela falhar
-  homelab rollback <app>                  volta o app para a versao anterior e o deixa parado nela
+  homelab rollback <app> [--apps <arquivo>]  volta para a versao anterior e deixa o app parado nela
   homelab resume <app>                    libera o deploy de um app parado
   homelab daemon                          roda o control plane (systemd)
   homelab validate                        valida a config sem aplicar nada
