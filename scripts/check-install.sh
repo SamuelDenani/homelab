@@ -38,7 +38,7 @@ clean_up() {
   if [ -e "$UNIT" ]; then sudo systemctl disable --now homelabd.service >/dev/null 2>&1 || true; fi
   sudo rm -f "${UNIT:?}" "${SHORTCUT:?}"
   sudo systemctl daemon-reload || true
-  for app in demo fresh; do docker compose -p "$app" down --volumes --remove-orphans --timeout 0 >/dev/null 2>&1 || true; done
+  for app in demo fresh hand; do docker compose -p "$app" down --volumes --remove-orphans --timeout 0 >/dev/null 2>&1 || true; done
 }
 trap clean_up EXIT
 
@@ -77,7 +77,7 @@ cat >"$fakes/bws" <<BWS
 [ "\$BWS_ACCESS_TOKEN" = $MARK-token ] || { echo 'wrong token' >&2; exit 1; }
 case "\$1" in
 project) echo '[{"id":"00000000-0000-0000-0000-000000000002","name":"One place"}]' ;;
-secret) echo '[{"key":"DEMO","value":"$MARK-secret"},{"key":"FRESH__DEMO","value":"$MARK-secret"}]' ;;
+secret) echo '[{"key":"DEMO","value":"$MARK-secret"},{"key":"FRESH__DEMO","value":"$MARK-secret"},{"key":"HAND__DEMO","value":"$MARK-secret"}]' ;;
 esac
 BWS
 chmod +x "$fakes"/*
@@ -111,11 +111,13 @@ secrets_projects:
 apps:
   demo: { repo: someone/demo, secrets_project: core }
   fresh: { repo: someone/fresh, secrets_project: shared }
+  hand: { repo: someone/hand, secrets_project: shared }
 APPS
 push list >/dev/null
 
 new_repo someone/demo
 new_repo someone/fresh
+new_repo someone/hand
 # merge <app> <version> <seconds until it is healthy>
 merge() {
   printf 'FROM alpine:3.22\nRUN echo %s > /version\n' "$2" >"$work/$1/Dockerfile"
@@ -263,6 +265,26 @@ wait_for 'a v2 voltar sozinha' is_up v2 fresh
 wait_for 'o app ficar livre' settled
 has 'fresh: desligado' "$(homelab follow)" || bad 'o app passou a ser seguido'
 ok 'servico que morre no meio: o comando da erro, e ao voltar ele desfaz a troca de um app que ninguem segue'
+
+# --- An app that somebody already ran ---
+
+merge hand v1 0 >/dev/null
+DEMO="$MARK-secret" docker compose --project-directory "$work/hand" up --detach --build --wait >"$work/out" 2>&1 || bad 'o docker compose up falhou'
+before=$(container hand)
+if homelab deploy hand >"$work/out" 2>&1 || ! grep -q 'homelab adopt hand' "$work/out"; then bad 'o deploy nao mandou adotar antes'; fi
+homelab adopt hand >"$work/out" 2>&1 || bad 'a comparacao falhou'
+grep -q 'Nada mudou' "$work/out" || bad 'nao disse que nada mudou'
+[ ! -e "$root/state/hand.json" ] || bad 'a comparacao gravou o app'
+homelab adopt hand --yes >"$work/out" 2>&1 || bad 'nao adotou'
+[ "$(container hand)" = "$before" ] || bad 'adotar mexeu no container'
+merge hand v2 0 >/dev/null
+homelab deploy hand >"$work/out" 2>&1 || bad 'o deploy depois de adotar falhou'
+is_up v2 hand || bad 'a v2 nao subiu'
+before=$(container hand)
+homelab adopt hand --undo >"$work/out" 2>&1 || bad 'nao esqueceu'
+[ "$(container hand)" = "$before" ] || bad 'esquecer mexeu no container'
+if has 'hand' "$(homelab follow 2>/dev/null | grep 'no ar')"; then bad 'o app ainda aparece'; fi
+ok 'app que ja rodava: adota pelo servico sem tocar no container, troca de versao e esquece'
 
 # --- Update, without root ---
 

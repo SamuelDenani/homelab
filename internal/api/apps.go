@@ -14,6 +14,7 @@ import (
 type Ask struct {
 	Snapshot string `json:"snapshot,omitempty"` // the name of a copy, for restore
 	Yes      bool   `json:"yes,omitempty"`
+	Commit   string `json:"commit,omitempty"` // of the main, that somebody says to run already, for adopt
 }
 
 // Apps runs the commands of the apps.
@@ -43,7 +44,8 @@ type Line struct {
 const maxAsk = 4 << 10 // bytes
 
 // commands says which fields each one takes.
-var commands = map[string]struct{ snapshot, yes bool }{
+var commands = map[string]struct{ snapshot, yes, commit bool }{
+	"adopt":    {yes: true, commit: true},
 	"deploy":   {},
 	"rollback": {},
 	"resume":   {},
@@ -59,7 +61,7 @@ func appRoutes(mux *http.ServeMux, apps Apps) {
 			case !manifest.HostLabel.MatchString(app):
 				err = errors.New("isso nao e a chave de um app")
 			case err != nil:
-			case ask.Snapshot != "" && !takes.snapshot, ask.Yes && !takes.yes:
+			case ask.Snapshot != "" && !takes.snapshot, ask.Yes && !takes.yes, ask.Commit != "" && !takes.commit:
 				err = errors.New("o comando " + command + " nao aceita esse campo")
 			case ask.Snapshot == "" && takes.snapshot:
 				err = errors.New("falta o nome da copia")

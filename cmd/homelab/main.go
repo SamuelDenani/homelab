@@ -20,6 +20,8 @@ func usage() string {
   homelab check <pasta>                   diz se um app esta pronto para o homelab
                 [--apps <arquivo> --app <chave>]  cobra so o que a lista de apps nao libera
   homelab check --apps <arquivo>          valida a lista de apps
+  homelab adopt <app> [--yes] [--commit <sha>] [--apps <arquivo>]  compara o app que ja roda com o repo dele, e com --yes passa a cuidar dele
+  homelab adopt <app> --undo              esquece o app, que continua no ar
   homelab deploy <app> [--apps <arquivo>] sobe a main do repo do app, e volta sozinho se ela falhar
   homelab rollback <app> [--apps <arquivo>]  volta para a versao anterior e deixa o app parado nela
   homelab resume <app>                    libera o deploy de um app parado
@@ -97,6 +99,8 @@ func dispatch(args []string) error {
 	switch rest[0] {
 	case "check":
 		return runCheck(rest[1:])
+	case "adopt":
+		return runAdopt(rest[1:])
 	case "deploy":
 		return runDeploy(rest[1:])
 	case "rollback":

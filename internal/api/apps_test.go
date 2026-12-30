@@ -65,6 +65,7 @@ func TestCommandOnAnApp(t *testing.T) {
 		"{}":                             {"/apps/demo/rollback", `rollback demo {}`, errors.New("one\ntwo"), `{"done":true,"error":"one\ntwo"}`},
 		`{"snapshot":"x-1","yes":true}`:  {"/apps/demo/restore", `restore demo {"snapshot":"x-1","yes":true}`, nil, `{"done":true}`},
 		`{"snapshot":"x-1","yes":false}`: {"/apps/demo/restore", `restore demo {"snapshot":"x-1"}`, nil, `{"done":true}`},
+		`{"commit":"abc","yes":true}`:    {"/apps/demo/adopt", `adopt demo {"yes":true,"commit":"abc"}`, nil, `{"done":true}`},
 	} {
 		f := &fakeApps{lines: []string{"first", "second"}, err: c.err}
 		rec := post(appServer(f), c.path, body)
@@ -86,6 +87,8 @@ func TestAsksThatAreRefused(t *testing.T) {
 		"a value":                  {"/apps/demo/deploy", `{"env":{"A":"b"}}`},
 		"a commit":                 {"/apps/demo/deploy", `{"commit":"abc"}`},
 		"a copy where there isn't": {"/apps/demo/rollback", `{"snapshot":"x"}`},
+		"a commit in a restore":    {"/apps/demo/restore", `{"snapshot":"x","commit":"abc"}`},
+		"a copy to adopt":          {"/apps/demo/adopt", `{"snapshot":"x"}`},
 		"yes where there isn't":    {"/apps/demo/deploy", `{"yes":true}`},
 		"no copy":                  {"/apps/demo/restore", `{"yes":true}`},
 		"two objects":              {"/apps/demo/deploy", `{} {}`},

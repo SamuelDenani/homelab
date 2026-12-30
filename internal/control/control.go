@@ -22,6 +22,7 @@ type Machine interface {
 	Deploy(ctx context.Context, key, appsFile string) error
 	Rollback(ctx context.Context, key, appsFile string) error
 	Resume(key string) error
+	Adopt(ctx context.Context, key, appsFile, commit string, yes bool) error
 	Restore(ctx context.Context, key, appsFile, name string, yes bool) error
 }
 
@@ -117,6 +118,8 @@ func (c *Control) do(ctx context.Context, command, app string, ask api.Ask, say 
 		return errors.New("o comando foi interrompido, e nada mudou")
 	}
 	switch command {
+	case "adopt":
+		err = m.Adopt(ctx, app, c.AppsFile, ask.Commit, ask.Yes)
 	case "deploy":
 		err = m.Deploy(ctx, app, c.AppsFile)
 	case "rollback":

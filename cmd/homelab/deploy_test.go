@@ -48,6 +48,24 @@ func TestRestoreArguments(t *testing.T) {
 	}
 }
 
+func TestAdoptArguments(t *testing.T) {
+	for args, want := range map[string]adoptArgs{
+		"demo":                             {app: "demo"},
+		"--yes demo":                       {app: "demo", yes: true},
+		"demo --undo":                      {app: "demo", undo: true},
+		"demo --commit abc --apps l --yes": {app: "demo", commit: "abc", list: "l", yes: true},
+	} {
+		if got, err := parseAdopt(strings.Fields(args)); err != nil || got != want {
+			t.Errorf("%q = %+v, %v", args, got, err)
+		}
+	}
+	for _, args := range []string{"", "a b", "--yes", "demo --yes --yes", "demo --undo --yes", "demo --undo --commit abc", "demo --undo --apps l", "demo --commit", "demo --commit --yes", "demo --force", "demo --commit a --commit b"} {
+		if got, err := parseAdopt(strings.Fields(args)); err == nil {
+			t.Errorf("%q = %+v", args, got)
+		}
+	}
+}
+
 func TestUsageListsTheDeployCommands(t *testing.T) {
 	for _, want := range []string{"homelab deploy <app>", "homelab rollback <app>", "homelab resume <app>", "homelab snapshots <app>", "homelab restore <app> <copia>"} {
 		if !strings.Contains(usage(), want) {

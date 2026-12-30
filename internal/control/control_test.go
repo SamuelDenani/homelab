@@ -61,6 +61,10 @@ func (m machine) Rollback(_ context.Context, key, list string) error {
 	m.log.add("rollback %s %s", key, list)
 	return nil
 }
+func (m machine) Adopt(_ context.Context, key, list, commit string, yes bool) error {
+	m.log.add("adopt %s %s %s %v", key, list, commit, yes)
+	return nil
+}
 func (m machine) Resume(key string) error { m.log.add("resume %s", key); return nil }
 func (m machine) Restore(_ context.Context, key, list, name string, yes bool) error {
 	m.log.add("restore %s %s %s %v", key, list, name, yes)
@@ -121,10 +125,13 @@ func TestCommands(t *testing.T) {
 	if _, err := s.run("resume", "demo", api.Ask{}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := s.run("adopt", "demo", api.Ask{Commit: "abc", Yes: true}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := s.run("restore", "demo", api.Ask{Snapshot: "x", Yes: true}); err == nil || !strings.Contains(err.Error(), "interrompido") {
 		t.Errorf("err = %v", err)
 	}
-	s.equal("calls", s.calls.all(), []string{"refresh", "deploy demo /list", "refresh", "rollback demo /list", "resume demo", "refresh", "restore demo /list x true"})
+	s.equal("calls", s.calls.all(), []string{"refresh", "deploy demo /list", "refresh", "rollback demo /list", "resume demo", "refresh", "adopt demo /list abc true", "refresh", "restore demo /list x true"})
 	for _, part := range []string{`"msg":"demo: two","app":"demo","comando":"deploy"`, `"msg":"comando terminado"`} {
 		if !strings.Contains(s.log.String(), part) {
 			t.Errorf("no %s in the log:\n%s", part, s.log)
