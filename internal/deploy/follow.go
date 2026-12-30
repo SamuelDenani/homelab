@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"homelab/internal/apps"
@@ -95,6 +97,50 @@ func (d *Deployer) states() (map[string]*State, error) {
 		all[strings.TrimSuffix(filepath.Base(file), ".json")] = state
 	}
 	return all, nil
+}
+
+// Quiet makes sure that no app is being changed, and keeps it that way until
+// release is called. It only looks at what it needs, so that a state written by
+// a newer homelab does not stand in the way of going to that one.
+func (d *Deployer) Quiet() (release func(), err error) {
+	var locks []*os.File
+	letGo := func() {
+		for _, l := range locks {
+			unlock(l)
+		}
+	}
+	defer func() {
+		if err != nil {
+			letGo()
+		}
+	}()
+	files, err := filepath.Glob(filepath.Join(d.stateDir(), "*"))
+	if err != nil {
+		return nil, err
+	}
+	keys := map[string]bool{}
+	for _, file := range files {
+		key, kind, _ := strings.Cut(filepath.Base(file), ".")
+		if key != "" && (kind == "json" || kind == "lock") {
+			keys[key] = true
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(keys)) {
+		l, err := lock(filepath.Join(d.stateDir(), key+".lock"), false)
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, &Busy{key}
+		}
+		if err != nil {
+			return nil, err
+		}
+		locks = append(locks, l)
+		var state struct{ Swap *struct{} }
+		b, err := os.ReadFile(filepath.Join(d.stateDir(), key+".json"))
+		if err == nil && json.Unmarshal(b, &state) == nil && state.Swap != nil {
+			return nil, fmt.Errorf("o app %s ficou com uma troca pela metade. Resolva antes com: homelab deploy %s", key, key)
+		}
+	}
+	return letGo, nil
 }
 
 // Following lists the apps that were turned on in this machine.

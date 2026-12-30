@@ -1,17 +1,32 @@
+# @MARK@. Rode ele de novo em vez de mudar aqui.
 [Unit]
 Description=Homelab control plane
-After=docker.service
-Requires=docker.service
+# Wants, and not Requires: restarting Docker would kill a deploy halfway.
+Wants=docker.service network-online.target
+After=docker.service network-online.target
+# A broken binary keeps being tried, so that putting the link back is enough:
+# leaving `failed` takes root.
+StartLimitIntervalSec=0
 
 [Service]
-ExecStart=/usr/local/bin/homelab daemon
+User=@USER@
+Environment="HOME=@HOME@"
+Environment="PATH=@PATH@"
+Environment="HOMELAB_ROOT=@ROOT@"
+LoadCredentialEncrypted=bws-access-token:@CREDENTIAL@
+ExecStart=@ROOT@/bin/homelab daemon --list @LIST@ --list-path @LIST_PATH@
 Restart=always
 RestartSec=5
+# Only the daemon is told to stop. What it started stays alive while it puts the
+# previous version of an app back, which takes the time of a deploy.
+KillMode=mixed
+TimeoutStopSec=10min
 RuntimeDirectory=homelab
 RuntimeDirectoryMode=0750
 # Keeps /run/homelab across restarts: anything that bind-mounts a directory
 # under it would otherwise be left holding a dead inode.
 RuntimeDirectoryPreserve=yes
+NoNewPrivileges=yes
 
 [Install]
 WantedBy=multi-user.target

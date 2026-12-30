@@ -13,6 +13,8 @@ import (
 	"homelab/internal/apply"
 	"homelab/internal/compose"
 	"homelab/internal/paths"
+	"homelab/internal/secrets"
+	"homelab/internal/version"
 )
 
 type dockerState struct {
@@ -22,6 +24,10 @@ type dockerState struct {
 
 func newDockerState(a *apply.Applier, log *slog.Logger) *dockerState {
 	return &dockerState{applier: a, log: log}
+}
+
+func (d *dockerState) Version() api.Version {
+	return api.Version{Commit: version.Commit, Credential: secrets.FromEnvironment().Ready() == nil}
 }
 
 func (d *dockerState) Services() ([]compose.Managed, error) {

@@ -256,3 +256,107 @@ func TestCommitThatTheMachineDoesNotSurvive(t *testing.T) {
 	w.must(w.deploy()) // by hand it is always worth a try
 	w.equal("version", w.cat("app", "/version"), "v2")
 }
+
+func TestQuietHoldsEveryApp(t *testing.T) {
+	d := &Deployer{Root: t.TempDir()}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	quiet := func(want string) {
+		t.Helper()
+		release, err := d.Quiet()
+		if want == "" {
+			must(err)
+			release()
+		} else if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("err = %v, want %q", err, want)
+		}
+	}
+	quiet("") // before the first app
+
+	must(os.MkdirAll(d.stateDir(), 0o700))
+	write := func(name, content string) {
+		must(os.WriteFile(filepath.Join(d.stateDir(), name), []byte(content), 0o600))
+	}
+	write("one.json", `{"versions":[],"current":0}`)
+	write("newer.json", `{"format":99,"versions":"something else"}`)
+	write(".hosts.lock", "")
+	quiet("")
+
+	release, err := d.Quiet()
+	must(err)
+	var busy *Busy
+	for _, key := range []string{"one", "newer"} {
+		if _, err := d.open(key); !errors.As(err, &busy) {
+			t.Errorf("%s was not held: %v", key, err)
+		}
+	}
+	release()
+
+	deploying, err := lock(filepath.Join(d.stateDir(), "two.lock"), false) // the first deploy of an app
+	must(err)
+	quiet("two")
+	unlock(deploying)
+	quiet("")
+	write("two.json", `{"versions":[],"swap":{"commit":"x"}}`)
+	quiet("troca pela metade")
+	a, err := d.open("one") // and nothing stays held by a refusal
+	must(err)
+	a.close()
+}
+
+func TestStateOfANewerHomelabIsNotTouched(t *testing.T) {
+	d := &Deployer{Root: t.TempDir(), Out: &strings.Builder{}}
+	if err := os.MkdirAll(d.stateDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(d.stateDir(), "demo.json")
+	content := `{"format": 2, "versions": {"of": "another type"}, "restoring": "halfway" }` + "\n\n"
+	if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	list := filepath.Join(d.Root, "apps.yml")
+	if err := os.WriteFile(list, []byte("domain: example.test\napps:\n  demo: { repo: someone/demo }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for name, run := range map[string]func() error{
+		"deploy":        func() error { return d.Deploy(ctx, "demo", list) },
+		"deploy commit": func() error { return d.DeployCommit(ctx, "demo", list, "x") },
+		"rollback":      func() error { return d.Rollback(ctx, "demo", list) },
+		"resume":        func() error { return d.Resume("demo") },
+		"restore":       func() error { return d.Restore(ctx, "demo", list, "x", true) },
+		"recover":       func() error { return d.Recover(ctx, "demo", list) },
+		"note":          func() error { return d.Note("demo", "x", "y") },
+		"unfollow":      func() error { return d.Unfollow("demo") },
+		"following":     func() error { _, err := d.Following(); return err },
+	} {
+		if err := run(); err == nil || !strings.Contains(err.Error(), "mais novo que este") {
+			t.Errorf("%s: %v", name, err)
+		}
+		if b, err := os.ReadFile(file); err != nil || string(b) != content {
+			t.Fatalf("%s changed the file: %q, %v", name, b, err)
+		}
+	}
+}
+
+func TestStateWithoutTheNumberIsReadAndGetsIt(t *testing.T) {
+	d := &Deployer{Root: t.TempDir(), Out: &strings.Builder{}}
+	if err := os.MkdirAll(d.stateDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(d.stateDir(), "demo.json")
+	if err := os.WriteFile(file, []byte(`{"versions":[{"commit":"x"}],"current":0,"paused":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Resume("demo"); err != nil {
+		t.Fatal(err)
+	}
+	s, _, err := readState(file)
+	if err != nil || s.Format != stateFormat || s.Paused || len(s.Versions) != 1 {
+		t.Errorf("%+v, %v", s, err)
+	}
+}

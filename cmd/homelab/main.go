@@ -29,6 +29,9 @@ func usage() string {
   homelab snapshots <app>                 lista as copias dos dados de um app
   homelab restore <app> <copia> [--yes] [--apps <arquivo>]  volta os dados de uma copia, sem mudar a versao
   homelab daemon [--list <dono/nome> --list-path <arquivo>]  roda o control plane (systemd), e com --list segue os apps ligados
+  homelab version                         o commit deste comando e o do servico
+  homelab self-update [<commit>]          leva o servico para a main do homelab, ou para um commit dela, com CI verde
+  homelab self-update --previous          volta o servico para o homelab de antes
   homelab validate                        valida a config sem aplicar nada
   homelab apply                           forca um ciclo completo
   homelab status                          estado de cada servico
@@ -86,7 +89,7 @@ func dispatch(args []string) error {
 	// never be swallowed quietly, the same principle behind rejecting an
 	// unknown `logs` flag.
 	switch rest[0] {
-	case "validate", "apply", "status":
+	case "validate", "apply", "status", "version":
 		if len(rest) > 1 {
 			return fmt.Errorf("`homelab %s` nao aceita argumentos, recebeu %q. A flag global --dev vem antes do subcomando: `homelab --dev %s`", rest[0], rest[1], rest[0])
 		}
@@ -115,6 +118,10 @@ func dispatch(args []string) error {
 		return runDaemon(dev, from)
 	case "follow":
 		return runFollow(rest[1:])
+	case "version":
+		return runVersion()
+	case "self-update":
+		return runSelfUpdate(rest[1:])
 	case "validate":
 		return runValidate(dev)
 	case "apply":

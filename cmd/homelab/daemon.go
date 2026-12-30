@@ -16,11 +16,14 @@ import (
 	"github.com/fsnotify/fsnotify"
 
 	"homelab/internal/api"
+	"homelab/internal/apply"
 	"homelab/internal/config"
 	"homelab/internal/deploy"
 	"homelab/internal/dockerevents"
 	"homelab/internal/follow"
 	"homelab/internal/paths"
+	"homelab/internal/secrets"
+	"homelab/internal/version"
 )
 
 const debounce = 2 * time.Second
@@ -29,13 +32,35 @@ func runDaemon(dev bool, from listSource) error {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	if from.repo == "" {
-		return runServices(ctx, dev, log)
-	}
 
 	d, err := deploy.New(nil)
 	if err != nil {
 		return err
+	}
+
+	// The socket comes before anything that takes time. A service that never
+	// becomes healthy makes `docker compose up --wait` block for the whole
+	// --wait-timeout, and that is when `homelab status` and `homelab logs` are
+	// needed the most. It is also how the installer and self-update know that
+	// this binary works.
+	applier := newApplier(dev)
+	l, err := api.Listen(paths.Socket)
+	if err != nil {
+		return err
+	}
+	// The Handler must be set explicitly here: a bare http.Server{} has a nil
+	// Handler and falls back to http.DefaultServeMux, silently serving the
+	// wrong mux.
+	srv := &http.Server{Handler: api.NewServer(newDockerState(applier, log), log)}
+	go func() { _ = srv.Serve(l) }()
+	defer srv.Close()
+	log.Info("no ar", "commit", version.Commit)
+
+	if from.repo == "" {
+		return runServices(ctx, applier, log)
+	}
+	if err := secrets.FromEnvironment().Ready(); err != nil {
+		log.Warn("a credencial do Bitwarden nao foi lida, e app com segredo nao sobe", "motivo", err.Error())
 	}
 	return alongside(ctx, newFollower(d, from, log), func(ctx context.Context) error {
 		if _, err := os.Stat(paths.EtcDir); errors.Is(err, fs.ErrNotExist) {
@@ -43,7 +68,7 @@ func runDaemon(dev bool, from listSource) error {
 			<-ctx.Done()
 			return nil
 		}
-		return runServices(ctx, dev, log)
+		return runServices(ctx, applier, log)
 	})
 }
 
@@ -65,29 +90,7 @@ func alongside(ctx context.Context, f *follow.Follower, run func(context.Context
 }
 
 // runServices takes care of the services of homelab.yml, until ctx ends.
-func runServices(ctx context.Context, dev bool, log *slog.Logger) error {
-	applier := newApplier(dev)
-	state := newDockerState(applier, log)
-
-	// api.Listen and srv.Serve run before the boot apply below, on purpose: a
-	// service that never becomes healthy makes `docker compose up --wait`
-	// block for the whole --wait-timeout, and if the socket only came up
-	// after that call returned, `homelab status`/`homelab logs` — exactly the
-	// tools an operator needs to diagnose a stuck boot — would be unavailable
-	// for the entire outage. Starting the API first costs nothing on the
-	// happy path and means the diagnosis path never depends on the apply it
-	// might need to diagnose.
-	l, err := api.Listen(paths.Socket)
-	if err != nil {
-		return err
-	}
-	// The Handler must be set explicitly here: a bare http.Server{} has a nil
-	// Handler and falls back to http.DefaultServeMux, silently serving the
-	// wrong mux.
-	srv := &http.Server{Handler: api.NewServer(state, log)}
-	go func() { _ = srv.Serve(l) }()
-	defer srv.Close()
-
+func runServices(ctx context.Context, applier *apply.Applier, log *slog.Logger) error {
 	if _, err := applier.Apply(ctx); err != nil {
 		// A bad file at boot must not stop the daemon: it logs and keeps
 		// serving, so the operator can fix the file and have it picked up.

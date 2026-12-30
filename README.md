@@ -15,6 +15,12 @@
 - Um commit que falhou não é tentado de novo até haver commit novo, lista nova ou um `homelab deploy` à mão. GitHub ou Bitwarden fora do ar só adiam.
 - `homelab resume <app>` libera de novo o deploy de um app parado.
 - Os apps, o estado e a lista ficam em `/var/lib/homelab`. `HOMELAB_ROOT` troca essa pasta, para uma máquina onde ninguém criou a padrão, que pede `sudo`.
+- `./install.sh --root <pasta> --credential <arquivo.cred> --list <dono/nome> --list-path <arquivo>` instala o daemon como serviço do systemd, do commit em que este clone está. Pede a senha do `sudo` uma vez, não muda app nenhum, e desfaz tudo se o serviço não responder. O token do Bitwarden chega cifrado, por `systemd-creds` com o nome `bws-access-token`.
+- `./install.sh --remove` tira o serviço e o atalho. Os apps, os dados, as cópias e a credencial ficam.
+- `homelab version` diz o commit do comando e o do serviço, e se o serviço leu a credencial.
+- `homelab self-update` leva o serviço para a `main` deste repo, se o CI dela passou, sem `sudo`. Se o novo não responder em 1 minuto, o anterior volta. Recusa enquanto um app está sendo mexido.
+- `homelab self-update <commit>` faz o mesmo com um commit da `main`, e `homelab self-update --previous` volta para o binário anterior, sem construir. Ficam os 3 últimos, e nada se atualiza sozinho.
+- Um estado de app escrito por um `homelab` mais novo é recusado pelo antigo, sem ser mexido.
 - Reinicia contêiner doente e expõe estado e logs num socket unix, usado pela CLI `homelab`.
 - Ainda não há login na frente das rotas: serviço com `auth: session` (o padrão) responde erro, então use `homelab.auth: none`.
 - O desenho de setembro ficou no histórico do git.

@@ -18,6 +18,7 @@ type fakeState struct {
 	restarted, redeployed string
 }
 
+func (f *fakeState) Version() Version { return Version{Commit: "abc", Credential: true} }
 func (f *fakeState) Services() ([]compose.Managed, error) {
 	return []compose.Managed{{Name: "sample", Title: "Sample", Port: 8080}}, nil
 }
@@ -46,6 +47,16 @@ func do(t *testing.T, h http.Handler, method, path string) *httptest.ResponseRec
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(method, path, nil))
 	return rec
+}
+
+func TestVersion(t *testing.T) {
+	h, _ := srv()
+	if rec := do(t, h, http.MethodGet, "/version"); rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `{"commit":"abc","credential":true}` {
+		t.Errorf("%d %s", rec.Code, rec.Body)
+	}
+	if rec := do(t, h, http.MethodPost, "/version"); rec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("POST = %d", rec.Code)
+	}
 }
 
 func TestListServices(t *testing.T) {
