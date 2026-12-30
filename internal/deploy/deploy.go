@@ -67,15 +67,17 @@ func New(out io.Writer) (*Deployer, error) {
 // app is one app while a command holds its lock.
 type app struct {
 	*Deployer
-	key    string
-	listed apps.App // what the app list says of it today
-	dir    string   // apps/<key>
-	state  *State
-	known  bool              // the state file exists
-	asked  map[string]bool   // secrets already looked for, by variable
-	secret map[string]string // the ones that were found
-	hidden []string          // to hide from what Docker says
-	lock   *os.File
+	key     string
+	listed  apps.App // what the app list says of it today
+	list    string   // which list that was
+	dir     string   // apps/<key>
+	state   *State
+	known   bool              // the state file exists
+	swapped bool              // this command got as far as the swap
+	asked   map[string]bool   // secrets already looked for, by variable
+	secret  map[string]string // the ones that were found
+	hidden  []string          // to hide from what Docker says
+	lock    *os.File
 }
 
 const (
@@ -87,6 +89,7 @@ const (
 
 // openListed opens an app that is in the list, with what the list says of it.
 func (d *Deployer) openListed(key, appsFile string) (*app, error) {
+	id := ListID(appsFile)
 	list, problems := apps.Load(appsFile)
 	if len(problems) > 0 {
 		return nil, refusal("a lista de apps tem erro", problems)
@@ -99,7 +102,7 @@ func (d *Deployer) openListed(key, appsFile string) (*app, error) {
 	if err != nil {
 		return nil, err
 	}
-	a.listed = listed
+	a.listed, a.list = listed, id
 	return a, nil
 }
 
@@ -114,7 +117,7 @@ func (d *Deployer) open(key string) (*app, error) {
 	var err error
 	a.lock, err = lock(filepath.Join(d.stateDir(), key+".lock"), false)
 	if errors.Is(err, syscall.EWOULDBLOCK) {
-		return nil, fmt.Errorf("outro comando ja esta mexendo no app %s", key)
+		return nil, &Busy{key}
 	}
 	if err != nil {
 		return nil, err
@@ -141,11 +144,22 @@ func (a *app) say(format string, args ...any) {
 
 // Deploy puts the `main` of the app up. appsFile is the list of apps.
 func (d *Deployer) Deploy(ctx context.Context, key, appsFile string) error {
+	return d.deploy(ctx, key, appsFile, "")
+}
+
+// deploy puts up the `main`, or nothing if only is given and is another commit.
+func (d *Deployer) deploy(ctx context.Context, key, appsFile, only string) error {
 	a, err := d.openListed(key, appsFile)
 	if err != nil {
 		return err
 	}
 	defer a.close()
+	if only != "" {
+		// Asked under the lock, for whoever turned it off in the meantime.
+		if a.state.Follow == nil || !a.state.Follow.On || a.listed.Manual {
+			return ErrNotFollowed
+		}
+	}
 	if err := a.undoInterrupted(ctx); err != nil {
 		return err
 	}
@@ -158,6 +172,33 @@ func (d *Deployer) Deploy(ctx context.Context, key, appsFile string) error {
 	if err != nil {
 		return err
 	}
+	if only != "" {
+		if commit != only {
+			return ErrMoved
+		}
+		if f := a.state.Failure; f != nil && f.Commit == commit && f.Interrupted > 1 {
+			return a.giveUp(commit, final(errors.New("a troca para ela foi interrompida duas vezes, e pode ser ela que derruba a maquina")))
+		}
+	}
+	return a.giveUp(commit, a.deployCommit(ctx, commit, only != ""))
+}
+
+// giveUp writes a failure of the commit itself down, for those that happen
+// before the swap. The swap writes its own.
+func (a *app) giveUp(commit string, err error) error {
+	var f *Final
+	// Without a state yet, writing one would say that the app is ours, and the
+	// next deploy would take over one that somebody runs by hand.
+	if !errors.As(err, &f) || a.swapped || !a.known {
+		return err
+	}
+	a.state.Failure = &Failure{Commit: commit, Reason: err.Error(), At: time.Now().UTC(), Final: true, List: a.list}
+	return errors.Join(err, a.save())
+}
+
+// deployCommit does the rest once the commit is here. With pinned, the `main`
+// has to be still that commit when the swap starts.
+func (a *app) deployCommit(ctx context.Context, commit string, pinned bool) error {
 	r, err := a.check(ctx, commit)
 	if err != nil {
 		return err
@@ -172,6 +213,16 @@ func (d *Deployer) Deploy(ctx context.Context, key, appsFile string) error {
 	a.warn(r)
 	if err := a.build(ctx, r); err != nil {
 		return err
+	}
+	if pinned {
+		now, err := a.fetch(ctx, a.listed.Repo)
+		if err == nil && now != commit {
+			err = ErrMoved
+		}
+		if err != nil {
+			a.dropImages(context.WithoutCancel(ctx), r.Images)
+			return err
+		}
 	}
 	current := a.state.current()
 	same := current != nil && current.Fingerprint == r.Fingerprint
@@ -294,12 +345,15 @@ func (a *app) check(ctx context.Context, commit string) (*release, error) {
 	root := filepath.Join(a.dir, next)
 	dir := filepath.Join(root, filepath.FromSlash(a.listed.Path))
 	m, problems, _ := manifest.Load(ctx, dir, a.entry())
+	if ctx.Err() != nil {
+		return nil, ctx.Err() // and whatever it says is because of that
+	}
 	if len(problems) > 0 {
-		return nil, refusal("a versao "+short(commit)+" nao passou na conferencia", problems)
+		return nil, final(refusal("a versao "+short(commit)+" nao passou na conferencia", problems))
 	}
 	file, err := manifest.ComposeFile(dir)
 	if err != nil {
-		return nil, err
+		return nil, final(err)
 	}
 	rel, err := filepath.Rel(root, file)
 	if err != nil {
@@ -329,10 +383,10 @@ func (a *app) check(ctx context.Context, commit string) (*release, error) {
 func (a *app) build(ctx context.Context, r *release) error {
 	config, err := a.inspect(ctx, r)
 	if err != nil {
-		return err
+		return final(err)
 	}
 	if r.Mounts, err = config.mounts(r.root); err != nil {
-		return err
+		return final(err)
 	}
 	err = a.images(ctx, r, config)
 	if err == nil {
@@ -431,7 +485,7 @@ func (a *app) images(ctx context.Context, r *release, m *model) error {
 			continue
 		}
 		if !imageComponent.MatchString(name) {
-			return fmt.Errorf("services.%s: um service com build precisa de um nome em minusculas, sem sinais repetidos", name)
+			return final(fmt.Errorf("services.%s: um service com build precisa de um nome em minusculas, sem sinais repetidos", name))
 		}
 		building[name] = a.imageName(name) + ":build"
 		if s.Image != "" {
@@ -446,7 +500,7 @@ func (a *app) images(ctx context.Context, r *release, m *model) error {
 	if len(building) > 0 {
 		a.say("construindo %s", short(r.Commit))
 		if _, err := a.compose(ctx, r, r.root, override, "--progress", "plain", "build"); err != nil {
-			return fmt.Errorf("a versao %s nao foi construida, e nada mudou no que esta no ar:\n%w", short(r.Commit), err)
+			return final(fmt.Errorf("a versao %s nao foi construida, e nada mudou no que esta no ar:\n%w", short(r.Commit), err))
 		}
 	}
 	for name, image := range building {
@@ -625,13 +679,26 @@ func (a *app) swap(ctx context.Context, r, back *release) error {
 	}
 
 	// Going back has to happen even when what failed was a Ctrl+C.
-	a.state.Failure = &Failure{Commit: r.Commit, Reason: failed.Error(), At: time.Now().UTC()}
-	outcome, err := a.restore(context.WithoutCancel(ctx), back)
-	if err != nil {
-		return fmt.Errorf("a versao %s falhou: %w\n%w", short(r.Commit), failed, err)
+	stopped := ctx.Err() != nil
+	a.state.Failure = &Failure{Commit: r.Commit, Reason: failed.Error(), At: time.Now().UTC(), Final: !stopped, List: a.list}
+	var outcome string
+	var err error
+	if stopped {
+		err = a.clear(context.WithoutCancel(ctx))
 	}
-	outcome += a.verifyBack(ctx, answers)
-	return fmt.Errorf("a versao %s falhou: %w\n%s", short(r.Commit), failed, outcome)
+	if err == nil {
+		outcome, err = a.restore(context.WithoutCancel(ctx), back)
+	}
+	if err != nil {
+		err = fmt.Errorf("a versao %s falhou: %w\n%w", short(r.Commit), failed, err)
+	} else {
+		outcome += a.verifyBack(ctx, answers)
+		err = fmt.Errorf("a versao %s falhou: %w\n%s", short(r.Commit), failed, outcome)
+	}
+	if stopped {
+		return err
+	}
+	return final(err)
 }
 
 // undoInterrupted cleans up after a command that was killed, and finishes going
@@ -661,8 +728,17 @@ func (a *app) undoInterrupted(ctx context.Context) error {
 			return err
 		}
 	}
-	if !a.state.Swap.ByHand && (a.state.Failure == nil || a.state.Failure.Commit != a.state.Swap.Commit) {
-		a.state.Failure = &Failure{Commit: a.state.Swap.Commit, Reason: "a troca foi interrompida", At: time.Now().UTC()}
+	if swap := a.state.Swap; !swap.ByHand {
+		if a.state.Failure == nil || a.state.Failure.Commit != swap.Commit {
+			a.state.Failure = &Failure{Commit: swap.Commit, Reason: "a troca foi interrompida", At: time.Now().UTC()}
+		}
+		if a.state.Failure.At.Before(swap.StartedAt) || a.state.Failure.Interrupted == 0 {
+			a.state.Failure.Interrupted++
+			a.state.Failure.At = time.Now().UTC()
+		}
+	}
+	if err := a.clear(ctx); err != nil {
+		return err
 	}
 	if a.state.Swap.ByHand {
 		if err := a.trade(ctx, back); a.state.Swap != nil {
@@ -709,6 +785,22 @@ func (a *app) restore(ctx context.Context, back *release) (string, error) {
 		}
 	}
 	return outcome, a.finish(ctx, []Version{{Images: swap.Images}})
+}
+
+// clear removes every container of the app, after something was cut short.
+// Compose replaces one by making the new one beside it first, and when it finds
+// both it may leave the old one stopped and say that all is well.
+//
+// Docker may still be doing the last thing it was asked for, so a container can
+// be gone when its turn comes. Then it is worth looking again.
+func (a *app) clear(ctx context.Context) error {
+	for try := 1; ; try++ {
+		err := a.remove(ctx, func(string) bool { return true })
+		if err == nil || try == 5 || ctx.Err() != nil {
+			return err
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
 }
 
 // dropStale removes the containers of the version we go back to whose files

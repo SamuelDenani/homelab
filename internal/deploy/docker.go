@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"homelab/internal/manifest"
@@ -40,6 +41,10 @@ func (a *app) docker(ctx context.Context, env []string, args ...string) (string,
 func (a *app) stream(ctx context.Context, env []string, stdin io.Reader, stdout io.Writer, args ...string) error {
 	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.WaitDelay = killDelay
+	// Compose is a process of its own under docker. Killing only docker would
+	// leave it working on the containers while we go back.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.Dir = a.dir // has no compose file for Compose to find by itself
 	cmd.Env = append(manifest.DockerEnv(), env...)
 	var stderr bytes.Buffer

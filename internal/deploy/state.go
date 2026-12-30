@@ -27,6 +27,7 @@ type State struct {
 	// Unanswered are the addresses that were out after the last swap that
 	// checked them, and did not make it fail.
 	Unanswered []Unanswered `json:"unanswered,omitempty"`
+	Follow     *Follow      `json:"follow,omitempty"`
 }
 
 // Version is all it takes to put a version back up.
@@ -74,10 +75,17 @@ type Restore struct {
 	Replaced string `json:"replaced,omitempty"`
 }
 
+// Failure is why the last commit that was tried is not up.
 type Failure struct {
 	Commit string    `json:"commit"`
 	Reason string    `json:"reason"`
 	At     time.Time `json:"at"`
+	// Final is set when only another commit, another list of apps or somebody
+	// asking for it is worth a new try. List is the list of back then.
+	Final bool   `json:"final,omitempty"`
+	List  string `json:"list,omitempty"`
+	// Interrupted counts the swaps to this commit that the machine stopped.
+	Interrupted int `json:"interrupted,omitempty"`
 }
 
 // current is the version that is up, or nil.
@@ -193,7 +201,7 @@ func (a *app) freeHosts(hosts Hosts) error {
 		}
 	}
 	if len(repeated) > 0 {
-		return refusal("o endereco ja tem dono", repeated)
+		return final(refusal("o endereco ja tem dono", repeated))
 	}
 	return nil
 }
@@ -212,6 +220,7 @@ func (a *app) begin(v Version, snapshot string) error {
 		return err
 	}
 	a.state.Swap = &Swap{Commit: v.Commit, Images: v.Images, Hosts: v.Hosts, StartedAt: time.Now().UTC(), Snapshot: snapshot}
+	a.swapped = true
 	return a.save()
 }
 

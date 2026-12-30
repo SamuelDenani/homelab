@@ -23,9 +23,12 @@ func usage() string {
   homelab deploy <app> [--apps <arquivo>] sobe a main do repo do app, e volta sozinho se ela falhar
   homelab rollback <app> [--apps <arquivo>]  volta para a versao anterior e deixa o app parado nela
   homelab resume <app>                    libera o deploy de um app parado
+  homelab follow [--apps <arquivo>]       lista os apps, e quais sobem a main sozinhos
+  homelab follow <app> [--off]            liga, ou desliga, subir a main sozinha quando o CI fica verde
+  homelab follow --once [--list <dono/nome> --list-path <arquivo>]  faz uma rodada so e sai
   homelab snapshots <app>                 lista as copias dos dados de um app
   homelab restore <app> <copia> [--yes] [--apps <arquivo>]  volta os dados de uma copia, sem mudar a versao
-  homelab daemon                          roda o control plane (systemd)
+  homelab daemon [--list <dono/nome> --list-path <arquivo>]  roda o control plane (systemd), e com --list segue os apps ligados
   homelab validate                        valida a config sem aplicar nada
   homelab apply                           forca um ciclo completo
   homelab status                          estado de cada servico
@@ -75,15 +78,15 @@ func dispatch(args []string) error {
 		fmt.Print(usage())
 		return nil
 	}
-	// daemon/validate/apply/status take no arguments of their own. Without
+	// validate/apply/status take no arguments of their own. Without
 	// this guard, `homelab apply --dev` would silently discard --dev here
 	// (it is not "--dev" at args[0] anymore, so the leading-strip above
-	// never sees it, and none of these four cases forward rest[1:] anywhere)
+	// never sees it, and none of these three cases forward rest[1:] anywhere)
 	// and run without the dev overlay — a flag that changes behavior must
 	// never be swallowed quietly, the same principle behind rejecting an
 	// unknown `logs` flag.
 	switch rest[0] {
-	case "daemon", "validate", "apply", "status":
+	case "validate", "apply", "status":
 		if len(rest) > 1 {
 			return fmt.Errorf("`homelab %s` nao aceita argumentos, recebeu %q. A flag global --dev vem antes do subcomando: `homelab --dev %s`", rest[0], rest[1], rest[0])
 		}
@@ -102,7 +105,16 @@ func dispatch(args []string) error {
 	case "restore":
 		return runRestore(rest[1:])
 	case "daemon":
-		return runDaemon(dev)
+		from, extra, err := parseListSource(rest[1:])
+		if err != nil {
+			return err
+		}
+		if len(extra) > 0 {
+			return fmt.Errorf("`homelab daemon` so aceita --list e --list-path, recebeu %q. A flag global --dev vem antes do subcomando: `homelab --dev daemon`", extra[0])
+		}
+		return runDaemon(dev, from)
+	case "follow":
+		return runFollow(rest[1:])
 	case "validate":
 		return runValidate(dev)
 	case "apply":

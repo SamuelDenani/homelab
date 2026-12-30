@@ -51,12 +51,12 @@ func (a *app) fill(ctx context.Context, up, back *release) error {
 
 	if up != nil {
 		if missing = append(a.missingSecrets(up), missing...); len(missing) > 0 {
-			return errors.New(strings.Join(missing, "\n"))
+			return final(errors.New(strings.Join(missing, "\n")))
 		}
 	}
 	if back != nil {
 		if missing := a.missingSecrets(back); len(missing) > 0 {
-			return fmt.Errorf("nao daria para voltar para a versao %s, que e a atual: %s\nmantenha o nome antigo no Bitwarden ate a versao nova subir", short(back.Commit), strings.Join(missing, "\n"))
+			return final(fmt.Errorf("nao daria para voltar para a versao %s, que e a atual: %s\nmantenha o nome antigo no Bitwarden ate a versao nova subir", short(back.Commit), strings.Join(missing, "\n")))
 		}
 	}
 	return nil
@@ -77,7 +77,7 @@ func (a *app) fetchSecrets(ctx context.Context, releases []*release) error {
 	}
 	project := a.listed.SecretsProject
 	if project == nil {
-		return errors.New("o app lista segredo, mas a lista de apps nao tem o secrets_project dele")
+		return final(errors.New("o app lista segredo, mas a lista de apps nao tem o secrets_project dele"))
 	}
 	found, err := a.Secrets.Fetch(ctx, a.key, *project, names, func(s string) { a.remember(map[string]string{"": s}) })
 	if err != nil {
@@ -109,7 +109,7 @@ func (a *app) fetchConfig(ctx context.Context, r *release) (missing []string, er
 		case len(required) > 0:
 			missing = append(missing, none+". Para criar:", fmt.Sprintf("  gh api --method PUT repos/%s/environments/%s", repo, hostconfig.Environment))
 		case current != nil && len(current.Config) > 0:
-			return nil, fmt.Errorf("%s. A versao que esta no ar subiu com configuracao de la, entao nada mudou", none)
+			return nil, final(fmt.Errorf("%s. A versao que esta no ar subiu com configuracao de la, entao nada mudou", none))
 		default:
 			a.say("aviso: %s", none)
 		}

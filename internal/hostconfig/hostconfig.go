@@ -28,9 +28,6 @@ const (
 // because GitHub answers both the same way.
 var ErrNoEnvironment = errors.New("o environment nao existe")
 
-// login is all that gh looks at to find who is signed in.
-var login = []string{"HOME", "PATH", "XDG_CONFIG_HOME", "GH_CONFIG_DIR", "GH_TOKEN", "GITHUB_TOKEN", "DBUS_SESSION_BUS_ADDRESS"}
-
 type GitHub struct {
 	Path    string   // where to look for gh
 	Env     []string // all that gh gets to see
@@ -38,13 +35,7 @@ type GitHub struct {
 }
 
 func FromEnvironment() GitHub {
-	env := []string{"GH_PROMPT_DISABLED=1"}
-	for _, name := range login {
-		if value, ok := os.LookupEnv(name); ok {
-			env = append(env, name+"="+value)
-		}
-	}
-	return GitHub{Path: os.Getenv("PATH"), Env: env, Timeout: 20 * time.Second}
+	return GitHub{Path: os.Getenv("PATH"), Env: tool.GitHubEnv(), Timeout: 20 * time.Second}
 }
 
 // Fetch returns the value of each variable that the repo has. Case makes no

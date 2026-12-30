@@ -446,6 +446,33 @@ func TestInterruptedSwap(t *testing.T) {
 	w.equal("commit", w.state().current().Commit, v2)
 }
 
+// Compose was cut short between making the new container and removing the old
+// one. Given both, it leaves the old one stopped.
+func TestInterruptedWithTwoContainers(t *testing.T) {
+	w := newWorld(t)
+	w.first()
+	v2 := w.commit(map[string]string{"version": "v2"})
+	a, err := w.d.open(w.key)
+	w.must(err)
+	_, err = a.fetch(context.Background(), "someone/"+w.key)
+	w.must(err)
+	w.must(a.begin(Version{Commit: v2}, ""))
+	a.close()
+	old := w.id("app")
+	create := []string{"create", "--name", old + "_" + w.key + "-app-1"}
+	for _, label := range []string{projectLabel, serviceLabel, oneOffLabel, "com.docker.compose.container-number"} {
+		create = append(create, "--label", label+"="+docker("inspect", "--format", `{{index .Config.Labels "`+label+`"}}`, old))
+	}
+	docker(append(create, "--label", configHashLabel+"=another", w.state().current().Images["app"], "serve")...)
+	docker("stop", old)
+
+	w.fails(w.rollback(), "nao ha versao anterior")
+	w.equal("version", w.cat("app", "/version"), "v1")
+	if s := w.state(); s.Swap != nil {
+		t.Errorf("state = %+v", s)
+	}
+}
+
 func TestInterruptedFirstSwap(t *testing.T) {
 	w := newWorld(t)
 	commit := w.commit(map[string]string{"compose.yaml": w.compose(""), "conf/text": "one"})

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -57,4 +58,18 @@ func find(path, name string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("o %s nao esta instalado", name)
+}
+
+// GitHubLogin is all that gh looks at to find who is signed in.
+var GitHubLogin = []string{"HOME", "PATH", "XDG_CONFIG_HOME", "GH_CONFIG_DIR", "GH_TOKEN", "GITHUB_TOKEN", "DBUS_SESSION_BUS_ADDRESS"}
+
+// GitHubEnv is all that gh gets to see.
+func GitHubEnv() []string {
+	env := []string{"GH_PROMPT_DISABLED=1"}
+	for _, name := range GitHubLogin {
+		if value, ok := os.LookupEnv(name); ok {
+			env = append(env, name+"="+value)
+		}
+	}
+	return env
 }
