@@ -112,6 +112,9 @@ func (r *report) validate(p *project) (*Manifest, map[string]string) {
 		if u, err := url.Parse(check); err != nil || u.Scheme != "https" || u.Hostname() == "" {
 			r.add(fmt.Sprintf("checks[%d]", i), "precisa ser um endereco https://")
 			continue
+		} else if u.User != nil {
+			r.add(fmt.Sprintf("checks[%d]", i), "nao pode ter usuario nem senha, porque o endereco aparece na saida")
+			continue
 		}
 		m.Checks = append(m.Checks, check)
 	}
