@@ -31,3 +31,14 @@ func TestComposeProjectIsHomelab(t *testing.T) {
 		t.Errorf("ComposeProject = %q, quer \"homelab\"", ComposeProject)
 	}
 }
+
+func TestVarDir(t *testing.T) {
+	t.Setenv("HOMELAB_ROOT", "")
+	if VarDir() != "/var/lib/homelab" || AppsFile() != "/var/lib/homelab/apps.yml" {
+		t.Errorf("default: %q, %q", VarDir(), AppsFile())
+	}
+	t.Setenv("HOMELAB_ROOT", "/srv/homelab/")
+	if VarDir() != "/srv/homelab" || AppsFile() != "/srv/homelab/apps.yml" {
+		t.Errorf("moved: %q, %q", VarDir(), AppsFile())
+	}
+}

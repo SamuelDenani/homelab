@@ -2,6 +2,11 @@
 // touches. Nothing else in the codebase may hardcode these strings.
 package paths
 
+import (
+	"os"
+	"path/filepath"
+)
+
 const (
 	EtcDir = "/etc/homelab"
 	RunDir = "/run/homelab"
@@ -29,9 +34,16 @@ const (
 	ApplyLock = RunDir + "/apply.lock"
 
 	ComposeProject = "homelab"
-
-	// VarDir holds what is kept about the apps: their code, the state of each
-	// deploy and the list of which ones run here.
-	VarDir   = "/var/lib/homelab"
-	AppsFile = VarDir + "/apps.yml"
 )
+
+// VarDir holds what is kept about the apps: their code, the state of each
+// deploy and the list of which ones run here. HOMELAB_ROOT moves it, for a
+// machine where nobody has created the default one, which takes root.
+func VarDir() string {
+	if root := os.Getenv("HOMELAB_ROOT"); root != "" {
+		return filepath.Clean(root)
+	}
+	return "/var/lib/homelab"
+}
+
+func AppsFile() string { return filepath.Join(VarDir(), "apps.yml") }

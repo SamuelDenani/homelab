@@ -520,3 +520,14 @@ func TestRepeatedHosts(t *testing.T) {
 		`c.front.host: "two" repetido, ja esta em b.web.host`,
 	})
 }
+
+func TestMovedHomelabFolderIsProtected(t *testing.T) {
+	t.Setenv("HOMELAB_ROOT", "/srv/homelab")
+	for path, want := range map[string]bool{
+		"/srv/homelab": true, "/srv/homelab/state": true, "/srv": true, "/var/lib/homelab": true, "/srv/media": false,
+	} {
+		if Protected(path) != want {
+			t.Errorf("Protected(%q) = %v", path, !want)
+		}
+	}
+}
