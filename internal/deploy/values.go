@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"homelab/internal/apps"
+	"homelab/internal/hostconfig"
 )
 
 // SecretSource reads secrets. A variable it does not have, or has empty, is
@@ -18,19 +19,15 @@ type SecretSource interface {
 	Fetch(ctx context.Context, key string, project apps.SecretsProject, variables []string, hide func(string)) (map[string]string, error)
 }
 
-// ConfigSource reads settings, on the same terms.
+// ConfigSource reads settings. A variable it does not have is left out.
 type ConfigSource interface {
 	Fetch(ctx context.Context, repo string, variables []string) (map[string]string, error)
 }
 
-// NoConfig has none, so an app that needs any does not go up.
-type NoConfig struct{}
-
-func (NoConfig) Fetch(context.Context, string, []string) (map[string]string, error) { return nil, nil }
-
 // fill sets the environment of the version going up and of the one to go back
 // to. Either may be nil. They go together so that the secret manager, which
-// limits how often it is asked, is asked once for both.
+// limits how often it is asked, is asked once for both. A version that was up
+// before keeps the settings it had.
 func (a *app) fill(ctx context.Context, up, back *release) error {
 	var releases []*release
 	for _, r := range []*release{up, back} {
@@ -38,25 +35,28 @@ func (a *app) fill(ctx context.Context, up, back *release) error {
 			releases = append(releases, r)
 		}
 	}
+	var missing []string
+	if up != nil && !up.stored {
+		var err error
+		if missing, err = a.fetchConfig(ctx, up); err != nil {
+			return err
+		}
+	}
 	if err := a.fetchSecrets(ctx, releases); err != nil {
 		return err
 	}
 	for _, r := range releases {
-		config, err := a.fetchConfig(ctx, r)
-		if err != nil {
-			return err
-		}
-		r.setEnv(a.Hostname, a.secret, config)
+		r.setEnv(a.Hostname, a.secret)
 	}
 
 	if up != nil {
-		if missing := a.missing(up); len(missing) > 0 {
+		if missing = append(a.missingSecrets(up), missing...); len(missing) > 0 {
 			return errors.New(strings.Join(missing, "\n"))
 		}
 	}
 	if back != nil {
-		if missing := a.missing(back); len(missing) > 0 {
-			return fmt.Errorf("nao daria para voltar para a versao %s, que e a atual: %s\nmantenha o nome antigo onde estava ate a versao nova subir", short(back.Commit), strings.Join(missing, "\n"))
+		if missing := a.missingSecrets(back); len(missing) > 0 {
+			return fmt.Errorf("nao daria para voltar para a versao %s, que e a atual: %s\nmantenha o nome antigo no Bitwarden ate a versao nova subir", short(back.Commit), strings.Join(missing, "\n"))
 		}
 	}
 	return nil
@@ -93,19 +93,59 @@ func (a *app) fetchSecrets(ctx context.Context, releases []*release) error {
 	return nil
 }
 
-func (a *app) fetchConfig(ctx context.Context, r *release) (map[string]string, error) {
-	names := slices.Concat(r.manifest.Config, r.manifest.OptionalConfig)
-	if len(names) == 0 {
+// fetchConfig sets the settings of a new version, and says, line by line, how
+// to give it the ones it cannot go without.
+func (a *app) fetchConfig(ctx context.Context, r *release) (missing []string, err error) {
+	required, optional := r.manifest.Config, r.manifest.OptionalConfig
+	if len(required)+len(optional) == 0 {
 		return nil, nil
 	}
-	found, err := a.Config.Fetch(ctx, a.listed.Repo, names)
-	a.remember(found)
-	return found, err
+	repo := a.listed.Repo
+	found, err := a.Config.Fetch(ctx, repo, slices.Concat(required, optional))
+	if errors.Is(err, hostconfig.ErrNoEnvironment) {
+		none := fmt.Sprintf("o environment %s nao existe em %s, ou o login do gh nao o ve", hostconfig.Environment, repo)
+		current := a.state.current()
+		switch {
+		case len(required) > 0:
+			missing = append(missing, none+". Para criar:", fmt.Sprintf("  gh api --method PUT repos/%s/environments/%s", repo, hostconfig.Environment))
+		case current != nil && len(current.Config) > 0:
+			return nil, fmt.Errorf("%s. A versao que esta no ar subiu com configuracao de la, entao nada mudou", none)
+		default:
+			a.say("aviso: %s", none)
+		}
+	} else if err != nil {
+		return nil, err
+	}
+
+	r.Config = map[string]string{}
+	var commands []string
+	for _, name := range required {
+		value, ok := found[name]
+		switch {
+		case !ok:
+			commands = append(commands, fmt.Sprintf("  gh variable set %s --env %s --repo %s --body <valor>", name, hostconfig.Environment, repo))
+		case value == hostconfig.Off:
+			r.Config[name] = ""
+		default:
+			r.Config[name] = value
+		}
+	}
+	for _, name := range optional {
+		if value, ok := found[name]; ok && value == hostconfig.Off {
+			r.off = append(r.off, name)
+		} else if ok {
+			r.Config[name] = value
+		}
+	}
+	if len(commands) > 0 {
+		missing = append(append(missing, "falta configuracao no GitHub:"), commands...)
+	}
+	return missing, nil
 }
 
 // setEnv writes what the version's compose file sees, and nothing else: each
 // name comes only from the source its list says.
-func (r *release) setEnv(hostname string, secrets, config map[string]string) {
+func (r *release) setEnv(hostname string, secrets map[string]string) {
 	host := sha256.Sum256([]byte(hostname))
 	r.env = []string{
 		"HOMELAB_HOST_ID=" + hex.EncodeToString(host[:])[:12],
@@ -121,7 +161,7 @@ func (r *release) setEnv(hostname string, secrets, config map[string]string) {
 		}
 	}
 	add(secrets, r.manifest.Secrets, r.manifest.OptionalSecrets)
-	add(config, r.manifest.Config, r.manifest.OptionalConfig)
+	add(r.Config, r.manifest.Config, r.manifest.OptionalConfig)
 }
 
 // has reports whether the variable got a value.
@@ -129,25 +169,17 @@ func (r *release) has(name string) bool {
 	return slices.ContainsFunc(r.env, func(kv string) bool { return strings.HasPrefix(kv, name+"=") })
 }
 
-// missing says, one line for each source, what the version cannot go without.
-func (a *app) missing(r *release) []string {
-	without := func(names []string) (out []string) {
-		for _, name := range names {
-			if !r.has(name) {
-				out = append(out, name)
-			}
+// missingSecrets says which ones the version cannot go without, by the name
+// they have in Bitwarden.
+func (a *app) missingSecrets(r *release) []string {
+	var names []string
+	for _, name := range r.manifest.Secrets {
+		if !r.has(name) {
+			names = append(names, a.listed.SecretsProject.SecretName(a.key, name))
 		}
-		return out
 	}
-	var lines []string
-	if names := without(r.manifest.Secrets); len(names) > 0 {
-		for i, name := range names {
-			names[i] = a.listed.SecretsProject.SecretName(a.key, name)
-		}
-		lines = append(lines, fmt.Sprintf("faltam segredos, ou estao vazios, no projeto %s do Bitwarden: %s", a.listed.SecretsProject.Name, strings.Join(names, ", ")))
+	if len(names) == 0 {
+		return nil
 	}
-	if names := without(r.manifest.Config); len(names) > 0 {
-		lines = append(lines, "o app precisa de valores que o deploy ainda nao busca: "+strings.Join(names, ", "))
-	}
-	return lines
+	return []string{fmt.Sprintf("faltam segredos, ou estao vazios, no projeto %s do Bitwarden: %s", a.listed.SecretsProject.Name, strings.Join(names, ", "))}
 }

@@ -4,19 +4,18 @@
 package secrets
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
 	"homelab/internal/apps"
+	"homelab/internal/tool"
 )
 
 // tokenFile is the name systemd gives the access token in the folder of the
@@ -100,41 +99,11 @@ func (b Bitwarden) token() (string, error) {
 // list runs bws. The token goes in the environment, because the arguments of a
 // process are there for any user of the machine to read.
 func (b Bitwarden) list(ctx context.Context, project apps.SecretsProject, token string) ([]byte, error) {
-	bws, err := b.find()
-	if err != nil {
-		return nil, err
+	env := []string{"PATH=" + b.Path, "HOME=" + b.Home, "BWS_ACCESS_TOKEN=" + token}
+	out, err := tool.Run(ctx, b.Path, b.Timeout, env, "bws", "secret", "list", project.ID, "--output", "json", "--color", "no")
+	var failed *tool.Failed
+	if errors.As(err, &failed) {
+		return nil, fmt.Errorf("o bws nao leu o projeto %s: %s", project.Name, strings.ReplaceAll(failed.Reason, token, "***"))
 	}
-	limited, cancel := context.WithTimeout(ctx, b.Timeout)
-	defer cancel()
-	cmd := exec.CommandContext(limited, bws, "secret", "list", project.ID, "--output", "json", "--color", "no")
-	cmd.Env = []string{"PATH=" + b.Path, "HOME=" + b.Home, "BWS_ACCESS_TOKEN=" + token}
-	cmd.WaitDelay = time.Second
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err != nil {
-		switch {
-		case ctx.Err() != nil:
-			return nil, ctx.Err()
-		case limited.Err() != nil:
-			return nil, fmt.Errorf("o bws nao respondeu em %s", b.Timeout)
-		}
-		reason := strings.Join(strings.Fields(strings.ReplaceAll(stderr.String(), token, "***")), " ")
-		if reason == "" {
-			reason = err.Error()
-		}
-		return nil, fmt.Errorf("o bws nao leu o projeto %s: %s", project.Name, reason)
-	}
-	return stdout.Bytes(), nil
-}
-
-func (b Bitwarden) find() (string, error) {
-	for _, dir := range filepath.SplitList(b.Path) {
-		if !filepath.IsAbs(dir) {
-			continue
-		}
-		if file, err := exec.LookPath(filepath.Join(dir, "bws")); err == nil {
-			return file, nil
-		}
-	}
-	return "", errors.New("o bws nao esta instalado")
+	return out, err
 }

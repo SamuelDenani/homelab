@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"fmt"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,8 +17,9 @@ import (
 	"testing"
 	"time"
 
-	"homelab/internal/bwstest"
+	"homelab/internal/hostconfig"
 	"homelab/internal/secrets"
+	"homelab/internal/tooltest"
 )
 
 // The tests here use Docker and git for real. The only image is made of a
@@ -27,7 +30,7 @@ var binary []byte
 const dockerfile = "FROM scratch\nCOPY --chmod=755 app /app\nCOPY version /version\nENTRYPOINT [\"/app\"]\n"
 
 func TestMain(m *testing.M) {
-	bwstest.Main()
+	tooltest.Main()
 	code := func() int {
 		if exec.Command("docker", "info").Run() == nil {
 			dir, err := os.MkdirTemp("", "app")
@@ -52,6 +55,7 @@ func TestMain(m *testing.M) {
 type world struct {
 	*testing.T
 	d        *Deployer
+	gh       *tooltest.Fake // with the settings of the app
 	key      string
 	origin   string // the app's repo, as if it were on the internet
 	appsFile string
@@ -79,8 +83,8 @@ func newWorld(t *testing.T) *world {
 func addApp(t *testing.T, root, key string) *world {
 	t.Helper()
 	out := &bytes.Buffer{}
-	w := &world{T: t, key: key, origin: filepath.Join(root, "origin/someone", key+".git"), appsFile: filepath.Join(root, key+".yml"), out: out}
-	w.d = &Deployer{Root: filepath.Join(root, "var"), GitBase: filepath.Join(root, "origin"), Hostname: "test", Secrets: secrets.Bitwarden{}, Config: NoConfig{}, Out: out, Settle: time.Second}
+	w := &world{T: t, key: key, origin: filepath.Join(root, "origin/someone", key+".git"), appsFile: filepath.Join(root, key+".yml"), out: out, gh: tooltest.New(t, "gh")}
+	w.d = &Deployer{Root: filepath.Join(root, "var"), GitBase: filepath.Join(root, "origin"), Hostname: "test", Secrets: secrets.Bitwarden{}, Config: hostconfig.GitHub{Path: w.gh.Dir, Timeout: 20 * time.Second}, Out: out, Settle: time.Second}
 	w.list("")
 	w.must(os.MkdirAll(w.origin, 0o755))
 	w.git("init", "--quiet", "--initial-branch=main")
@@ -514,20 +518,13 @@ func TestOldVersionsLeaveTheirTags(t *testing.T) {
 	}
 }
 
-// Settings that the test knows, in place of the real source.
-type fakeConfig map[string]string
-
-func (f fakeConfig) Fetch(context.Context, string, []string) (map[string]string, error) {
-	return f, nil
-}
-
 const token = "0.m4rk3d-access-token.x:y=="
 
 // bitwarden gives the app a project that it shares with others.
-func (w *world) bitwarden() *bwstest.Fake {
+func (w *world) bitwarden() *tooltest.Fake {
 	w.Helper()
 	w.list(", secrets_project: shared")
-	fake := bwstest.New(w.T)
+	fake := tooltest.New(w.T, "bws")
 	credentials := w.TempDir()
 	w.must(os.WriteFile(filepath.Join(credentials, "bws-access-token"), []byte(token), 0o600))
 	w.d.Secrets = secrets.Bitwarden{Credentials: credentials, Path: fake.Dir, Timeout: 20 * time.Second}
@@ -535,8 +532,8 @@ func (w *world) bitwarden() *bwstest.Fake {
 }
 
 // secret is one of the app's, as the shared project has it.
-func (w *world) secret(name, value string) bwstest.Secret {
-	return bwstest.Secret{Key: strings.ToUpper(strings.ReplaceAll(w.key, "-", "_")) + "__" + name, Value: value}
+func (w *world) secret(name, value string) tooltest.Secret {
+	return tooltest.Secret{Key: strings.ToUpper(strings.ReplaceAll(w.key, "-", "_")) + "__" + name, Value: value}
 }
 
 func (w *world) env(service, name string) string {
@@ -553,11 +550,18 @@ func (w *world) with(lists string, variables ...string) string {
 func TestMissingValuesAreRefusedBeforeTheBuild(t *testing.T) {
 	w := newWorld(t)
 	fake := w.bitwarden()
-	fake.Has(w.secret("PRESENT", "marked"), w.secret("EMPTY", ""), bwstest.Secret{Key: "ABSENT", Value: "marked"})
-	w.commit(map[string]string{"compose.yaml": w.with("secrets: [PRESENT, EMPTY, ABSENT], config: [MODE]", "PRESENT", "EMPTY", "ABSENT", "MODE"), "conf/text": "one"})
-	w.fails(w.deploy(),
+	fake.HasSecrets(w.secret("PRESENT", "marked"), w.secret("EMPTY", ""), tooltest.Secret{Key: "ABSENT", Value: "marked"})
+	w.commit(map[string]string{"compose.yaml": w.with("secrets: [PRESENT, EMPTY, ABSENT], config: [MODE, SIZE, GIVEN]", "PRESENT", "EMPTY", "ABSENT", "MODE", "SIZE", "GIVEN"), "conf/text": "one"})
+	w.gh.HasVariables(map[string]string{"GIVEN": "a"})
+	err := w.deploy()
+	w.fails(err,
 		"no projeto shared do Bitwarden: "+w.secret("EMPTY", "").Key+", "+w.secret("ABSENT", "").Key,
-		"o app precisa de valores que o deploy ainda nao busca: MODE")
+		"falta configuracao no GitHub:\n",
+		"gh variable set MODE --env homelab --repo someone/"+w.key+" --body <valor>\n",
+		"gh variable set SIZE --env homelab --repo someone/"+w.key+" --body <valor>")
+	if strings.Contains(err.Error(), "GIVEN") || strings.Contains(err.Error(), "environments/") {
+		t.Errorf("it asks for what is there: %v", err)
+	}
 	if strings.Contains(w.out.String(), "construindo") {
 		t.Error("it was built")
 	}
@@ -567,7 +571,7 @@ func TestMissingValuesAreRefusedBeforeTheBuild(t *testing.T) {
 func TestOptionalSecrets(t *testing.T) {
 	w := newWorld(t)
 	fake := w.bitwarden()
-	fake.Has(w.secret("A", "a"), w.secret("B", ""))
+	fake.HasSecrets(w.secret("A", "a"), w.secret("B", ""))
 	w.commit(map[string]string{"compose.yaml": w.with("optional_secrets: [A, B, C]", "A", "B", "C"), "conf/text": "one"})
 	w.must(w.deploy())
 	w.equal("A", w.env("app", "A"), "a")
@@ -579,7 +583,7 @@ func TestOptionalSecrets(t *testing.T) {
 
 	// Not knowing is not the same as not having.
 	id := w.id("app")
-	fake.Answers(bwstest.Answer{Stderr: "Error: no network", Exit: 1})
+	fake.Answers(tooltest.Answer{Stderr: "Error: no network", Exit: 1})
 	w.fails(w.deploy(), "o bws nao leu o projeto shared: Error: no network")
 	w.equal("container", w.id("app"), id)
 	if s := w.state(); s.Swap != nil || len(s.Versions) != 1 {
@@ -591,14 +595,14 @@ func TestSecretReachesTheContainerAsItIs(t *testing.T) {
 	w := newWorld(t)
 	fake := w.bitwarden()
 	const odd = "a$HOME ${X} $$ 'one' \"two\" back\\slash \\n\nsecond line\t#end"
-	fake.Has(w.secret("ODD", odd))
+	fake.HasSecrets(w.secret("ODD", odd))
 	w.commit(map[string]string{"compose.yaml": w.with("secrets: [ODD]", "ODD", `"COPY=${ODD}"`), "conf/text": "one"})
 	w.must(w.deploy())
 	w.equal("passed by name", w.env("app", "ODD"), odd)
 	w.equal("written with a variable", w.env("app", "COPY"), odd)
 
 	id, before := w.id("app"), w.state()
-	fake.Has(w.secret("ODD", "new value"))
+	fake.HasSecrets(w.secret("ODD", "new value"))
 	w.must(w.deploy())
 	w.equal("after the change", w.env("app", "ODD"), "new value")
 	if w.id("app") == id {
@@ -616,18 +620,18 @@ func TestSecretReachesTheContainerAsItIs(t *testing.T) {
 func TestSecretThatOnlyTheOldVersionNeeds(t *testing.T) {
 	w := newWorld(t)
 	fake := w.bitwarden()
-	fake.Has(w.secret("OLD", "old"))
+	fake.HasSecrets(w.secret("OLD", "old"))
 	v1 := w.commit(map[string]string{"compose.yaml": w.with("secrets: [OLD]", "OLD"), "conf/text": "one"})
 	w.must(w.deploy())
 
 	v2 := w.commit(map[string]string{"compose.yaml": w.with("secrets: [NEW]", "NEW")})
-	fake.Has(w.secret("NEW", "new"))
+	fake.HasSecrets(w.secret("NEW", "new"))
 	id := w.id("app")
 	w.fails(w.deploy(), short(v1), w.secret("OLD", "").Key, "mantenha o nome antigo")
 	w.equal("container", w.id("app"), id)
 
 	before := len(fake.Calls())
-	fake.Has(w.secret("NEW", "new"), w.secret("OLD", "newer"))
+	fake.HasSecrets(w.secret("NEW", "new"), w.secret("OLD", "newer"))
 	w.must(w.deploy())
 	w.equal("commit", w.state().current().Commit, v2)
 	w.equal("NEW", w.env("app", "NEW"), "new")
@@ -643,7 +647,7 @@ func TestSecretThatOnlyTheOldVersionNeeds(t *testing.T) {
 func TestInterruptedSwapNeedsTheSecretsAgain(t *testing.T) {
 	w := newWorld(t)
 	fake := w.bitwarden()
-	fake.Has(w.secret("A", "a"))
+	fake.HasSecrets(w.secret("A", "a"))
 	w.commit(map[string]string{"compose.yaml": w.with("secrets: [A]", "A"), "conf/text": "one"})
 	w.must(w.deploy())
 	a, err := w.d.open(w.key)
@@ -651,13 +655,13 @@ func TestInterruptedSwapNeedsTheSecretsAgain(t *testing.T) {
 	w.must(a.begin(Version{Commit: a.state.current().Commit}))
 	a.close()
 
-	fake.Answers(bwstest.Answer{Exit: 1})
+	fake.Answers(tooltest.Answer{Exit: 1})
 	w.fails(w.deploy(), "o bws nao leu o projeto shared")
 	if w.state().Swap == nil {
 		t.Error("the swap was forgotten")
 	}
 	before := len(fake.Calls())
-	fake.Has(w.secret("A", "b"))
+	fake.HasSecrets(w.secret("A", "b"))
 	w.must(w.deploy())
 	w.equal("A", w.env("app", "A"), "b")
 	if calls := len(fake.Calls()) - before; calls != 1 {
@@ -686,16 +690,16 @@ func TestSecretWithNoProject(t *testing.T) {
 
 func TestValuesAreNeverShown(t *testing.T) {
 	w := newWorld(t)
-	w.d.Config = fakeConfig{"DEMO_MODE": "m4rk3d-mode"}
+	w.gh.HasVariables(map[string]string{"DEMO_MODE": "plain-mode"})
 	fake := w.bitwarden()
 	mine := w.secret("DEMO_TOKEN", "m4rk3d-\"quoted\"\nm4rk3d-line two")
-	strangers := []bwstest.Secret{
+	strangers := []tooltest.Secret{
 		{Key: "OTHER_APP__DEMO_TOKEN", Value: "m4rk3d-of-another-app", Note: "m4rk3d-note"},
 		{Key: "STRANGER", Value: "m4rk3d-stranger"},
 		{Key: "DEMO_TOKEN", Value: "m4rk3d-with-no-prefix"},
 		w.secret("NOT_LISTED", "m4rk3d-not-listed"),
 	}
-	fake.Has(append(strangers, mine)...)
+	fake.HasSecrets(append(strangers, mine)...)
 	compose := w.with("secrets: [DEMO_TOKEN], config: [DEMO_MODE], optional_secrets: [DEMO_EXTRA]", "DEMO_TOKEN", "DEMO_MODE", "DEMO_EXTRA",
 		// These would show a stranger that reached docker compose.
 		`"SEEN=${OTHER_APP__DEMO_TOKEN:-no}${STRANGER:-no}${NOT_LISTED:-no}${`+w.secret("NOT_LISTED", "").Key+`:-no}${BWS_ACCESS_TOKEN:-no}"`)
@@ -703,31 +707,27 @@ func TestValuesAreNeverShown(t *testing.T) {
 	w.must(w.deploy())
 	w.equal("DEMO_TOKEN", w.env("app", "DEMO_TOKEN"), mine.Value)
 	w.equal("SEEN", w.env("app", "SEEN"), "nonononono")
-	if env := docker("inspect", "--format", "{{json .Config.Env}}", w.id("app")); strings.Count(env, "m4rk3d") != 3 { // two lines and the mode
+	if env := docker("inspect", "--format", "{{json .Config.Env}}", w.id("app")); strings.Count(env, "m4rk3d") != 2 { // its two lines
 		t.Errorf("env of the container = %s", env)
 	}
 	if history := docker("image", "history", "--no-trunc", w.state().Versions[0].Images["app"]); strings.Contains(history, "m4rk3d") {
 		t.Errorf("a value is in the image: %s", history)
 	}
 
-	// Docker repeats a value in the first two errors: an image name, then a
-	// build step. The third version goes up, fails and goes back.
+	w.equal("stored setting", w.state().current().Config["DEMO_MODE"], "plain-mode")
+
+	// Docker repeats a value in the first error, as an image name. The second
+	// version goes up, fails and goes back.
 	texts := map[string]string{}
-	for name, files := range map[string]map[string]string{
-		"error by name": {"compose.yaml": strings.Replace(compose, "    build: .\n", "    image: \"registry.example.test/${DEMO_TOKEN}\"\n", 1)},
-		"error by step": {"compose.yaml": strings.Replace(compose, "    build: .\n", "    build: { context: ., args: { MODE: \"${DEMO_MODE}\" } }\n", 1),
-			"Dockerfile": "FROM scratch\nARG MODE\nCOPY ${MODE} /x\n"},
-	} {
-		w.commit(files)
-		err := w.deploy()
-		w.fails(err, "***")
-		texts[name] = err.Error()
-	}
-	w.commit(map[string]string{"compose.yaml": compose, "Dockerfile": dockerfile, "version": "broken"})
+	w.commit(map[string]string{"compose.yaml": strings.Replace(compose, "    build: .\n", "    image: \"registry.example.test/${DEMO_TOKEN}\"\n", 1)})
 	err := w.deploy()
+	w.fails(err, "***")
+	texts["error by name"] = err.Error()
+	w.commit(map[string]string{"compose.yaml": compose, "version": "broken"})
+	err = w.deploy()
 	w.fails(err, "Voltou para a versao")
 	texts["error of the failed version"] = err.Error()
-	fake.Answers(bwstest.Answer{Stdout: "m4rk3d words", Stderr: token, Exit: 1})
+	fake.Answers(tooltest.Answer{Stdout: "m4rk3d words", Stderr: token, Exit: 1})
 	err = w.deploy()
 	w.fails(err, "o bws nao leu o projeto shared")
 	texts["error of bws"] = err.Error()
@@ -751,22 +751,195 @@ func TestValuesAreNeverShown(t *testing.T) {
 	}
 }
 
-func TestProfileTurnedOff(t *testing.T) {
+func TestProfileTurnedOnAndOff(t *testing.T) {
 	w := newWorld(t)
-	config := fakeConfig{"COMPOSE_PROFILES": "extra"}
-	w.d.Config = config
 	compose := strings.Replace(w.compose("  extra: { build: ., command: [serve], profiles: [extra], volumes: [\"data:/data\"], stop_grace_period: 0s }\n"),
 		"title: Demo", "title: Demo, optional_config: [COMPOSE_PROFILES]", 1)
 	w.commit(map[string]string{"compose.yaml": compose, "conf/text": "one"})
 	w.must(w.deploy())
+	w.equal("container of the profile", w.id("extra"), "")
+	id := w.id("app")
+	w.gh.HasVariables(map[string]string{"COMPOSE_PROFILES": "extra"})
+	w.must(w.deploy())
 	if w.id("extra") == "" {
 		t.Fatal("the profile was not turned on")
 	}
-	delete(config, "COMPOSE_PROFILES")
+	for _, off := range []map[string]string{{"COMPOSE_PROFILES": "off"}, nil} {
+		w.gh.HasVariables(off)
+		w.must(w.deploy())
+		w.equal("container of the profile", w.id("extra"), "")
+	}
+	w.equal("the other service", w.id("app"), id)
+}
+
+func TestSettingsReachTheContainer(t *testing.T) {
+	w := newWorld(t)
+	w.gh.HasVariables(map[string]string{"PLAIN": "1", "ODD": "a $HOME 'b' \"c\"\nsecond line", "EMPTY": "off", "NONE": "off", "NOT_LISTED": "x"})
+	w.commit(map[string]string{"conf/text": "one", "compose.yaml": w.with("config: [PLAIN, ODD, EMPTY], optional_config: [NONE, ABSENT]",
+		"PLAIN", "ODD", `"EMPTY=<${EMPTY-unset}>"`, `"NONE=${NONE-unset}"`, `"ABSENT=${ABSENT-unset}"`, `"SEEN=${NOT_LISTED-unset}"`)})
 	w.must(w.deploy())
-	w.equal("container of the profile", w.id("extra"), "")
-	if w.id("app") == "" {
-		t.Error("the other service is gone")
+	for name, want := range map[string]string{"PLAIN": "1", "ODD": "a $HOME 'b' \"c\"\nsecond line", "EMPTY": "<>", "NONE": "unset", "ABSENT": "unset", "SEEN": "unset"} {
+		w.equal(name, w.env("app", name), want)
+	}
+	if out := w.out.String(); !strings.Contains(out, "aviso: ABSENT e opcional") || strings.Contains(out, "NONE") {
+		t.Errorf("output:\n%s", out)
+	}
+	if got, want := w.state().current().Config, map[string]string{"PLAIN": "1", "ODD": "a $HOME 'b' \"c\"\nsecond line", "EMPTY": ""}; !maps.Equal(got, want) {
+		t.Errorf("stored = %q", got)
+	}
+}
+
+// healthyWhile makes the app healthy only while MODE is the name of a file that
+// it has.
+func (w *world) healthyWhile() string {
+	return strings.Replace(w.with("config: [MODE]", "MODE"), "test: [CMD, /app, healthy]", `test: [CMD, /app, cat, "/conf/${MODE}"]`, 1)
+}
+
+func TestSettingThatChanged(t *testing.T) {
+	w := newWorld(t)
+	w.gh.HasVariables(map[string]string{"MODE": "one"})
+	w.commit(map[string]string{"compose.yaml": w.healthyWhile(), "conf/one": "1", "conf/two": "2"})
+	w.must(w.deploy())
+	id := w.id("app")
+
+	w.gh.HasVariables(map[string]string{"MODE": "two"})
+	w.must(w.deploy())
+	w.equal("MODE", w.env("app", "MODE"), "two")
+	if s := w.state(); w.id("app") == id || len(s.Versions) != 1 || s.Versions[0].Config["MODE"] != "two" {
+		t.Errorf("container %s (was %s), versions = %+v", w.id("app"), id, s.Versions)
+	}
+
+	w.gh.HasVariables(map[string]string{"MODE": "broken"})
+	w.fails(w.deploy(), "Voltou para a versao")
+	w.equal("MODE after going back", w.env("app", "MODE"), "two")
+	if s := w.state(); s.Swap != nil || len(s.Versions) != 1 || s.Versions[0].Config["MODE"] != "two" {
+		t.Errorf("state = %+v", s)
+	}
+}
+
+func TestGoingBackDoesNotNeedGitHub(t *testing.T) {
+	w := newWorld(t)
+	w.gh.HasVariables(map[string]string{"MODE": "one"})
+	compose := w.with("optional_config: [MODE]", "MODE")
+	w.commit(map[string]string{"compose.yaml": compose, "conf/text": "one"})
+	w.must(w.deploy())
+	w.gh.HasVariables(map[string]string{"MODE": "two"})
+	w.commit(map[string]string{"version": "v2"})
+	w.must(w.deploy())
+
+	// Not even with only optional ones does an unread setting go unnoticed.
+	id := w.id("app")
+	w.gh.Answers(tooltest.Answer{Stderr: "gh: Bad gateway (HTTP 502)\n", Exit: 1})
+	w.fails(w.deploy(), "o gh nao leu a configuracao", "HTTP 502")
+	w.gh.NoEnvironment()
+	w.fails(w.deploy(), "nao existe em someone/"+w.key, "subiu com configuracao de la")
+	w.equal("container", w.id("app"), id)
+
+	calls := len(w.gh.Calls())
+	w.must(w.rollback())
+	w.equal("MODE after the rollback", w.env("app", "MODE"), "one")
+
+	// The power went out in the middle of a swap.
+	a, err := w.d.open(w.key)
+	w.must(err)
+	w.must(a.begin(Version{Commit: a.state.Versions[0].Commit}))
+	a.close()
+	docker("rm", "--force", w.id("app"))
+	w.fails(w.deploy(), "o app esta parado")
+	w.equal("MODE after the interrupted swap", w.env("app", "MODE"), "one")
+	if s := w.state(); s.Swap != nil || len(w.gh.Calls()) != calls {
+		t.Errorf("gh ran %d times, swap = %+v", len(w.gh.Calls())-calls, s.Swap)
+	}
+}
+
+func TestNoEnvironment(t *testing.T) {
+	w := newWorld(t)
+	w.gh.NoEnvironment()
+	w.commit(map[string]string{"compose.yaml": w.with("optional_config: [MODE]", "MODE"), "conf/text": "one"})
+	w.must(w.deploy())
+	if out := w.out.String(); !strings.Contains(out, "aviso: o environment homelab nao existe em someone/"+w.key) || !strings.Contains(out, "aviso: MODE e opcional") {
+		t.Errorf("output:\n%s", out)
+	}
+	w.commit(map[string]string{"compose.yaml": w.with("config: [MODE]", "MODE")})
+	err := w.deploy()
+	create, set := "gh api --method PUT repos/someone/"+w.key+"/environments/homelab", "gh variable set MODE --env homelab"
+	w.fails(err, create, set)
+	if strings.Index(err.Error(), create) > strings.Index(err.Error(), set) {
+		t.Errorf("wrong order: %v", err)
+	}
+}
+
+func TestAppWithoutSettingsNeverAsksForThem(t *testing.T) {
+	w := newWorld(t)
+	w.first()
+	if calls := w.gh.Calls(); len(calls) != 0 {
+		t.Errorf("gh ran %d times", len(calls))
+	}
+}
+
+func TestEachNameHasOneSource(t *testing.T) {
+	w := newWorld(t)
+	w.bitwarden().HasSecrets(w.secret("A", "secret a"), w.secret("B", "secret b"))
+	w.gh.HasVariables(map[string]string{"A": "setting a", "B": "setting b"})
+	w.commit(map[string]string{"compose.yaml": w.with("secrets: [A], config: [B]", "A", "B"), "conf/text": "one"})
+	w.must(w.deploy())
+	w.equal("A", w.env("app", "A"), "secret a")
+	w.equal("B", w.env("app", "B"), "setting b")
+	if got := w.state().current().Config; !maps.Equal(got, map[string]string{"B": "setting b"}) {
+		t.Errorf("stored = %q", got)
+	}
+}
+
+func TestStateFromBeforeTheSettings(t *testing.T) {
+	w := newWorld(t)
+	w.first()
+	b, err := os.ReadFile(filepath.Join(w.d.stateDir(), w.key+".json"))
+	w.must(err)
+	if strings.Contains(string(b), `"config"`) {
+		t.Fatalf("an app with no settings has the field: %s", b)
+	}
+	w.gh.HasVariables(map[string]string{"MODE": "one"})
+	w.commit(map[string]string{"compose.yaml": w.with("config: [MODE]", "MODE"), "version": "broken"})
+	w.fails(w.deploy(), "Voltou para a versao")
+}
+
+// The login that git uses and the one that reads the settings come from the
+// same gh, found the way the real command finds it. Not in parallel, because it
+// changes the PATH.
+func TestLoginOfGit(t *testing.T) {
+	if binary == nil {
+		t.Skip("docker not available")
+	}
+	random := make([]byte, 5)
+	if _, err := rand.Read(random); err != nil {
+		t.Fatal(err)
+	}
+	w := addApp(t, t.TempDir(), "test-"+hex.EncodeToString(random))
+	t.Setenv("PATH", w.gh.Dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	w.d.Config = hostconfig.FromEnvironment()
+	files := http.StripPrefix("/someone/"+w.key+".git/", http.FileServer(http.Dir(filepath.Join(w.origin, ".git"))))
+	server := httptest.NewServer(http.HandlerFunc(func(out http.ResponseWriter, in *http.Request) {
+		if user, password, _ := in.BasicAuth(); user != tooltest.User || password != tooltest.Password {
+			out.Header().Set("WWW-Authenticate", `Basic realm="test"`)
+			http.Error(out, "who are you?", http.StatusUnauthorized)
+			return
+		}
+		files.ServeHTTP(out, in)
+	}))
+	defer server.Close()
+	w.d.GitBase = server.URL
+
+	w.gh.HasVariables(map[string]string{"MODE": "one"})
+	w.commit(map[string]string{"compose.yaml": w.with("config: [MODE]", "MODE"), "conf/text": "one"})
+	w.git("update-server-info")
+	w.must(w.deploy())
+	w.equal("MODE", w.env("app", "MODE"), "one")
+	var ran []string
+	for _, call := range w.gh.Calls() {
+		ran = append(ran, call.Args[0])
+	}
+	if !slices.Contains(ran, "auth") || !slices.Contains(ran, "api") {
+		t.Errorf("gh ran for %q", ran)
 	}
 }
 
