@@ -11,23 +11,33 @@ import (
 	"strings"
 )
 
-const hostIDVariable = "HOMELAB_HOST_ID" // provided by the homelab itself
+const (
+	hostIDVariable   = "HOMELAB_HOST_ID"  // provided by the homelab itself
+	profilesVariable = "COMPOSE_PROFILES" // read by Compose, never by the file
+)
 
 var (
-	hostLabel    = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+	// HostLabel is one part of a host name, which is also what an app's key is.
+	HostLabel    = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 	variableName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	plainKey     = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 )
 
 // report collects problems. Messages quote names (fields, services, volumes,
 // variables), never what a field was filled with.
-type report struct{ problems []Problem }
+type report struct {
+	entry    *Entry // nil when there is no app list
+	problems []Problem
+	needs    []Need
+}
 
 func (r *report) add(field, format string, a ...any) {
 	r.problems = append(r.problems, Problem{field, fmt.Sprintf(format, a...)})
 }
 
-func (r *report) validate(p *project) *Manifest {
+// validate checks the x-homelab block. It also returns the first list that has
+// each variable name.
+func (r *report) validate(p *project) (*Manifest, map[string]string) {
 	m := &Manifest{}
 	var block map[string]any
 	if !p.HasBlock {
@@ -72,6 +82,13 @@ func (r *report) validate(p *project) *Manifest {
 				continue
 			}
 			listed[name] = l.field
+			if name == profilesVariable {
+				if l.field != "optional_config" {
+					r.add(l.field, "%q so pode ficar em optional_config", name)
+				}
+			} else if reservedVariable(name) {
+				r.add(l.field, "%q e reservado, porque muda o proprio docker compose ou e do homelab", name)
+			}
 			*l.dst = append(*l.dst, name)
 		}
 	}
@@ -102,21 +119,32 @@ func (r *report) validate(p *project) *Manifest {
 	if v, ok := block["front"]; ok {
 		m.Front = r.front(v)
 	}
+	if m.Front != nil && m.Front.Host != "" {
+		host := m.Front.Host
+		r.need(func(a Allow) bool { return slices.Contains(a.Public, host) },
+			"public: "+inList(host), "front.host", "%s vai para a internet", host)
+	}
 
 	for _, l := range lists {
 		for _, name := range *l.dst {
-			if _, used := p.Used[name]; !used {
+			if _, used := p.Used[name]; !used && name != profilesVariable {
 				r.add(l.field, "%q esta na lista, mas o compose nao usa", name)
 			}
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(p.Used)) {
-		if _, ok := listed[name]; ok || !p.Used[name] || name == hostIDVariable {
+		if _, ok := listed[name]; ok || name == hostIDVariable {
+			continue
+		}
+		if !p.Used[name] {
+			if slices.Contains(dockerEnv, name) {
+				r.add("variaveis", "%q vem da maquina onde o comando roda, entao o compose nao pode usar", name)
+			}
 			continue
 		}
 		r.add("variaveis", "%q e usada sem valor padrao e nao esta em secrets, optional_secrets, config nem optional_config", name)
 	}
-	return m
+	return m, listed
 }
 
 func (r *report) version(block map[string]any) int {
@@ -245,7 +273,7 @@ func (r *report) required(block map[string]any, prefix, key string) string {
 
 func (r *report) host(block map[string]any, prefix string) string {
 	s := r.required(block, prefix, "host")
-	if s != "" && !hostLabel.MatchString(s) {
+	if s != "" && !HostLabel.MatchString(s) {
 		r.add(prefix+"host", "precisa ser um rotulo so: minusculas, numeros e hifen no meio, ate 63 caracteres, sem ponto")
 		return ""
 	}

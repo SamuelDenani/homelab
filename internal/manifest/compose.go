@@ -6,13 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"slices"
 	"strings"
-
-	"gopkg.in/yaml.v3"
 )
 
 var errNoComposeFile = errors.New("a pasta nao tem compose.yaml nem compose.yml")
@@ -26,6 +23,9 @@ type project struct {
 	// Used holds every variable the compose file uses; true means at least one
 	// use has no default.
 	Used map[string]bool
+	// Required holds those that stop Compose when they are missing.
+	Required map[string]bool
+	Raw      any // the whole file, variables not replaced
 }
 
 type service struct {
@@ -45,7 +45,7 @@ type envSource struct {
 }
 
 func readCompose(ctx context.Context, file string) (*project, error) {
-	config, err := runCompose(ctx, file, nil, "--no-interpolate", "--no-env-resolution", "--format", "json")
+	config, err := runCompose(ctx, file, nil, nil, "--no-interpolate", "--no-env-resolution", "--format", "json")
 	if err != nil {
 		return nil, err
 	}
@@ -70,7 +70,7 @@ func readCompose(ctx context.Context, file string) (*project, error) {
 		return nil, unexpected(err)
 	}
 
-	p := &project{Services: raw.Services, Volumes: raw.Volumes, Used: map[string]bool{}}
+	p := &project{Services: raw.Services, Volumes: raw.Volumes, Used: map[string]bool{}, Required: map[string]bool{}, Raw: model}
 	if b, ok := blocks["x-homelab"]; ok {
 		p.HasBlock = true
 		dec := json.NewDecoder(bytes.NewReader(b))
@@ -82,6 +82,7 @@ func readCompose(ctx context.Context, file string) (*project, error) {
 
 	for name, v := range vars {
 		p.Used[name] = v.withoutDefault()
+		p.Required[name] = v.Required
 	}
 	if err := p.findHiddenUses(ctx, model); err != nil {
 		return nil, err
@@ -120,7 +121,7 @@ type variable struct {
 func (v variable) withoutDefault() bool { return v.DefaultValue == "" || v.Required }
 
 func composeVariables(ctx context.Context, file string, stdin []byte) (map[string]variable, error) {
-	out, err := runCompose(ctx, file, stdin, "--variables", "--format", "json")
+	out, err := runCompose(ctx, file, stdin, nil, "--variables", "--format", "json")
 	if err != nil {
 		return nil, err
 	}
@@ -173,6 +174,7 @@ func (p *project) findHiddenUses(ctx context.Context, model any) error {
 			if _, known := p.Used[name]; known && v.withoutDefault() {
 				p.Used[name] = true
 			}
+			p.Required[name] = p.Required[name] || v.Required
 		}
 	}
 	return nil
@@ -209,7 +211,8 @@ var dockerEnv = []string{
 }
 
 // runCompose runs `docker compose config` on file, or on stdin when file is "-".
-func runCompose(ctx context.Context, file string, stdin []byte, config ...string) ([]byte, error) {
+// env is what the compose file sees besides dockerEnv, as NAME=value.
+func runCompose(ctx context.Context, file string, stdin []byte, env []string, config ...string) ([]byte, error) {
 	args := append([]string{
 		"compose",
 		"--env-file", os.DevNull, // keeps the app's .env out
@@ -225,6 +228,7 @@ func runCompose(ctx context.Context, file string, stdin []byte, config ...string
 			cmd.Env = append(cmd.Env, name+"="+v)
 		}
 	}
+	cmd.Env = append(cmd.Env, env...)
 	cmd.Stdin = bytes.NewReader(stdin)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -248,28 +252,4 @@ func oneLine(s string) string {
 		lines = append(lines, l)
 	}
 	return strings.Join(lines, " ")
-}
-
-// topLevelName reads `name:` from the compose file itself. readable is false
-// when the file cannot be parsed, which Compose then reports on its own.
-func topLevelName(file string) (name string, readable bool) {
-	b, err := os.ReadFile(file)
-	if err != nil {
-		return "", false
-	}
-	dec := yaml.NewDecoder(bytes.NewReader(b))
-	for {
-		var doc struct {
-			Name any `yaml:"name"`
-		}
-		switch err := dec.Decode(&doc); {
-		case errors.Is(err, io.EOF):
-			return name, true
-		case err != nil:
-			return "", false
-		}
-		if s, ok := doc.Name.(string); ok && s != "" {
-			name = s
-		}
-	}
 }
