@@ -25,6 +25,18 @@ var protected = []string{
 // Protected reports whether the host path is one no app may ever mount.
 func Protected(path string) bool { return holdsProtected(path) || insideProtected(path) }
 
+// isCatalog reports whether the path is the folder of the catalog, and not
+// something that only leads to it.
+func isCatalog(path string) bool {
+	catalog := paths.CatalogDir()
+	if filepath.Clean(path) != catalog {
+		return false
+	}
+	real, err := resolve(path)
+	want, wantErr := resolve(catalog)
+	return err == nil && wantErr == nil && real == want
+}
+
 func holdsProtected(path string) bool {
 	return anyProtected(path, func(p, secret string) bool { return under(p, secret) })
 }

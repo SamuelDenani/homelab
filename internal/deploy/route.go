@@ -59,7 +59,7 @@ var errOldVersion = errors.New("o cadastro da versao que esta no ar ainda nao fo
 // address is the one that should be there, or nil for none.
 func (a *app) address(ctx context.Context) (*route.Address, error) {
 	v := a.state.current()
-	if v == nil || v.Hosts.Web == "" || a.state.Route != nil && a.state.Route.Off {
+	if v == nil || v.Hosts.Web == "" || a.state.Removal != nil || a.state.Route != nil && a.state.Route.Off {
 		return nil, nil
 	}
 	to := &route.Address{Name: v.Hosts.Web + "." + a.domain}
@@ -120,7 +120,7 @@ func (a *app) fixRoute(ctx context.Context, again bool) (changed bool, err error
 		return false, err
 	}
 	old := false
-	if v := a.state.current(); v != nil && v.Hosts.Web != "" && v.Web == nil {
+	if v := a.state.current(); v != nil && v.Hosts.Web != "" && v.Web == nil && a.state.Removal == nil {
 		m, refused, _ := manifest.Load(ctx, filepath.Dir(filepath.Join(a.dir, src, v.Compose)), a.entry())
 		if ctx.Err() != nil {
 			return false, ctx.Err()
@@ -333,6 +333,8 @@ func (d *Deployer) RouteOn(ctx context.Context, key, appsFile string) error {
 	}
 	defer a.close()
 	switch current := a.state.current(); {
+	case a.state.Removal != nil:
+		return fmt.Errorf("o app foi tirado desta maquina. Para por de volta: homelab deploy %s", key)
 	case current == nil:
 		return fmt.Errorf("o app nunca subiu nesta maquina. Suba a primeira versao com: homelab deploy %s", key)
 	case a.state.Swap != nil:
@@ -462,6 +464,8 @@ func (d *Deployer) ListRoutes(ctx context.Context, appsFile string) error {
 func (a *app) routeLine(ctx context.Context, g *route.Gateway) string {
 	r := a.state.Route
 	switch current := a.state.current(); {
+	case a.state.Removal != nil:
+		return "tirado desta maquina"
 	case current == nil:
 		return "nunca subiu"
 	case current.Hosts.Web == "":

@@ -55,16 +55,7 @@ func TestHelpAliasesReturnNoError(t *testing.T) {
 // the global dispatcher — sweeping it from anywhere would silently eat a
 // token the subcommand was supposed to see.
 //
-// The coordinator's original sketch of this test called
-// dispatch([]string{"logs", "--dev"}) and expected the resulting error to
-// mention an unknown flag. Traced against the actual runLogs: with only one
-// token after "logs", that token fills the *service name* slot (args[0]),
-// never reaches the flag-parsing loop (args[1:]), and so never triggers
-// "flag desconhecida" — it would instead fail while trying to reach the
-// (absent, in a test environment) unix socket. To exercise the flag-parsing
-// path this test actually claims to cover, it passes a service name ahead of
-// --dev, landing --dev in args[1:] where logsURL's unknown-flag rejection
-// (added in the same correction round) fires.
+// `logs` is the one that says which flag it does not know.
 func TestDevFlagIsOnlyRecognizedBeforeTheSubcommand(t *testing.T) {
 	err := dispatch([]string{"logs", "servico-exemplo", "--dev"})
 	if err == nil {

@@ -50,7 +50,11 @@ func (a *app) fill(ctx context.Context, up, back *release) error {
 		if a.gateway != nil && r.manifest.Web != nil {
 			webHost = r.manifest.Web.Host + "." + a.domain
 		}
-		r.setEnv(a.Hostname, webHost, a.secret)
+		catalog := ""
+		if a.listed.Allow.Catalog {
+			catalog = a.catalogDir()
+		}
+		r.setEnv(a.Hostname, webHost, catalog, a.secret)
 	}
 
 	if up != nil {
@@ -149,8 +153,9 @@ func (a *app) fetchConfig(ctx context.Context, r *release) (missing []string, er
 
 // setEnv writes what the version's compose file sees, and nothing else: each
 // name comes only from the source its list says. webHost is empty for an app
-// without an address, which then does not get the variable at all.
-func (r *release) setEnv(hostname, webHost string, secrets map[string]string) {
+// without an address, and catalog for one that may not read it: these do not get
+// the variable at all.
+func (r *release) setEnv(hostname, webHost, catalog string, secrets map[string]string) {
 	host := sha256.Sum256([]byte(hostname))
 	r.env = []string{
 		"HOMELAB_HOST_ID=" + hex.EncodeToString(host[:])[:12],
@@ -160,6 +165,9 @@ func (r *release) setEnv(hostname, webHost string, secrets map[string]string) {
 	}
 	if webHost != "" {
 		r.env = append(r.env, "HOMELAB_WEB_HOST="+webHost)
+	}
+	if catalog != "" {
+		r.env = append(r.env, "HOMELAB_CATALOG="+catalog)
 	}
 	add := func(values map[string]string, lists ...[]string) {
 		for _, name := range slices.Concat(lists...) {

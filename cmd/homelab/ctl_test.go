@@ -1,54 +1,53 @@
 package main
 
 import (
-	"net/url"
 	"strings"
 	"testing"
 )
 
-// These lock in the two logsURL fixes at the unit level,
-// independent of any live docker/socket state, so the intent survives even
-// without running the mutation checks by hand.
-
-func TestLogsURLRepeatedFollowFlagStaysIdempotent(t *testing.T) {
-	// The bug being guarded against: string concatenation turned
-	// `--follow -f` into "...logs?follow?follow", and only the first "?"
-	// starts a query string, so the server's r.URL.Query().Has("follow")
-	// missed it entirely. Building through net/url must not reproduce that.
-	got, err := logsURL("sample-app", []string{"--follow", "-f"})
-	if err != nil {
-		t.Fatalf("logsURL: %v", err)
-	}
-	parsed, err := url.Parse(got)
-	if err != nil {
-		t.Fatalf("logsURL produziu uma URL invalida %q: %v", got, err)
-	}
-	if !parsed.Query().Has("follow") {
-		t.Errorf("logsURL(--follow, -f) = %q, o servidor nao reconheceria follow", got)
-	}
-	if strings.Contains(got, "?follow?follow") {
-		t.Errorf("logsURL(--follow, -f) = %q, regrediu para concatenacao de string", got)
+func TestLogsURL(t *testing.T) {
+	for follow, want := range map[bool]string{false: "http://homelabd/services/a%20b/logs", true: "http://homelabd/services/a%20b/logs?follow="} {
+		if got := logsURL("a b", follow); got != want {
+			t.Errorf("logsURL(%v) = %q, want %q", follow, got, want)
+		}
 	}
 }
 
-func TestLogsURLWithoutFlagsHasNoFollowKey(t *testing.T) {
-	got, err := logsURL("sample-app", nil)
-	if err != nil {
-		t.Fatalf("logsURL: %v", err)
+func TestLogsArguments(t *testing.T) {
+	for args, want := range map[string]logsArgs{
+		"demo":              {name: "demo"},
+		"demo web":          {name: "demo", service: "web"},
+		"demo --follow -f":  {name: "demo", follow: true},
+		"--follow demo web": {name: "demo", service: "web", follow: true},
+	} {
+		if got, err := parseLogs(strings.Fields(args)); err != nil || got != want {
+			t.Errorf("logs %q = %+v, %v", args, got, err)
+		}
 	}
-	parsed, err := url.Parse(got)
-	if err != nil {
-		t.Fatalf("logsURL produziu uma URL invalida %q: %v", got, err)
-	}
-	if parsed.Query().Has("follow") {
-		t.Errorf("logsURL sem flags nao deveria pedir follow: %q", got)
+	for _, args := range []string{"", "a b c", "--follow"} {
+		if _, err := parseLogs(strings.Fields(args)); err == nil || !strings.Contains(err.Error(), "uso:") {
+			t.Errorf("logs %q: %v", args, err)
+		}
 	}
 }
 
-func TestLogsURLRejectsUnknownFlag(t *testing.T) {
-	_, err := logsURL("sample-app", []string{"--bogus"})
-	if err == nil || !strings.Contains(err.Error(), "--bogus") {
-		t.Errorf("logsURL com flag desconhecida = %v, quer erro citando a flag", err)
+func TestRemoveArguments(t *testing.T) {
+	app, list, yes, err := parseRemove([]string{"demo", "--yes", "--apps", "x.yml"})
+	if app != "demo" || list != "x.yml" || !yes || err != nil {
+		t.Errorf("remove = %q, %q, %v, %v", app, list, yes, err)
+	}
+	for _, args := range []string{"", "a b", "a --yes --yes", "a --other", "--yes", "a --apps"} {
+		if err := dispatch(append([]string{"remove"}, strings.Fields(args)...)); err == nil || !strings.Contains(err.Error(), "uso: homelab remove") {
+			t.Errorf("remove %q: %v", args, err)
+		}
+	}
+}
+
+// What an app and a service of homelab.yml have in common is only the name.
+func TestLogsOfWhatNobodyKnows(t *testing.T) {
+	t.Setenv("HOMELAB_ROOT", t.TempDir())
+	if err := dispatch([]string{"logs", "demo", "web"}); err == nil || !strings.Contains(err.Error(), "nao cuida de nenhum app demo") {
+		t.Errorf("err = %v", err)
 	}
 }
 

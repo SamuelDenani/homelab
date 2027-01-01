@@ -1,10 +1,12 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"os"
 	"os/exec"
@@ -59,6 +61,7 @@ func runSelfUpdate(args []string) error {
 		Source:  selfupdate.FromEnvironment(filepath.Join(dir, "source.git")),
 		Service: systemd{},
 		Quiet:   d.Quiet,
+		Reads:   readsList,
 		Out:     os.Stdout,
 		Answer:  time.Minute,
 		Steady:  3 * time.Second,
@@ -68,6 +71,22 @@ func runSelfUpdate(args []string) error {
 		return u.Previous(ctx)
 	}
 	return u.Update(ctx, asked)
+}
+
+// readsList has the binary itself check the list of apps that is on the disk. In
+// a machine without one there is nothing that it could refuse.
+func readsList(ctx context.Context, binary string) error {
+	list := paths.AppsFile()
+	if _, err := os.Stat(list); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	said, err := exec.CommandContext(ctx, binary, "check", "--apps", list).CombinedOutput()
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("ele nao le a lista de apps que esta em %s:\n%s", list, cmp.Or(strings.TrimSpace(string(said)), err.Error()))
 }
 
 // systemd is the homelabd of this machine.

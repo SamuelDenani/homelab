@@ -27,11 +27,29 @@ jobs:
       - name: vet
         run: go vet ./...
       - name: test
-        run: go test ./...
+        run: go test $(go list ./... | grep -v /internal/deploy$)
       - name: build linux/amd64
         run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./...
       - name: shellcheck
         run: shellcheck install.sh scripts/*.sh
+
+  # The slow ones, which run Docker for real, in as many machines as there are parts.
+  deploy:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: test
+        run: |
+          tests=$(go test -list . ./internal/deploy | grep ^Test)
+          mine=$(awk 'NR % 3 == ${{ matrix.part }}' <<<"$tests" | paste -sd '|')
+          go test ./internal/deploy -run "^($mine)\$"
 
   service:
     # The real systemd of this machine, which is thrown away after it.

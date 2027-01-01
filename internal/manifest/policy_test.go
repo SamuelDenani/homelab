@@ -250,6 +250,10 @@ func TestLiftedByTheList(t *testing.T) {
 		{"gpus", image + "gpus: all", "", "gpu: true", "services.app.gpus", gpu, Allow{GPU: true}, Allow{Devices: []string{"/dev/dri"}}},
 		{"gpu through deploy", image + "deploy: { resources: { reservations: { devices: [{ driver: nvidia, count: 1, capabilities: [gpu] }] } } }", "",
 			"gpu: true", "services.app.deploy.resources.reservations.devices", gpu, Allow{GPU: true}, Allow{}},
+		{"catalog", image + `volumes: ["${HOMELAB_CATALOG:-./vazia}:/catalog:ro"]`, "", "catalog: true",
+			"services.app.volumes", "le o catalogo dos apps", Allow{Catalog: true}, Allow{HostPaths: []string{"/var/lib/homelab/catalog"}}},
+		{"catalog in the long form", image + `volumes: [{ type: bind, source: "${HOMELAB_CATALOG:-./vazia}", target: /catalog, read_only: true }]`, "", "catalog: true",
+			"services.app.volumes", "le o catalogo dos apps", Allow{Catalog: true}, Allow{}},
 		{"fixed container name", image + "container_name: shared-data", "", "names: [shared-data]",
 			"services.app.container_name", "shared-data e um nome fixo, que outro app tambem pode usar", Allow{Names: []string{"shared-data"}}, Allow{Names: []string{"shared"}}},
 		{"fixed volume name", image + "volumes: [data:/data]", "volumes: { data: { name: shared-data } }", "names: [shared-data]",
@@ -521,6 +525,49 @@ func TestRepeatedHosts(t *testing.T) {
 		`a.front.host: "one" repetido, ja esta em a.web.host`,
 		`c.front.host: "two" repetido, ja esta em b.web.host`,
 	})
+}
+
+// The permission opens one folder, read-only, and nothing around it. What goes
+// live without the variable is in the file too, and has to be of the repo.
+func TestCatalogIsOneFolder(t *testing.T) {
+	const field, never = "services.app.volumes: ", " da acesso a maquina inteira e nunca e liberado"
+	where := "HOMELAB_CATALOG so pode ser a origem inteira de uma montagem, como ${HOMELAB_CATALOG:-./vazia}:/catalog:ro, com uma pasta do repo no lugar de ./vazia"
+	for name, c := range map[string]struct {
+		service string
+		want    []string
+	}{
+		"written out":                {"volumes: [/var/lib/homelab/catalog:/catalog:ro]", nil},
+		"writable":                   {`volumes: ["${HOMELAB_CATALOG:-./vazia}:/catalog"]`, []string{field + "o catalogo dos apps so pode ser montado com :ro"}},
+		"the folder above":           {"volumes: [/var/lib/homelab:/all:ro]", []string{field + "/var/lib/homelab" + never}},
+		"the one beside it":          {"volumes: [/var/lib/homelab/state:/state:ro]", []string{field + "/var/lib/homelab/state" + never}},
+		"the file, which is traded":  {"volumes: [/var/lib/homelab/catalog/catalog.json:/c:ro]", []string{field + "/var/lib/homelab/catalog/catalog.json" + never}},
+		"up from the variable":       {`volumes: ["${HOMELAB_CATALOG:-./vazia}/../state:/c:ro"]`, []string{field + "/var/lib/homelab/state" + never, field + where}},
+		"another place without it":   {`volumes: ["${HOMELAB_CATALOG:-/etc}:/c:ro"]`, []string{field + where}},
+		"out of the repo without it": {`volumes: ["${HOMELAB_CATALOG:-./../x}:/c:ro"]`, []string{field + "ROOT/../x fica fora do repo"}},
+		"as the target":              {`volumes: ["data:${HOMELAB_CATALOG:-/x}"]`, []string{field + where}},
+		"as a value":                 {`environment: ["LISTED=${LISTED}", "EXTRA=${EXTRA:-}", "WHERE=${HOMELAB_CATALOG:-x}"]`, []string{"services.app.environment: " + where}},
+		"link":                       {"volumes: [./link:/catalog:ro]", []string{field + "ROOT/link" + never}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			compose := app(image+c.service, "volumes: { data: {} }")
+			if name == "as a value" { // app has the other environment
+				compose = strings.Replace(compose, "    environment: [\"LISTED=${LISTED}\", \"EXTRA=${EXTRA:-}\"]\n", "", 1)
+			}
+			root := repo(t, map[string]string{"compose.yaml": compose})
+			if err := os.Symlink("/var/lib/homelab/catalog", filepath.Join(root, "link")); err != nil {
+				t.Fatal(err)
+			}
+			problems, needs := check(t, root, &Allow{Catalog: true})
+			var want []string
+			for _, line := range c.want {
+				want = append(want, strings.ReplaceAll(line, "ROOT/../x", filepath.Dir(root)+"/x"))
+				want[len(want)-1] = strings.ReplaceAll(want[len(want)-1], "ROOT", root)
+			}
+			slices.Sort(want)
+			expect(t, "output", append(problems, needs...), want)
+		})
+	}
 }
 
 func TestMovedHomelabFolderIsProtected(t *testing.T) {

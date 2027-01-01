@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"sync"
 	"syscall"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 	"homelab/internal/deploy"
 	"homelab/internal/dockerevents"
 	"homelab/internal/follow"
+	"homelab/internal/keeper"
 	"homelab/internal/paths"
 	"homelab/internal/secrets"
 	"homelab/internal/version"
@@ -73,7 +75,15 @@ func runDaemon(dev bool, from listSource) error {
 	if err := secrets.FromEnvironment().Ready(); err != nil {
 		log.Warn("a credencial do Bitwarden nao foi lida, e app com segredo nao sobe", "motivo", err.Error())
 	}
-	return alongside(ctx, f, func(ctx context.Context) error {
+	k := &keeper.Keeper{Machine: d, AppsFile: f.AppsFile, Log: log, Now: time.Now}
+	return alongside(ctx, []func(context.Context){
+		func(ctx context.Context) { f.Run(ctx, follow.Every) },
+		func(ctx context.Context) {
+			ticker := time.NewTicker(keeper.Every)
+			defer ticker.Stop()
+			k.Run(ctx, ticker.C)
+		},
+	}, func(ctx context.Context) error {
 		if _, err := os.Stat(paths.EtcDir); errors.Is(err, fs.ErrNotExist) {
 			log.Info("sem " + paths.EtcDir + ", so os apps sao seguidos")
 			<-ctx.Done()
@@ -98,19 +108,23 @@ func newControl(d *deploy.Deployer, f *follow.Follower, log *slog.Logger) *contr
 	}
 }
 
-// alongside follows the apps while run does the rest of the daemon's work, and
-// only returns when both are over: a deploy that is cut short needs the time to
-// put the previous version back.
-func alongside(ctx context.Context, f *follow.Follower, run func(context.Context) error) error {
+// alongside takes care of the apps, in rounds that do not wait for each other,
+// while run does the rest of the daemon's work. It only returns when all are
+// over: a deploy that is cut short needs the time to put the previous version
+// back.
+func alongside(ctx context.Context, rounds []func(context.Context), run func(context.Context) error) error {
 	ctx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		f.Run(ctx, follow.Every)
-	}()
+	var going sync.WaitGroup
+	for _, round := range rounds {
+		going.Add(1)
+		go func() {
+			defer going.Done()
+			round(ctx)
+		}()
+	}
 	defer func() {
 		cancel()
-		<-done
+		going.Wait()
 	}()
 	return run(ctx)
 }

@@ -303,6 +303,8 @@ func (d *Deployer) FollowOn(ctx context.Context, key, appsFile string, next func
 	defer a.close()
 	current := a.state.current()
 	switch {
+	case a.state.Removal != nil:
+		return fmt.Errorf("o app foi tirado desta maquina. Para por de volta: homelab deploy %s", key)
 	case current == nil:
 		return fmt.Errorf("o app nunca subiu nesta maquina. Suba a primeira versao com: homelab deploy %s", key)
 	case a.listed.Manual:
@@ -370,7 +372,9 @@ func (d *Deployer) ListFollowed(appsFile string) error {
 		if s.Follow != nil && s.Follow.On {
 			parts[0] = "ligado"
 		}
-		if current := s.current(); current == nil {
+		if current := s.current(); s.Removal != nil {
+			parts = append(parts, "tirado desta maquina")
+		} else if current == nil {
 			parts = append(parts, "nunca subiu")
 		} else {
 			parts = append(parts, "no ar "+short(current.Commit))

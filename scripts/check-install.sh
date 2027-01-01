@@ -218,6 +218,20 @@ install || bad 'instalar de novo falhou'
 without_root "$work/clone/install.sh" --root "$root" --credential "$credential" --list someone/list --list-path apps.yml || bad 'instalar de novo pediu sudo'
 ok 'instalar de novo nao mexe em nada, nem pede senha'
 
+# --- How the apps are ---
+
+catalog="$root/catalog/catalog.json"
+told() { jq --exit-status "$1" "$catalog" >/dev/null 2>&1; }
+wait_for 'o catalogo dizer que o app esta no ar' told '.apps[] | select(.name == "demo") | .state == "running" and .up and .title == "Demo"'
+[ "$(stat -c %a "$catalog")$(stat -c %a "${catalog%/*}")" = 644755 ] || bad 'outro usuario nao le o catalogo'
+docker stop --time 0 "$app" >/dev/null
+wait_for 'o catalogo dizer que o app caiu' told '.apps[] | select(.name == "demo") | .state == "failed" and (.up | not)'
+[ "$(docker inspect --format '{{.State.Running}}' "$app")" = false ] || bad 'o servico ligou o que foi parado a mao'
+has 'demo: fora do ar' "$(homelab status)" || bad 'o status nao diz que o app caiu'
+docker start "$app" >/dev/null
+has 'demo: no ar' "$(homelab status)" || bad 'o status nao diz que o app voltou'
+ok 'o catalogo acompanha o app, e o status diz o mesmo na hora'
+
 # --- What somebody asks for by hand ---
 
 merge fresh v1 0 >/dev/null
@@ -298,6 +312,14 @@ ok 'self-update --previous'
 without_root homelab self-update "$B" || bad 'o self-update para um commit falhou'
 runs "$B" || bad 'o servico nao foi para o commit'
 ok 'self-update para um commit'
+cp "$root/apps.yml" "$work/list-of-today"
+echo 'from_the_future: true' >>"$root/apps.yml"
+if without_root homelab self-update --previous; then bad 'voltou para um homelab que nao le a lista'; fi
+grep -q 'from_the_future: campo desconhecido' "$work/out" || bad 'nao disse por que nao trocou'
+grep -q 'nada mudou' "$work/out" || bad 'nao disse que nada mudou'
+runs "$B" || bad 'o servico mudou'
+cp "$work/list-of-today" "$root/apps.yml"
+ok 'self-update para um homelab que nao le a lista daqui: recusa, e nada muda'
 
 sed -i 's/^func runDaemon(.*{$/&\n\tif true { panic("broken on purpose") }/' "$work/homelab/cmd/homelab/daemon.go"
 broken=$(push homelab)
@@ -349,6 +371,18 @@ if grep -q "$MARK" "$UNIT" "$SHORTCUT" "$work/out"; then bad 'segredo na unit, n
 if grep -rq --exclude-dir=bin "$MARK" "$root"; then bad 'segredo na raiz'; fi
 docker exec "$(container)" sh -c 'test "$DEMO" = '"$MARK-secret" || bad 'o app nao recebeu o segredo'
 ok 'nenhum segredo na saida, no journal, na unit, no atalho, na raiz nem no ambiente do servico'
+
+# --- An app that leaves ---
+
+homelab remove fresh >"$work/out" 2>&1 || bad 'nao disse o que sairia'
+is_up v2 fresh || bad 'perguntar tirou o app'
+homelab remove fresh --yes >"$work/out" 2>&1 || bad 'nao tirou o app'
+[ -z "$(docker ps --all --quiet --filter label=com.docker.compose.project=fresh)" ] || bad 'sobrou container'
+wait_for 'o catalogo dizer que o app saiu' told '.apps[] | select(.name == "fresh") | .state == "waiting"'
+merge fresh v5 0 >/dev/null
+homelab deploy fresh >"$work/out" 2>&1 || bad 'o app nao voltou'
+is_up v5 fresh || bad 'o app que voltou nao esta no ar'
+ok 'remove de um app: sai com o servico no ar, e o deploy traz de volta'
 
 # --- Remove ---
 

@@ -51,7 +51,7 @@ func socketClient() *http.Client {
 	}}
 }
 
-func runStatus() error {
+func printServices() error {
 	resp, err := socketClient().Get("http://homelabd/services")
 	if err != nil {
 		return fmt.Errorf("o homelabd nao esta respondendo em %s: %w", paths.Socket, err)
@@ -84,36 +84,20 @@ func runStatus() error {
 	return nil
 }
 
-// logsURL builds the /logs request URL for a service, honoring --follow/-f.
-// Building it through net/url instead of string concatenation matters: a
-// repeated flag (`--follow -f`) must not produce a second "?", which would
-// leave the query string as "follow?follow" and make the server's
-// r.URL.Query().Has("follow") miss it silently. url.Values.Set is idempotent,
-// so the repeated-flag case stops being a hazard by construction.
-func logsURL(name string, flags []string) (string, error) {
+func logsURL(name string, follow bool) string {
 	u := url.URL{Scheme: "http", Host: "homelabd", Path: "/services/" + name + "/logs"}
-	q := url.Values{}
-	for _, a := range flags {
-		switch a {
-		case "--follow", "-f":
-			q.Set("follow", "")
-		default:
-			return "", fmt.Errorf("flag desconhecida %q em `homelab logs`", a)
-		}
+	if follow {
+		u.RawQuery = url.Values{"follow": {""}}.Encode()
 	}
-	u.RawQuery = q.Encode()
-	return u.String(), nil
+	return u.String()
 }
 
-func runLogs(args []string) error {
-	if len(args) == 0 {
-		return fmt.Errorf("informe o servico: homelab logs <servico> [--follow]")
-	}
-	target, err := logsURL(args[0], args[1:])
+func serviceLogs(ctx context.Context, name string, follow bool) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, logsURL(name, follow), nil)
 	if err != nil {
 		return err
 	}
-	resp, err := socketClient().Get(target)
+	resp, err := socketClient().Do(req)
 	if err != nil {
 		return err
 	}
@@ -123,5 +107,8 @@ func runLogs(args []string) error {
 		return fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(b)))
 	}
 	_, err = io.Copy(os.Stdout, resp.Body)
+	if ctx.Err() != nil {
+		return nil
+	}
 	return err
 }

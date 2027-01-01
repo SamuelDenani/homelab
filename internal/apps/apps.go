@@ -276,7 +276,7 @@ func (r *reader) app(field string, v any, projects map[string]SecretsProject) Ap
 func (r *reader) allow(field string, v any) manifest.Allow {
 	var allow manifest.Allow
 	prefix := field + "."
-	block, ok := r.block(field, prefix, v, "lan_ports", "host_paths", "devices", "cap_add", "gpu", "names", "public")
+	block, ok := r.block(field, prefix, v, "lan_ports", "host_paths", "devices", "cap_add", "gpu", "names", "public", "catalog")
 	if !ok {
 		return allow
 	}
@@ -310,12 +310,21 @@ func (r *reader) allow(field string, v any) manifest.Allow {
 		}
 		return ""
 	})
-	if v, ok := block["gpu"]; ok {
-		if allow.GPU, ok = v.(bool); !ok {
-			r.add(prefix+"gpu", "precisa ser true ou false")
-		}
-	}
+	allow.GPU = r.flag(block, prefix, "gpu")
+	allow.Catalog = r.flag(block, prefix, "catalog")
 	return allow
+}
+
+func (r *reader) flag(block map[string]any, prefix, key string) bool {
+	v, ok := block[key]
+	if !ok {
+		return false
+	}
+	on, ok := v.(bool)
+	if !ok {
+		r.add(prefix+key, "precisa ser true ou false")
+	}
+	return on
 }
 
 // block checks that v is a block and reports the keys it does not know.

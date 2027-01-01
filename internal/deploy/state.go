@@ -36,6 +36,7 @@ type State struct {
 	Unanswered []Unanswered `json:"unanswered,omitempty"`
 	Follow     *Follow      `json:"follow,omitempty"`
 	Route      *Route       `json:"route,omitempty"`
+	Removal    *Removal     `json:"removal,omitempty"`
 }
 
 // Version is all it takes to put a version back up.
@@ -53,6 +54,19 @@ type Version struct {
 	Hosts       Hosts             `json:"hosts"`
 	Web         *Web              `json:"web,omitempty"` // missing in what an older homelab put up
 	DeployedAt  time.Time         `json:"deployed_at"`
+	// Title and About are what the app calls itself. Missing, like Web.
+	Title string `json:"title,omitempty"`
+	About string `json:"about,omitempty"`
+}
+
+// Removal is there from the moment somebody takes the app out until a version
+// goes up again. Until it is Done the versions are still written down, and only
+// then are their hosts free.
+type Removal struct {
+	At    time.Time `json:"at"`
+	Done  bool      `json:"done,omitempty"`
+	Title string    `json:"title,omitempty"`
+	About string    `json:"about,omitempty"`
 }
 
 // Web is who answers for Hosts.Web, with one of Port and Socket.
@@ -278,6 +292,7 @@ func (a *app) begin(v Version, snapshot string) error {
 		return err
 	}
 	a.state.Swap = &Swap{Commit: v.Commit, Images: v.Images, Hosts: v.Hosts, StartedAt: time.Now().UTC(), Snapshot: snapshot}
+	a.state.Removal = nil // somebody wants it back
 	a.swapped = true
 	return a.save()
 }

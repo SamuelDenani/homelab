@@ -31,6 +31,7 @@ const dockerfile = "FROM scratch\nCOPY --chmod=755 app /app\nCOPY version /versi
 
 func TestMain(m *testing.M) {
 	tooltest.Main()
+	removeAsAnother()
 	code := func() int {
 		if exec.Command("docker", "info").Run() == nil {
 			dir, err := os.MkdirTemp("", "app")
@@ -776,6 +777,11 @@ func TestValuesAreNeverShown(t *testing.T) {
 	w.fails(err, "o bws nao leu o projeto shared")
 	texts["error of bws"] = err.Error()
 
+	look, err := w.d.LookAt(context.Background(), w.appsFile)
+	w.must(err)
+	w.must(w.d.WriteCatalog(look.Entries, time.Now()))
+	w.must(w.d.PrintStatus(context.Background(), w.appsFile))
+	w.must(w.d.Remove(context.Background(), w.key, w.appsFile, false))
 	texts["output"] = w.out.String()
 	w.must(filepath.WalkDir(w.d.Root, func(path string, entry os.DirEntry, err error) error {
 		if err != nil || entry.IsDir() {

@@ -20,16 +20,17 @@ func commit(c string) string { return strings.Repeat(c, 40) }
 // machine plays systemd and the binaries: each start runs what the link names.
 type machine struct {
 	*testing.T
-	dir     string
-	good    []string // the commits that work; any other has a word for what it does
-	pid     int
-	running string
-	signals []string
-	stopped bool // the service is off
-	built   []string
-	busy    error
-	quiet   bool
-	loud    []string // what was done while the apps were not held
+	dir       string
+	good      []string // the commits that work; any other has a word for what it does
+	pid       int
+	running   string
+	signals   []string
+	stopped   bool // the service is off
+	built     []string
+	busy      error
+	quiet     bool
+	illegible string   // a commit that cannot read the list of this machine
+	loud      []string // what was done while the apps were not held
 }
 
 func newMachine(t *testing.T) (*machine, *Updater, *bytes.Buffer) {
@@ -39,7 +40,7 @@ func newMachine(t *testing.T) (*machine, *Updater, *bytes.Buffer) {
 		t.Fatal(err)
 	}
 	out := &bytes.Buffer{}
-	u := &Updater{Dir: m.dir, Source: m, Service: m, Out: out, Answer: 150 * time.Millisecond, Steady: 10 * time.Millisecond, Poll: time.Millisecond,
+	u := &Updater{Dir: m.dir, Source: m, Service: m, Out: out, Answer: 150 * time.Millisecond, Steady: 10 * time.Millisecond, Poll: time.Millisecond, Reads: m.reads,
 		Quiet: func() (func(), error) {
 			if m.busy != nil {
 				return nil, m.busy
@@ -82,6 +83,13 @@ func (m *machine) start() {
 		m.Fatal(err)
 	}
 	m.running = strings.TrimPrefix(link, prefix)
+}
+
+func (m *machine) reads(_ context.Context, binary string) error {
+	if m.illegible != "" && binary == filepath.Join(m.dir, prefix+m.illegible) {
+		return errors.New("apps.demo.allow.new: campo desconhecido")
+	}
+	return nil
 }
 
 const (
@@ -264,4 +272,24 @@ func TestThePreviousOneIsNeverThrownAway(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.is("after going back", commit("a"), commit("b"))
+}
+
+// Going back to a homelab that cannot read the list would leave every command
+// refusing to work.
+func TestHomelabThatCannotReadTheList(t *testing.T) {
+	m, u, out := newMachine(t)
+	ctx := context.Background()
+	if err := u.Update(ctx, commit("b")); err != nil {
+		t.Fatal(err)
+	}
+	m.is("before", commit("b"), commit("a"))
+	signals := len(m.signals)
+	m.illegible = commit("a")
+	fails(t, u.Previous(ctx), "aaaaaaaaaaaa nao serve para esta maquina agora, e nada mudou", "allow.new")
+	m.illegible = commit("c")
+	fails(t, u.Update(ctx, commit("c")), "nada mudou", "allow.new")
+	m.is("after", commit("b"), commit("a"))
+	if len(m.signals) != signals || strings.Contains(out.String(), "trocando bbbb") {
+		t.Errorf("the service was touched: %v\n%s", m.signals, out)
+	}
 }

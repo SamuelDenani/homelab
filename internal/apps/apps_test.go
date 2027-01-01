@@ -45,6 +45,7 @@ apps:
       gpu: true
       names: [shared-data]
       public: [demo-front]
+      catalog: true
 `
 
 func TestFullList(t *testing.T) {
@@ -60,7 +61,7 @@ func TestFullList(t *testing.T) {
 			Repo: "someone/demo-broker", Path: "deploy", SecretsProject: &shared, Manual: true,
 			Allow: manifest.Allow{
 				LANPorts: []int{1883}, HostPaths: []string{"/srv/media"}, Devices: []string{"/dev/net/tun"},
-				CapAdd: []string{"NET_ADMIN"}, GPU: true, Names: []string{"shared-data"}, Public: []string{"demo-front"},
+				CapAdd: []string{"NET_ADMIN"}, GPU: true, Names: []string{"shared-data"}, Public: []string{"demo-front"}, Catalog: true,
 			},
 		},
 	}}
@@ -118,6 +119,7 @@ func TestProblems(t *testing.T) {
 			[]string{"apps.demo-broker.allow.host_paths[0]: " + never, "apps.demo-broker.allow.host_paths[1]: " + never,
 				"apps.demo-broker.allow.host_paths[2]: " + never, "apps.demo-broker.allow.host_paths[3]: " + never,
 				"apps.demo-broker.allow.host_paths[4]: " + never}},
+		{"catalog that is not a flag", "catalog: true", "catalog: 1", []string{"apps.demo-broker.allow.catalog: precisa ser true ou false"}},
 		{"gpu that is not a flag", "gpu: true", "gpu: all", []string{"apps.demo-broker.allow.gpu: precisa ser true ou false"}},
 		{"list that is not one", "[NET_ADMIN]", "NET_ADMIN", []string{"apps.demo-broker.allow.cap_add: precisa ser uma lista"}},
 		{"public with a dot", "[demo-front]", "[demo.example.test]",
