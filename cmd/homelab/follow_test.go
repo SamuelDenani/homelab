@@ -67,6 +67,8 @@ func (s *slow) DeployCommit(context.Context, string, string, string) error { ret
 func (s *slow) Note(string, string, string) error                          { return nil }
 func (s *slow) Unfollow(string) error                                      { return nil }
 func (*slow) Reports() ([]deploy.Report, error)                            { return nil, nil }
+func (*slow) Unrouted(context.Context, string) ([]string, error)           { return nil, nil }
+func (*slow) Route(context.Context, string, string) error                  { return nil }
 func (*slow) SetIssue(string, *deploy.Issue) error                         { return nil }
 
 // Whatever ends the daemon, the round in course ends first.
@@ -94,6 +96,24 @@ func TestUsageListsFollow(t *testing.T) {
 	for _, want := range []string{"  homelab follow <app> [--off]", "  homelab follow --once", "  homelab daemon [--list"} {
 		if !slices.ContainsFunc(lines, func(line string) bool { return strings.HasPrefix(line, want) }) {
 			t.Errorf("usage does not mention %q", want)
+		}
+	}
+}
+
+func TestRouteArguments(t *testing.T) {
+	for _, args := range []string{"--off", "a b", "a --other", "a --off --off", "--apps", "a --apps --off"} {
+		if err := dispatch(append([]string{"route"}, strings.Fields(args)...)); err == nil || !strings.Contains(err.Error(), "uso: homelab route") {
+			t.Errorf("route %q: err = %v", args, err)
+		}
+	}
+	root := t.TempDir()
+	t.Setenv("HOMELAB_ROOT", root)
+	if err := os.WriteFile(filepath.Join(root, "apps.yml"), []byte("domain: example.test\napps: {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for args, want := range map[string]string{"": "nao diz qual e o Caddy", "demo": "nao diz qual e o Caddy", "demo --off": "nao tem endereco nesta maquina", "demo --apps /nowhere": "a lista de apps tem erro"} {
+		if err := dispatch(append([]string{"route"}, strings.Fields(args)...)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("route %q: err = %v", args, err)
 		}
 	}
 }

@@ -114,7 +114,7 @@ func (r *report) load(ctx context.Context, dir string) *Manifest {
 	if r.entry != nil && !r.entry.SecretsProject && len(m.Secrets)+len(m.OptionalSecrets) > 0 {
 		r.add("secrets", "o app lista segredo, mas a lista de apps nao tem o secrets_project dele")
 	}
-	r.refusals(ctx, file, root, project, listed)
+	r.refusals(ctx, file, root, project, listed, m.Web)
 	return m
 }
 

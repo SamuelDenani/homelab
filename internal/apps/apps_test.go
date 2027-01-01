@@ -29,6 +29,7 @@ const full = `domain: example.test
 secrets_projects:
   core: { id: 00000000-0000-0000-0000-000000000001 }
   shared: { id: 00000000-0000-0000-0000-000000000002, prefixed: true }
+gateway: { project: home-gateway, service: caddy, port: 8443 }
 apps:
   demo-app: { repo: someone/demo-app }
   demo-broker:
@@ -53,7 +54,7 @@ func TestFullList(t *testing.T) {
 	}
 	core := SecretsProject{Name: "core", ID: "00000000-0000-0000-0000-000000000001"}
 	shared := SecretsProject{Name: "shared", ID: "00000000-0000-0000-0000-000000000002", Prefixed: true}
-	want := &List{Domain: "example.test", SecretsProjects: map[string]SecretsProject{"core": core, "shared": shared}, Apps: map[string]App{
+	want := &List{Domain: "example.test", Gateway: &Gateway{Project: "home-gateway", Service: "caddy", Port: 8443}, SecretsProjects: map[string]SecretsProject{"core": core, "shared": shared}, Apps: map[string]App{
 		"demo-app": {Repo: "someone/demo-app", Path: "."},
 		"demo-broker": {
 			Repo: "someone/demo-broker", Path: "deploy", SecretsProject: &shared, Manual: true,
@@ -152,5 +153,23 @@ func TestSecretName(t *testing.T) {
 	}
 	if got := (SecretsProject{Prefixed: true}).SecretName("demo-broker", "API_TOKEN"); got != "DEMO_BROKER__API_TOKEN" {
 		t.Errorf("prefixed = %q", got)
+	}
+}
+
+func TestGatewayProblems(t *testing.T) {
+	const name = "precisa ser o nome que o Compose usa: letras, numeros, ponto, hifen e _"
+	for gateway, want := range map[string][]string{
+		"x":  {"gateway: precisa ser um bloco de campos"},
+		"{}": {"gateway.project: obrigatorio", "gateway.service: obrigatorio", "gateway.port: obrigatorio"},
+		"{ project: a b, service: 'c=d', port: 0, host: x }": {"gateway.host: campo desconhecido", "gateway.project: " + name, "gateway.service: " + name, "gateway.port: precisa ser um numero de 1 a 65535"},
+		"{ project: a, service: c, port: '8443' }":           {"gateway.port: precisa ser um numero de 1 a 65535"},
+		"{ project: a, service: c, port: 65536 }":            {"gateway.port: precisa ser um numero de 1 a 65535"},
+	} {
+		if _, got := load(t, "domain: example.test\ngateway: "+gateway+"\napps: {}\n"); !slices.Equal(got, want) {
+			t.Errorf("%s: %q, want %q", gateway, got, want)
+		}
+	}
+	if list, got := load(t, "domain: example.test\napps: {}\n"); got != nil || list.Gateway != nil {
+		t.Errorf("without one: %+v, %q", list.Gateway, got)
 	}
 }

@@ -380,6 +380,9 @@ func (d *Deployer) ListFollowed(appsFile string) error {
 			if last := lastTry(s); last != "" {
 				parts = append(parts, last)
 			}
+			if r := s.Route; r != nil && r.Reason != "" {
+				parts = append(parts, r.trouble())
+			}
 		}
 		fmt.Fprintf(d.Out, "%s: %s\n", key, strings.Join(parts, ", "))
 	}
@@ -398,9 +401,14 @@ func lastTry(s *State) string {
 	if reason == "" {
 		return ""
 	}
+	return fmt.Sprintf("ultima tentativa %s em %s: %s", short(commit), at.Local().Format("2006-01-02 15:04"), oneLine(reason))
+}
+
+// oneLine keeps a reason short enough for a list.
+func oneLine(reason string) string {
 	reason = strings.Join(strings.Fields(reason), " ")
 	if text := []rune(reason); len(text) > 200 {
 		reason = string(text[:200]) + "..."
 	}
-	return fmt.Sprintf("ultima tentativa %s em %s: %s", short(commit), at.Local().Format("2006-01-02 15:04"), reason)
+	return reason
 }

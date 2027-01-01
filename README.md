@@ -19,6 +19,11 @@
 - Um commit que falhou não é tentado de novo até haver commit novo, lista nova ou um `homelab deploy` à mão. GitHub ou Bitwarden fora do ar só adiam.
 - Um commit novo que constrói a mesma versão que caiu na troca, como um que só mexe em texto, também não é tentado: o app não sai do ar outra vez pelo mesmo motivo. Variável ou lista que mudou conta como outra versão; só um segredo que mudou, não, então aí é `homelab deploy`.
 - Quando a `main` de um app ligado falha de vez, o daemon abre a issue `Homelab: deploy de <app> falhou` no repo da lista (`--list`), comenta a cada outro commit que falha e fecha quando um sobe. Só escreve se esse repo for privado, e nada mais é escrito no GitHub.
+- Com `gateway: { project, service, port }` na lista de apps, que diz qual container é o Caddy da máquina, um app com `web` no cadastro abre em `https://<host>.<domínio>` no primeiro deploy. O `homelab` escreve só `routes/<app>.caddy`, e cada rota importa o trecho `homelab_app`, que o dono do Caddy define e que diz quem pode entrar.
+- Essa rota só fica se um aparelho da tailnet abre o endereço e uma conexão sem identificação recebe 403. Se o Caddy recusa a configuração ou a prova não passa, volta a rota de antes. O app continua no ar, e o serviço tenta de novo sozinho.
+- `homelab route` mostra o endereço de cada app, e por que um não tem. `homelab route <app>` confere de novo agora, e `homelab route <app> --off` tira o endereço até você pedir de novo.
+- O compose do app recebe o próprio endereço em `HOMELAB_WEB_HOST`, ou nada se ele não tem um. Não precisa estar no cadastro.
+- Com `web.port`, o service precisa publicar essa porta em `127.0.0.1`, com número fixo. O `homelab check` cobra.
 - `homelab resume <app>` libera de novo o deploy de um app parado.
 - Os apps, o estado e a lista ficam em `/var/lib/homelab`. `HOMELAB_ROOT` troca essa pasta, para uma máquina onde ninguém criou a padrão, que pede `sudo`.
 - `./install.sh --root <pasta> --credential <arquivo.cred> --list <dono/nome> --list-path <arquivo>` instala o daemon como serviço do systemd, do commit em que este clone está. Pede a senha do `sudo` uma vez, não muda app nenhum, e desfaz tudo se o serviço não responder. O token do Bitwarden chega cifrado, por `systemd-creds` com o nome `bws-access-token`.

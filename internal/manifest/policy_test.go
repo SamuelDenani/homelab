@@ -201,6 +201,8 @@ func TestRefusedWhateverTheListSays(t *testing.T) {
 			[]string{`services.app.user: usa "LISTED", que vem do cadastro: ` + freeFieldsText}},
 		{"host id in a name", image + "volumes: [data:/data]", `volumes: { data: { name: "demo-app_${HOMELAB_HOST_ID}" } }`,
 			[]string{`volumes.data.name: usa "HOMELAB_HOST_ID", que vem do cadastro: ` + freeFieldsText}},
+		{"its own address in a name", image + "volumes: [data:/data]", `volumes: { data: { name: "demo-app_${HOMELAB_WEB_HOST}" } }`,
+			[]string{`volumes.data.name: usa "HOMELAB_WEB_HOST", que vem do cadastro: ` + freeFieldsText}},
 		{"listed variable in build", `build: { context: ., target: "${LISTED}" }`, "",
 			[]string{`services.app.build.target: usa "LISTED", que vem do cadastro: ` + freeFieldsText}},
 		{"label written by a missing variable", image + `labels: ["${EXTRA:+x}homelab.auth=none"]`, "", []string{"services.app.labels: " + label}},

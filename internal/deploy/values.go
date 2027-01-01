@@ -46,7 +46,11 @@ func (a *app) fill(ctx context.Context, up, back *release) error {
 		return err
 	}
 	for _, r := range releases {
-		r.setEnv(a.Hostname, a.secret)
+		webHost := ""
+		if a.gateway != nil && r.manifest.Web != nil {
+			webHost = r.manifest.Web.Host + "." + a.domain
+		}
+		r.setEnv(a.Hostname, webHost, a.secret)
 	}
 
 	if up != nil {
@@ -144,14 +148,18 @@ func (a *app) fetchConfig(ctx context.Context, r *release) (missing []string, er
 }
 
 // setEnv writes what the version's compose file sees, and nothing else: each
-// name comes only from the source its list says.
-func (r *release) setEnv(hostname string, secrets map[string]string) {
+// name comes only from the source its list says. webHost is empty for an app
+// without an address, which then does not get the variable at all.
+func (r *release) setEnv(hostname, webHost string, secrets map[string]string) {
 	host := sha256.Sum256([]byte(hostname))
 	r.env = []string{
 		"HOMELAB_HOST_ID=" + hex.EncodeToString(host[:])[:12],
 		// The attestation Docker adds by default gives the same build another
 		// id every time, and every container would be recreated.
 		"BUILDX_NO_DEFAULT_ATTESTATIONS=1",
+	}
+	if webHost != "" {
+		r.env = append(r.env, "HOMELAB_WEB_HOST="+webHost)
 	}
 	add := func(values map[string]string, lists ...[]string) {
 		for _, name := range slices.Concat(lists...) {

@@ -117,6 +117,7 @@ type modelService struct {
 		HostIP    string `json:"host_ip"`
 		Published string `json:"published"`
 		Target    int    `json:"target"`
+		Protocol  string `json:"protocol"`
 	} `json:"ports"`
 	SecurityOpt []string `json:"security_opt"`
 	Volumes     []struct {
@@ -136,7 +137,7 @@ type deviceRequest struct {
 // refusals runs every rule and leaves what it found sorted by field. The fields
 // and the variables are checked on the raw reading, so they are reported even
 // when Compose refuses the rest.
-func (r *report) refusals(ctx context.Context, file, root string, p *project, listed map[string]string) {
+func (r *report) refusals(ctx context.Context, file, root string, p *project, listed map[string]string, web *Web) {
 	first := len(r.problems)
 	defer func() {
 		slices.SortFunc(r.problems[first:], Problem.compare)
@@ -175,6 +176,7 @@ func (r *report) refusals(ctx context.Context, file, root string, p *project, li
 	for name, s := range c.model.Services {
 		c.service(ctx, name, s)
 	}
+	c.webPort(web)
 	c.volumes()
 	c.networks()
 	c.files("secrets", c.model.Secrets)
@@ -186,7 +188,7 @@ func (r *report) refusals(ctx context.Context, file, root string, p *project, li
 // that goes live. A required variable that is in no list is already a problem,
 // and gets a value only so that Compose can go on and show the rest.
 func (c *policy) values(p *project) []string {
-	names := map[string]bool{hostIDVariable: true}
+	names := map[string]bool{hostIDVariable: true, webHostVariable: true}
 	for name := range c.listed {
 		names[name] = !reservedVariable(name)
 	}
@@ -312,13 +314,13 @@ func argNames(args any) map[string]bool {
 	return names
 }
 
-// uses returns the variables of the lists, and the host id, that appear in any
+// uses returns the variables of the lists, and those of the homelab, that appear in any
 // text inside v.
 func (c *policy) uses(v any) map[string]bool {
 	found := map[string]bool{}
 	eachText(v, func(text string) {
 		for _, match := range variableUse.FindAllStringSubmatch(text, -1) {
-			if name := match[1]; c.listed[name] != "" || name == hostIDVariable {
+			if name := match[1]; c.listed[name] != "" || name == hostIDVariable || name == webHostVariable {
 				found[name] = true
 			}
 		}
@@ -409,6 +411,25 @@ func (c *policy) service(ctx context.Context, name string, s modelService) {
 			c.refuse(field("volumes"), "o tipo %s, em %s, nao e aceito", plain(v.Type), plain(v.Target))
 		}
 	}
+}
+
+// webPort wants the port of web on the loopback, where the gateway looks for it.
+// A random one changes when the machine restarts, and nobody would notice that
+// the address leads to another place.
+func (c *policy) webPort(web *Web) {
+	if web == nil || web.Port == 0 {
+		return
+	}
+	s, ok := c.model.Services[web.Service]
+	if !ok {
+		return // which was already said
+	}
+	for _, port := range s.Ports {
+		if number, err := strconv.Atoi(port.Published); err == nil && number > 0 && port.HostIP == "127.0.0.1" && port.Target == web.Port && port.Protocol == "tcp" {
+			return
+		}
+	}
+	c.add("web.port", "o service %q precisa publicar a porta %d em 127.0.0.1, com numero fixo, como 127.0.0.1:%d:%d", web.Service, web.Port, web.Port, web.Port)
 }
 
 func (c *policy) build(field, buildContext, dockerfile string, additional map[string]string) {

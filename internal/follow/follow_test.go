@@ -189,6 +189,9 @@ type machine struct {
 	issue    *deploy.Issue // of the first app
 	quiet    bool          // the first app is not followed
 	save     error
+	unrouted []string
+	routed   []string
+	routing  map[string]error
 }
 
 // Reports tells of the first app what the deploy would.
@@ -198,6 +201,13 @@ func (m *machine) Reports() ([]deploy.Report, error) {
 	}
 	a := m.apps[0]
 	return []deploy.Report{{Key: a.Key, On: !m.quiet, Commit: a.Commit, Failure: a.Failure, Issue: m.issue}}, nil
+}
+
+func (m *machine) Unrouted(context.Context, string) ([]string, error) { return m.unrouted, nil }
+
+func (m *machine) Route(_ context.Context, key, _ string) error {
+	m.routed = append(m.routed, key)
+	return m.routing[key]
 }
 
 func (m *machine) SetIssue(_ string, issue *deploy.Issue) error {
@@ -547,4 +557,41 @@ func TestPanicDoesNotEndTheDaemon(t *testing.T) {
 	if tries != 2 || !strings.Contains(r.log.String(), "boom") {
 		t.Errorf("%d tries", tries)
 	}
+}
+
+// The address of an app has a wait of its own, and is looked at whether or not
+// the app is followed, or the list comes from anywhere.
+func TestAddressesThatAreNotRight(t *testing.T) {
+	r := newRound(t, "  demo: { repo: someone/demo }\n")
+	routed := func(what string, want ...string) {
+		t.Helper()
+		if !slices.Equal(r.m.routed, want) {
+			t.Errorf("%s: %q, want %q", what, r.m.routed, want)
+		}
+		r.m.routed = nil
+	}
+	r.after(0)
+	routed("nothing wrong")
+	r.m.unrouted = []string{"demo", "gone"}
+	r.m.routing = map[string]error{"demo": errors.New("o nome nao existe"), "gone": &deploy.Busy{Key: "gone"}}
+	r.after(2)
+	routed("the first time", "demo", "gone")
+	r.after(2)
+	routed("two minutes later", "demo", "gone")
+	r.after(2)
+	routed("waiting", "gone")
+	r.after(2)
+	routed("four minutes later", "demo", "gone")
+	if said := strings.Count(r.log.String(), "o endereco dele nao"); said != 1 {
+		t.Errorf("said %d times:\n%s", said, &r.log)
+	}
+	if strings.Contains(r.log.String(), routeOf) {
+		t.Error("the log has a key that is not one of an app")
+	}
+	r.m.unrouted = nil // a deploy by hand fixed it
+	r.after(2)
+	routed("nothing wrong again")
+	r.m.unrouted = []string{"demo"}
+	r.after(2)
+	routed("wrong once more", "demo")
 }
