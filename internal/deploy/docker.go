@@ -231,6 +231,8 @@ type container struct {
 		Image  string
 		Env    []string
 		Labels map[string]string
+		// StopTimeout is `stop_grace_period`, nil when the app says none.
+		StopTimeout *int
 	}
 	Mounts []struct {
 		Type, Name, Source, Destination string

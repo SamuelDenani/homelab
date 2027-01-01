@@ -40,11 +40,21 @@ func (d *Deployer) Heal(ctx context.Context, key string, ids []string) (services
 		}
 	}
 	for _, c := range append(turn, behind...) {
-		if _, restartErr := a.docker(ctx, nil, "restart", c.ID); restartErr != nil {
+		if _, restartErr := a.docker(ctx, nil, c.restart()...); restartErr != nil {
 			err = errors.Join(err, restartErr)
 			continue
 		}
 		services = append(services, c.service())
 	}
 	return services, err
+}
+
+// restart gives the time to stop that the app asks for, but never none: then
+// Docker 29 may take the files of the container away after it is back, and it
+// runs with nobody able to enter it, not even its health check.
+func (c container) restart() []string {
+	if c.Config.StopTimeout != nil && *c.Config.StopTimeout == 0 {
+		return []string{"restart", "-t", "1", c.ID}
+	}
+	return []string{"restart", c.ID}
 }

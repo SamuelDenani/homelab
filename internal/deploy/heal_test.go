@@ -98,3 +98,21 @@ func TestWhatIsStoppedStaysStopped(t *testing.T) {
 		t.Errorf("entry = %+v", e)
 	}
 }
+
+// With no time at all to stop, most restarts left a container that runs and
+// that nobody can enter.
+func TestRestartWithNoTimeToStop(t *testing.T) {
+	w := newWorld(t)
+	w.first()
+	a, err := w.d.open(w.key)
+	w.must(err)
+	defer a.close()
+	all, err := a.containers(context.Background())
+	w.must(err)
+	for try := range 10 {
+		docker(all[0].restart()...)
+		if got := w.cat("app", "/conf/text"); got != "one" {
+			t.Fatalf("after restart %d: %s", try+1, got)
+		}
+	}
+}
