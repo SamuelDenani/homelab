@@ -189,7 +189,7 @@ func (g *gate) ask(host, from string, headers ...string) (int, string) {
 		return 0, err.Error()
 	}
 	defer conn.Close()
-	fmt.Fprintf(conn, "GET / HTTP/1.1\r\nHost: %s.example.test\r\nConnection: close\r\n%s\r\n", host, strings.Join(append(headers, ""), "\r\n"))
+	fmt.Fprintf(conn, "GET / HTTP/1.1\r\nHost: %s.example.test\r\nConnection: close\r\nSec-Fetch-Site: none\r\n%s\r\n", host, strings.Join(append(headers, ""), "\r\n"))
 	out, err := http.ReadResponse(bufio.NewReader(conn), nil)
 	if err != nil {
 		return 0, err.Error()

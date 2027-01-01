@@ -22,7 +22,7 @@ func main() {
 			_ = os.WriteFile("/data/first", b, 0o644)
 		}
 		time.Sleep(time.Hour)
-	case "web": // on a port, or on a socket: tells the version and who is asking, and echoes what an upgrade sends
+	case "web": // on a port, or on a socket: tells a browser the version and who is asking, and echoes what an upgrade sends
 		network := "tcp"
 		if strings.HasPrefix(os.Args[2], "/") {
 			network = "unix"
@@ -77,6 +77,10 @@ func main() {
 
 func web(w http.ResponseWriter, r *http.Request) {
 	if r.Header.Get("Upgrade") == "" {
+		if r.Header.Get("Sec-Fetch-Site") != "none" { // some apps show a page to nobody else
+			http.Error(w, "only for a browser", http.StatusForbidden)
+			return
+		}
 		version, _ := os.ReadFile("/version")
 		fmt.Fprintf(w, "%s host=%s login=%s other=%s", version, r.Host, r.Header.Get("Tailscale-User-Login"), r.Header.Get("Tailscale-User-Name"))
 		return
