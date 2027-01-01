@@ -17,6 +17,7 @@ type Allow struct {
 	GPU       bool
 	Names     []string // fixed names of volumes, networks and containers
 	Public    []string // front.host values that may go to the internet
+	Catalog   bool     // reads how every app of the machine is
 }
 
 // Entry is what the app list says about the app being read.

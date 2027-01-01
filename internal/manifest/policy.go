@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"homelab/internal/paths"
 )
 
 // An app may only use what is listed here. Anything else is refused, so a
@@ -149,6 +151,7 @@ func (r *report) refusals(ctx context.Context, file, root string, p *project, li
 	c.fields()
 	misplaced := c.variables()
 	c.bakedSecrets()
+	c.catalogUses(filepath.Dir(file))
 
 	// Compose opens a label_file while it reads the project, and would report
 	// or merge in lines of a file from anywhere on the machine.
@@ -197,7 +200,7 @@ func (c *policy) values(p *project) []string {
 			names[name] = true
 		}
 	}
-	var env []string
+	env := []string{catalogVariable + "=" + paths.CatalogDir()}
 	for _, name := range slices.Sorted(maps.Keys(names)) {
 		if names[name] {
 			env = append(env, name+"=1")
@@ -294,6 +297,58 @@ func (c *policy) isSecret(name string) bool {
 func (c *policy) bakedSecret(service, name string) {
 	c.refuse("services."+plain(service)+".build.args",
 		"usa %q, que e segredo e ficaria gravado na imagem: use build.secrets", name)
+}
+
+// catalogSource is how an app names the folder of the catalog. The folder of the
+// repo is what it gets where there is none.
+var catalogSource = regexp.MustCompile(`^\$\{` + catalogVariable + `:-(\./[A-Za-z0-9_./-]+)\}$`)
+
+// catalogUses wants the variable of the catalog to be the whole source of a
+// mount. The reading that follows has it always set, while an app that lost the
+// permission goes up without it: in any other place, nobody would have seen what
+// goes live then.
+func (c *policy) catalogUses(dir string) {
+	refuse := func(field string, v any) {
+		eachText(v, func(text string) {
+			for _, match := range variableUse.FindAllStringSubmatch(text, -1) {
+				if match[1] == catalogVariable {
+					c.refuse(field, "%s so pode ser a origem inteira de uma montagem, como ${%s:-./vazia}:/catalog:ro, com uma pasta do repo no lugar de ./vazia", catalogVariable, catalogVariable)
+				}
+			}
+		})
+	}
+	for key, top := range c.raw {
+		if key != "services" && !strings.HasPrefix(key, "x-") {
+			refuse(plain(key), top)
+		}
+	}
+	for name, s := range mappings(c.raw["services"]) {
+		for field, v := range s {
+			path := "services." + plain(name) + "." + plain(field)
+			mounts, ok := v.([]any)
+			if field != "volumes" || !ok {
+				refuse(path, v)
+				continue
+			}
+			for _, mount := range mounts {
+				m, _ := mount.(map[string]any)
+				source, _ := m["source"].(string)
+				// Compose puts the folder of the file before the source of the
+				// long form, as if it were a relative path.
+				match := catalogSource.FindStringSubmatch(strings.TrimPrefix(source, dir+string(filepath.Separator)))
+				if match == nil {
+					refuse(path, mount)
+					continue
+				}
+				c.inside(path, filepath.Join(dir, match[1]))
+				for key, v := range m {
+					if key != "source" {
+						refuse(path, v)
+					}
+				}
+			}
+		}
+	}
 }
 
 // argNames reads the names of build.args that have a value in the file.
@@ -471,6 +526,10 @@ func (c *policy) bind(field, path string, readOnly bool, options map[string]any)
 		}
 	}
 	switch {
+	case isCatalog(path) && !readOnly:
+		c.refuse(field, "o catalogo dos apps so pode ser montado com :ro")
+	case isCatalog(path):
+		c.need(func(a Allow) bool { return a.Catalog }, "catalog: true", field, "le o catalogo dos apps")
 	case holdsProtected(path):
 		c.refuse(field, "%s da acesso a maquina inteira e nunca e liberado", plain(clean))
 	case inRepo(c.root, path):

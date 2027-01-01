@@ -14,6 +14,7 @@ import (
 const (
 	hostIDVariable   = "HOMELAB_HOST_ID"  // provided by the homelab itself, like the next one
 	webHostVariable  = "HOMELAB_WEB_HOST" // the whole address of the app, or nothing without one
+	catalogVariable  = "HOMELAB_CATALOG"  // the folder of the catalog, only for an app that may read it
 	profilesVariable = "COMPOSE_PROFILES" // read by Compose, never by the file
 )
 

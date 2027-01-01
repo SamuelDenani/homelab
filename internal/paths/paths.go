@@ -46,4 +46,9 @@ func VarDir() string {
 	return "/var/lib/homelab"
 }
 
+// CatalogDir holds the one file that tells how each app is, and is all that an
+// app may ever see of VarDir. Who mounts it holds the folder itself, so it is
+// made once and never again.
+func CatalogDir() string { return filepath.Join(VarDir(), "catalog") }
+
 func AppsFile() string { return filepath.Join(VarDir(), "apps.yml") }
