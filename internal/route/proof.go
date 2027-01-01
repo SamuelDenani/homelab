@@ -44,8 +44,19 @@ func (a answer) opens() bool {
 // lets tells whether a device that nobody knows got past the snippet.
 func (a answer) lets() bool { return a.code != 0 && a.code != closed && a.code != noApp }
 
-// ask sends one request to Caddy on the loopback, saying that it comes from the
-// device, by the header of the PROXY protocol, or saying nothing.
+// asBrowser is what a browser says of itself when somebody opens an address.
+// An app may refuse a page to whoever does not say it, with the same 403 as the
+// snippet.
+var asBrowser = map[string]string{
+	"Accept":         "text/html,*/*",
+	"Sec-Fetch-Dest": "document",
+	"Sec-Fetch-Mode": "navigate",
+	"Sec-Fetch-Site": "none",
+}
+
+// ask opens the name through Caddy on the loopback, the way a browser does,
+// saying that it comes from the device, by the header of the PROXY protocol, or
+// saying nothing.
 func (g *Gateway) ask(ctx context.Context, name string, device netip.Addr) answer {
 	ctx, cancel := context.WithTimeout(ctx, g.Timeout)
 	defer cancel()
@@ -61,6 +72,9 @@ func (g *Gateway) ask(ctx context.Context, name string, device netip.Addr) answe
 	in, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+name+"/", nil)
 	if err != nil {
 		return answer{err: err}
+	}
+	for header, value := range asBrowser {
+		in.Header.Set(header, value)
 	}
 	client := http.Client{
 		Transport:     &http.Transport{DialContext: dial, DisableKeepAlives: true, TLSClientConfig: &tls.Config{RootCAs: g.Roots}},
