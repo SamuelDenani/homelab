@@ -73,6 +73,8 @@ func TestHowAnAppIs(t *testing.T) {
 		versionIsGone bool
 	}{
 		"up":                       {state: State{Versions: version()}, containers: well, want: Running, up: true},
+		"title with nothing in it": {state: State{Versions: version(func(v *Version) { v.Title = " :\n" })}, containers: well, want: Running, up: true, title: "demo"},
+		"taken out, no title":      {state: State{Removal: &Removal{Done: true, Title: ":"}}, want: Waiting, title: "demo", versionIsGone: true},
 		"before its first answer":  {state: State{Versions: version()}, containers: was("running", "Up 2 seconds (health: starting)"), want: Running, up: true},
 		"swap going on":            {key: "busy", state: State{Versions: version(), Swap: &Swap{Commit: next}, Failure: fell}, containers: was("exited", "Exited (1) now"), want: Deploying},
 		"swap cut short":           {state: State{Versions: version(), Swap: &Swap{Commit: next}}, containers: well, want: Failed, up: true, reason: "a troca para 9f9f9f9f9f9f parou no meio, e ainda nao foi desfeita"},

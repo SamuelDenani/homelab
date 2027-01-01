@@ -204,16 +204,17 @@ func (d *Deployer) entryOf(key string, s *State, list *apps.List, mine []Contain
 	down := ""
 	switch {
 	case v != nil:
-		e.Title, e.About = orElse(v.Title, key), v.About
+		e.Title, e.About = v.Title, v.About
 		e.Version, e.DeployedAt = short(v.Commit), &v.DeployedAt
 		e.Up, down = well(v, mine)
 		if r := s.Route; r != nil && r.Text != "" {
 			e.URL = "https://" + r.Name
 		}
 	case s.Removal != nil:
-		e.Title, e.About = orElse(s.Removal.Title, key), s.Removal.About
+		e.Title, e.About = s.Removal.Title, s.Removal.About
 	}
-	e.Title, e.About = firstLine(e.Title), firstLine(e.About)
+	// A title like ":" has nothing left in it, and who reads the catalog wants one.
+	e.Title, e.About = orElse(firstLine(e.Title), key), firstLine(e.About)
 
 	var busy *Busy
 	tried := ""
