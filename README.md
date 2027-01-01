@@ -17,6 +17,8 @@
 - `homelab follow <app>` liga isso para um app, e nada se liga sozinho: mudar a lista não basta. `homelab follow <app> --off` desliga, `homelab follow` mostra cada app e por que a última versão não subiu, e `homelab follow --once` faz uma rodada só.
 - A cada rodada o serviço também desfaz a troca que parou no meio de qualquer app, ligado ou não.
 - Um commit que falhou não é tentado de novo até haver commit novo, lista nova ou um `homelab deploy` à mão. GitHub ou Bitwarden fora do ar só adiam.
+- Um commit novo que constrói a mesma versão que caiu na troca, como um que só mexe em texto, também não é tentado: o app não sai do ar outra vez pelo mesmo motivo. Variável ou lista que mudou conta como outra versão; só um segredo que mudou, não, então aí é `homelab deploy`.
+- Quando a `main` de um app ligado falha de vez, o daemon abre a issue `Homelab: deploy de <app> falhou` no repo da lista (`--list`), comenta a cada outro commit que falha e fecha quando um sobe. Só escreve se esse repo for privado, e nada mais é escrito no GitHub.
 - `homelab resume <app>` libera de novo o deploy de um app parado.
 - Os apps, o estado e a lista ficam em `/var/lib/homelab`. `HOMELAB_ROOT` troca essa pasta, para uma máquina onde ninguém criou a padrão, que pede `sudo`.
 - `./install.sh --root <pasta> --credential <arquivo.cred> --list <dono/nome> --list-path <arquivo>` instala o daemon como serviço do systemd, do commit em que este clone está. Pede a senha do `sudo` uma vez, não muda app nenhum, e desfaz tudo se o serviço não responder. O token do Bitwarden chega cifrado, por `systemd-creds` com o nome `bws-access-token`.

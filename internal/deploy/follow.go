@@ -55,6 +55,24 @@ type Follow struct {
 	Commit string    `json:"commit,omitempty"` // the last one that was looked at
 	Reason string    `json:"reason,omitempty"` // why it is not up; empty when it is
 	At     time.Time `json:"at,omitzero"`
+	Issue  *Issue    `json:"issue,omitempty"`
+}
+
+// Issue is the one that is open because of a version that did not go up.
+type Issue struct {
+	Number int    `json:"number"`
+	Commit string `json:"commit"`       // the last one it tells about
+	Up     bool   `json:"up,omitempty"` // it tells that the commit is up, and is about to be closed
+}
+
+// Report is what an issue may have to tell about an app.
+type Report struct {
+	Key     string
+	On      bool   // followed: only then does a failure become an issue
+	Commit  string // that is up
+	Halfway bool   // going back to it is not over
+	Failure *Failure
+	Issue   *Issue
 }
 
 // Followed is what a round has to know about an app.
@@ -178,6 +196,31 @@ func (d *Deployer) Following() ([]Followed, error) {
 		on = append(on, Followed{Key: key, Commit: s.current().Commit, Paused: s.Paused, Failure: s.Failure})
 	}
 	return on, nil
+}
+
+// Reports lists the apps that are followed, and those that left an issue behind.
+func (d *Deployer) Reports() ([]Report, error) {
+	states, err := d.states()
+	if err != nil {
+		return nil, err
+	}
+	var reports []Report
+	for _, key := range slices.Sorted(maps.Keys(states)) {
+		s := states[key]
+		if s.Follow == nil || !s.Follow.On && s.Follow.Issue == nil || s.current() == nil {
+			continue
+		}
+		reports = append(reports, Report{Key: key, On: s.Follow.On, Commit: s.current().Commit, Halfway: s.Swap != nil, Failure: s.Failure, Issue: s.Follow.Issue})
+	}
+	return reports, nil
+}
+
+// SetIssue keeps which issue is open about the app, or nil for none.
+func (d *Deployer) SetIssue(key string, issue *Issue) error {
+	return d.follow(key, func(f *Follow) bool {
+		f.Issue = issue
+		return true
+	})
 }
 
 // Interrupted lists the apps with a swap that did not get to its end, followed

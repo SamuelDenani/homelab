@@ -66,6 +66,8 @@ func (s *slow) Recover(context.Context, string, string) error              { ret
 func (s *slow) DeployCommit(context.Context, string, string, string) error { return nil }
 func (s *slow) Note(string, string, string) error                          { return nil }
 func (s *slow) Unfollow(string) error                                      { return nil }
+func (*slow) Reports() ([]deploy.Report, error)                            { return nil, nil }
+func (*slow) SetIssue(string, *deploy.Issue) error                         { return nil }
 
 // Whatever ends the daemon, the round in course ends first.
 func TestTheDaemonWaitsForTheRound(t *testing.T) {

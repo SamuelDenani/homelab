@@ -74,6 +74,7 @@ type app struct {
 	state   *State
 	known   bool              // the state file exists
 	swapped bool              // this command got as far as the swap
+	byHand  bool              // somebody asked for this, and sees how it ends
 	asked   map[string]bool   // secrets already looked for, by variable
 	secret  map[string]string // the ones that were found
 	hidden  []string          // to hide from what Docker says
@@ -160,6 +161,7 @@ func (d *Deployer) deploy(ctx context.Context, key, appsFile, only string) error
 			return ErrNotFollowed
 		}
 	}
+	a.byHand = only == ""
 	if err := a.undoInterrupted(ctx); err != nil {
 		return err
 	}
@@ -192,8 +194,19 @@ func (a *app) giveUp(commit string, err error) error {
 	if !errors.As(err, &f) || a.swapped || !a.known {
 		return err
 	}
-	a.state.Failure = &Failure{Commit: commit, Reason: err.Error(), At: time.Now().UTC(), Final: true, List: a.list}
+	failure := a.failed(commit, err.Error(), true)
+	var same *fellBefore
+	failure.Same = errors.As(err, &same)
 	return errors.Join(err, a.save())
+}
+
+// fellBefore is a commit that is the version that already fell in the swap.
+// Trying it would take the app down again for the same end.
+type fellBefore struct{ fell Fell }
+
+func (e *fellBefore) Error() string {
+	reason, _, _ := strings.Cut(e.fell.Reason, "\n")
+	return fmt.Sprintf("e a mesma versao que falhou em %s, e nao foi tentada de novo: %s", short(e.fell.Commit), reason)
 }
 
 // deployCommit does the rest once the commit is here. With pinned, the `main`
@@ -223,6 +236,9 @@ func (a *app) deployCommit(ctx context.Context, commit string, pinned bool) erro
 		now, err := a.fetch(ctx, a.listed.Repo)
 		if err == nil && now != commit {
 			err = ErrMoved
+		}
+		if f := a.state.Failure; err == nil && f != nil && f.Fell.is(r.Version, a.list) {
+			err = final(&fellBefore{*f.Fell})
 		}
 		if err != nil {
 			a.dropImages(context.WithoutCancel(ctx), r.Images)
@@ -269,6 +285,7 @@ func (d *Deployer) Rollback(ctx context.Context, key, appsFile string) error {
 		return err
 	}
 	defer a.close()
+	a.byHand = true
 	if err := a.undoInterrupted(ctx); err != nil {
 		return err
 	}
@@ -679,7 +696,10 @@ func (a *app) swap(ctx context.Context, r, back *release) error {
 
 	// Going back has to happen even when what failed was a Ctrl+C.
 	stopped := ctx.Err() != nil
-	a.state.Failure = &Failure{Commit: r.Commit, Reason: failed.Error(), At: time.Now().UTC(), Final: !stopped, List: a.list}
+	failure := a.failed(r.Commit, failed.Error(), !stopped)
+	if !stopped && !r.stored { // a rollback that failed says nothing of the `main`
+		failure.Fell = &Fell{Commit: r.Commit, Reason: failed.Error(), Fingerprint: r.Fingerprint, Config: r.Config, List: a.list}
+	}
 	var outcome string
 	var err error
 	if stopped {
@@ -729,7 +749,7 @@ func (a *app) undoInterrupted(ctx context.Context) error {
 	}
 	if swap := a.state.Swap; !swap.ByHand {
 		if a.state.Failure == nil || a.state.Failure.Commit != swap.Commit {
-			a.state.Failure = &Failure{Commit: swap.Commit, Reason: "a troca foi interrompida", At: time.Now().UTC()}
+			a.failed(swap.Commit, "a troca foi interrompida", false)
 		}
 		if a.state.Failure.At.Before(swap.StartedAt) || a.state.Failure.Interrupted == 0 {
 			a.state.Failure.Interrupted++

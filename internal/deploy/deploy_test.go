@@ -366,6 +366,9 @@ func TestRollbackToAVersionThatNoLongerWorks(t *testing.T) {
 	if s := w.state(); s.Paused || s.Current != 0 {
 		t.Errorf("state = %+v", s)
 	}
+	if f := w.state().Failure; !f.ByHand || f.Fell != nil { // it is not about the main
+		t.Errorf("failure = %+v", f)
+	}
 }
 
 // granted deploys v1 with a permission that the list gives it, and returns a

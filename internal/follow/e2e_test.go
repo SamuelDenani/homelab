@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -288,4 +289,68 @@ func TestStoppingInTheMiddleOfASwap(t *testing.T) {
 	if halfway, err := s.d.Interrupted(); err != nil || len(halfway) > 0 {
 		t.Errorf("halfway = %v, %v", halfway, err)
 	}
+}
+
+// The daemon tells of a version that falls, leaves alone one that is the same,
+// and closes the issue with the one that goes up.
+func TestIssueFromTheFirstFailureToTheFix(t *testing.T) {
+	s := newStage(t)
+	s.f.Repo, s.f.Path = lists, "apps.yml"
+	content, err := os.ReadFile(s.f.AppsFile)
+	s.must(err)
+	s.main[lists], s.checks[commit("1")] = commit("1"), green
+	s.files["repos/"+lists+"/contents/apps.yml?ref="+commit("1")] = string(content)
+	i := &issues{round: &round{hub: s.hub, m: &machine{}}, repo: `{"private":true}`}
+	writes := func(what, version string, want ...string) {
+		t.Helper()
+		i.answers()
+		s.round()
+		if got := i.done(); !slices.Equal(got, want) {
+			t.Errorf("%s: wrote %q, want %q", what, got, want)
+		}
+		s.isUp(what, version)
+	}
+	containers := func() string {
+		return docker("ps", "--all", "--no-trunc", "--filter", "label=com.docker.compose.project="+s.key, "--format", "{{.ID}}")
+	}
+
+	s.merge("v1", green)
+	s.must(s.d.Deploy(context.Background(), s.key, s.f.AppsFile))
+	s.turnOn()
+	first := s.main[s.repo]
+	writes("nothing new", "v1")
+	fell := s.merge("broken", green)
+	writes("a version that falls", "v1", "open")
+	body := i.open[0]["body"].(string)
+	if !strings.Contains(body, fell) || !strings.Contains(body, first) || !strings.Contains(body, "o service app nao ficou saudavel") || strings.Contains(body, "Voltou") {
+		t.Errorf("issue:\n%s", body)
+	}
+
+	before := containers()
+	s.write("notes.md", "text")
+	s.merge("broken", green)
+	writes("a text over it", "v1")
+	s.f.waits, s.f.said = nil, nil // what a restart forgets
+	writes("and after a restart", "v1")
+	if after := containers(); after != before || !strings.Contains(s.log.text(), "e a mesma versao que falhou em "+fell[:12]) {
+		t.Errorf("containers went from %q to %q", before, after)
+	}
+
+	// A build that prints a value, and something else that is nobody's business.
+	dockerfile, err := os.ReadFile(filepath.Join(s.origin, "Dockerfile"))
+	s.must(err)
+	s.write("Dockerfile", string(dockerfile)+`RUN ["/app", "cat", "/`+marked+`-secret-of-the-build"]`+"\n")
+	unbuilt := s.merge("v2", green)
+	writes("a version that is not built", "v1", "comment 10")
+	if c := i.comments[0]; !strings.Contains(c, unbuilt) || !strings.Contains(c, "nao foi construida") || strings.Contains(c, "of-the-build") || strings.Contains(c, "***") {
+		t.Errorf("comment:\n%s", c)
+	}
+
+	s.write("Dockerfile", string(dockerfile))
+	fixed := s.merge("v3", green)
+	writes("the fix", "v3", "comment 10", "close 10")
+	if c := i.comments[1]; !strings.Contains(c, fixed) {
+		t.Errorf("comment:\n%s", c)
+	}
+	writes("nothing new again", "v3")
 }

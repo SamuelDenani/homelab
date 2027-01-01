@@ -17,8 +17,8 @@ import (
 	"homelab/internal/tool"
 )
 
-// GitHub reads what a round needs through the `gh` of the machine. It only
-// ever reads.
+// GitHub gets what a round needs through the `gh` of the machine. It only ever
+// writes the issues about an app that did not go up, in issues.go.
 type GitHub struct {
 	Path    string   // where to look for gh
 	Env     []string // all that gh gets to see
@@ -30,7 +30,11 @@ func FromEnvironment() GitHub {
 }
 
 func (g GitHub) api(ctx context.Context, args ...string) ([]byte, error) {
-	out, err := tool.Run(ctx, g.Path, g.Timeout, g.Env, "gh", append([]string{"api", "--method", "GET"}, args...)...)
+	return g.call(ctx, "GET", args...)
+}
+
+func (g GitHub) call(ctx context.Context, method string, args ...string) ([]byte, error) {
+	out, err := tool.Run(ctx, g.Path, g.Timeout, g.Env, "gh", append([]string{"api", "--method", method}, args...)...)
 	var failed *tool.Failed
 	if errors.As(err, &failed) {
 		return nil, fmt.Errorf("o GitHub nao respondeu: %s", g.hide(failed.Reason))
