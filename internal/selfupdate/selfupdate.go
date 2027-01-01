@@ -49,10 +49,14 @@ type Updater struct {
 	Source  Source
 	Service Service
 	Quiet   func() (release func(), err error) // keeps every app as it is
-	Out     io.Writer
-	Answer  time.Duration // how long a homelab has to answer
-	Steady  time.Duration // and how long after that it has to be the same process
-	Poll    time.Duration
+	// Reads asks a binary whether it can work with what is on the disk. Going
+	// back to one that cannot read the list of apps would leave every command
+	// refusing to work, this one included.
+	Reads  func(ctx context.Context, binary string) error
+	Out    io.Writer
+	Answer time.Duration // how long a homelab has to answer
+	Steady time.Duration // and how long after that it has to be the same process
+	Poll   time.Duration
 }
 
 // Update takes the service to a commit.
@@ -125,6 +129,10 @@ func (u *Updater) change(ctx context.Context, commit string) error {
 	defer release()
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+
+	if err := u.Reads(ctx, filepath.Join(u.Dir, prefix+commit)); err != nil {
+		return fmt.Errorf("o homelab %s nao serve para esta maquina agora, e nada mudou: %w", short(commit), err)
 	}
 
 	before := u.link(current)
