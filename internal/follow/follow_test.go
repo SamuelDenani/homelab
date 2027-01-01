@@ -186,10 +186,35 @@ type machine struct {
 	off      []string
 	recovers int
 	recover  error
+	issue    *deploy.Issue // of the first app
+	quiet    bool          // the first app is not followed
+	save     error
 }
 
-func (m *machine) Following() ([]deploy.Followed, error) { return slices.Clone(m.apps), nil }
-func (m *machine) Interrupted() ([]string, error)        { return slices.Clone(m.halfway), nil }
+// Reports tells of the first app what the deploy would.
+func (m *machine) Reports() ([]deploy.Report, error) {
+	if len(m.apps) == 0 || m.quiet && m.issue == nil {
+		return nil, nil
+	}
+	a := m.apps[0]
+	return []deploy.Report{{Key: a.Key, On: !m.quiet, Commit: a.Commit, Failure: a.Failure, Issue: m.issue}}, nil
+}
+
+func (m *machine) SetIssue(_ string, issue *deploy.Issue) error {
+	if m.save != nil {
+		return m.save
+	}
+	m.issue = issue
+	return nil
+}
+
+func (m *machine) Following() ([]deploy.Followed, error) {
+	if m.quiet {
+		return nil, nil
+	}
+	return slices.Clone(m.apps), nil
+}
+func (m *machine) Interrupted() ([]string, error) { return slices.Clone(m.halfway), nil }
 func (m *machine) Recover(_ context.Context, key, _ string) error {
 	m.recovers++
 	if m.recover == nil {

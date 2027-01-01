@@ -34,6 +34,8 @@ type Machine interface {
 	DeployCommit(ctx context.Context, key, appsFile, commit string) error
 	Note(key, commit, reason string) error
 	Unfollow(key string) error
+	Reports() ([]deploy.Report, error)
+	SetIssue(key string, issue *deploy.Issue) error
 }
 
 type Follower struct {
@@ -49,6 +51,7 @@ type Follower struct {
 	listCommit string     // what AppsFile was last taken from
 	waits      map[string]wait
 	said       map[string]string
+	unsaved    map[string]*deploy.Issue // what GitHub has, and the state does not say yet
 }
 
 // wait is how long something that is out is left alone.
@@ -87,10 +90,18 @@ func (f *Follower) safely(ctx context.Context) {
 }
 
 // Round looks once at the list and at each app that is turned on, one at a time.
+// What there is to tell about them comes last, so that it never holds a deploy.
 func (f *Follower) Round(ctx context.Context) {
 	if f.waits == nil {
 		f.waits, f.said = map[string]wait{}, map[string]string{}
 	}
+	f.deploys(ctx)
+	if f.Repo != "" && ctx.Err() == nil {
+		f.reports(ctx)
+	}
+}
+
+func (f *Follower) deploys(ctx context.Context) {
 	f.goBack(ctx)
 	if f.Repo != "" && !f.waiting(listKey) {
 		switch reason, err := f.refresh(ctx); {
@@ -246,7 +257,7 @@ func (f *Follower) warn(key, message, reason string, more ...any) {
 	f.said[key] = text
 	args := []any{"motivo", reason}
 	if key != listKey {
-		args = append(args, "app", key)
+		args = append(args, "app", strings.TrimPrefix(key, issueOf))
 	}
 	f.Log.Warn(message, append(args, more...)...)
 }

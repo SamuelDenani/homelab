@@ -1,7 +1,9 @@
 package deploy
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"os"
@@ -358,5 +360,111 @@ func TestStateWithoutTheNumberIsReadAndGetsIt(t *testing.T) {
 	s, _, err := readState(file)
 	if err != nil || s.Format != stateFormat || s.Paused || len(s.Versions) != 1 {
 		t.Errorf("%+v, %v", s, err)
+	}
+}
+
+func TestVersionThatFellIsNotTriedAgain(t *testing.T) {
+	w := newWorld(t)
+	w.commit(map[string]string{"compose.yaml": w.compose("") + "x-nothing: 0\n", "conf/text": "one"})
+	w.must(w.deploy())
+	w.must(w.follow())
+	ids := func() string {
+		return docker("ps", "--all", "--no-trunc", "--filter", "label="+projectLabel+"="+w.key, "--format", "{{.ID}} {{.CreatedAt}}")
+	}
+	swaps := func() int { return strings.Count(w.out.String(), ": subindo ") }
+
+	fell := w.commit(map[string]string{"version": "broken"})
+	w.fails(w.deployCommit(fell), "Voltou para a versao")
+	if f := w.state().Failure; f.Fell == nil || f.Fell.Commit != fell || f.Same || f.ByHand {
+		t.Fatalf("failure = %+v", f)
+	}
+	before, tried, images := ids(), swaps(), len(w.images())
+	for _, text := range []string{"one", "two"} {
+		same := w.commit(map[string]string{"notes.md": text})
+		err := w.deployCommit(same)
+		var final *Final
+		if w.fails(err, "e a mesma versao que falhou em "+short(fell)); !errors.As(err, &final) {
+			t.Errorf("not final: %v", err)
+		}
+		if f := w.state().Failure; f.Commit != same || !f.Same || f.Fell.Commit != fell {
+			t.Errorf("failure = %+v", f)
+		}
+		if on, _ := w.d.Following(); !on[0].GaveUp(same, ListID(w.appsFile)) {
+			t.Error("would be tried again")
+		}
+	}
+	if ids() != before || swaps() != tried || len(w.images()) != images {
+		t.Errorf("something changed: %s, %d swaps, images %q", ids(), swaps(), w.images())
+	}
+
+	// A commit that is not even built does not make it forget.
+	w.commit(map[string]string{"Dockerfile": dockerfile + "COPY missing /missing\n"})
+	w.fails(w.deployCommit(w.git("rev-parse", "HEAD")), "nao foi construida")
+	w.fails(w.deployCommit(w.commit(map[string]string{"Dockerfile": dockerfile})), "e a mesma versao")
+
+	w.fails(w.deploy(), "Voltou para a versao") // by hand it is always worth a try
+	if f := w.state().Failure; swaps() != tried+1 || !f.ByHand || f.Same {
+		t.Errorf("%d swaps, failure = %+v", swaps()-tried, f)
+	}
+	w.list(", deploy: auto") // and so it is with another list
+	w.fails(w.deployCommit(w.git("rev-parse", "HEAD")), "Voltou para a versao")
+
+	w.must(w.deployCommit(w.commit(map[string]string{"version": "v2"})))
+	if f := w.state().Failure; f != nil {
+		t.Errorf("failure = %+v", f)
+	}
+	// It is only the last failure that counts: this one went up since.
+	w.fails(w.deployCommit(w.commit(map[string]string{"version": "broken"})), "Voltou para a versao")
+}
+
+func TestSettingThatChangedIsWorthATry(t *testing.T) {
+	v := Version{Fingerprint: "x", Config: map[string]string{"A": "1"}}
+	fell := &Fell{Fingerprint: "x", Config: map[string]string{"A": "1"}, List: "l"}
+	if !fell.is(v, "l") {
+		t.Error("the same is not the same")
+	}
+	other := v
+	other.Config = map[string]string{"A": "2"}
+	if fell.is(other, "l") || fell.is(v, "m") || (*Fell)(nil).is(v, "l") || (&Fell{}).is(Version{}, "") {
+		t.Error("something else is the same")
+	}
+}
+
+func TestStateFromBeforeTheIssues(t *testing.T) {
+	d := &Deployer{Root: t.TempDir(), Out: &strings.Builder{}}
+	if err := os.MkdirAll(d.stateDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(d.stateDir(), "demo.json")
+	old := `{"format":1,"versions":[{"commit":"x","compose":"compose.yaml","images":{"app":"i"},"override":"o","fingerprint":"f","hosts":{},"deployed_at":"2026-01-01T00:00:00Z"}],"current":0,"paused":false,` +
+		`"failure":{"commit":"y","reason":"r","at":"2026-01-02T00:00:00Z","final":true,"list":"l","interrupted":1},"follow":{"on":true,"commit":"y","reason":"s","at":"2026-01-02T00:00:00Z"}}`
+	if err := os.WriteFile(file, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	compact := func() string {
+		b, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := json.Compact(&out, b); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
+	}
+	all, err := d.Reports()
+	if err != nil || len(all) != 1 || !all[0].On || all[0].Failure.Fell != nil || all[0].Issue != nil {
+		t.Errorf("reports = %+v, %v", all, err)
+	}
+	for _, issue := range []*Issue{{Number: 1, Commit: "y"}, nil} {
+		if err := d.SetIssue("demo", issue); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(compact(), `"issue":{"number":1,"commit":"y"}`); got != (issue != nil) {
+			t.Errorf("state = %s", compact())
+		}
+	}
+	if compact() != old {
+		t.Errorf("state = %s\nwant    %s", compact(), old)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -92,6 +93,39 @@ type Failure struct {
 	List  string `json:"list,omitempty"`
 	// Interrupted counts the swaps to this commit that the machine stopped.
 	Interrupted int `json:"interrupted,omitempty"`
+	// ByHand is set when somebody asked for it, and saw the error.
+	ByHand bool `json:"by_hand,omitempty"`
+	// Fell is the last version that fell in the swap, which may be from before
+	// this commit. Same says that this commit is that version again, so it was
+	// not tried.
+	Fell *Fell `json:"fell,omitempty"`
+	Same bool  `json:"same,omitempty"`
+}
+
+// Fell is what tells a version that fell in the swap from others.
+type Fell struct {
+	Commit      string            `json:"commit"`
+	Reason      string            `json:"reason"`
+	Fingerprint string            `json:"fingerprint"`
+	Config      map[string]string `json:"config,omitempty"`
+	List        string            `json:"list,omitempty"`
+}
+
+// is tells whether the version is the one that fell, with the same settings and
+// the same list of apps.
+func (f *Fell) is(v Version, list string) bool {
+	return f != nil && f.Fingerprint != "" && f.Fingerprint == v.Fingerprint && f.List == list && maps.Equal(f.Config, v.Config)
+}
+
+// failed writes down why the commit is not up. What fell before is kept until
+// some version goes up.
+func (a *app) failed(commit, reason string, final bool) *Failure {
+	f := &Failure{Commit: commit, Reason: reason, At: time.Now().UTC(), Final: final, List: a.list, ByHand: a.byHand}
+	if before := a.state.Failure; before != nil {
+		f.Fell = before.Fell
+	}
+	a.state.Failure = f
+	return f
 }
 
 // current is the version that is up, or nil.
