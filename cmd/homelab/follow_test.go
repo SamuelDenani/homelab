@@ -81,7 +81,7 @@ func TestTheDaemonWaitsForTheRound(t *testing.T) {
 	for _, want := range []error{nil, broken} {
 		m := &slow{started: make(chan struct{})}
 		f := &follow.Follower{Machine: m, AppsFile: list, Now: time.Now, Log: discardLogger()}
-		err := alongside(context.Background(), f, func(context.Context) error {
+		err := alongside(context.Background(), []func(context.Context){func(ctx context.Context) { f.Run(ctx, follow.Every) }}, func(context.Context) error {
 			<-m.started
 			return want
 		})

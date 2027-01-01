@@ -117,7 +117,7 @@ func (d *Deployer) open(key string) (*app, error) {
 		return nil, err
 	}
 	a := &app{Deployer: d, key: key, dir: filepath.Join(d.Root, "apps", key), asked: map[string]bool{}, secret: map[string]string{}}
-	if err := errors.Join(os.MkdirAll(a.dir, 0o755), os.MkdirAll(d.stateDir(), 0o700)); err != nil {
+	if err := errors.Join(os.MkdirAll(a.dir, 0o755), os.MkdirAll(d.stateDir(), 0o700), d.makeCatalogDir()); err != nil {
 		return nil, err
 	}
 	var err error
@@ -264,7 +264,7 @@ func (a *app) deployCommit(ctx context.Context, commit string, pinned bool) erro
 		// Only a setting, or something the app does not use, changed. Counting
 		// it as a version would push out the one to go back to.
 		v := &a.state.Versions[a.state.Current]
-		v.Commit, v.Config, v.Web = commit, r.Config, r.Web
+		v.Commit, v.Config, v.Web, v.Title, v.About = commit, r.Config, r.Web, r.Title, r.About
 	} else {
 		// What is newer than the current version was left behind by a rollback.
 		older := before[min(a.state.Current, len(before)):]
@@ -388,7 +388,7 @@ func (a *app) check(ctx context.Context, commit string) (*release, error) {
 	if err != nil {
 		return nil, err
 	}
-	v := Version{Commit: commit, Compose: rel, Images: map[string]string{}}
+	v := Version{Commit: commit, Compose: rel, Images: map[string]string{}, Title: m.Title, About: m.About}
 	if m.Web != nil {
 		v.Hosts.Web, v.Web = m.Web.Host, webOf(m)
 	}

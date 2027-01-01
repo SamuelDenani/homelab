@@ -3,10 +3,17 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"homelab/internal/deploy"
+	"homelab/internal/follow"
+	"homelab/internal/keeper"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -136,5 +143,66 @@ func TestShouldNotSkipAutoApplyWhenIdentityFailsToLoad(t *testing.T) {
 	load := func(string) (*config.Identity, error) { return nil, errors.New("yaml invalido") }
 	if shouldSkipAutoApply(discardLogger(), load) {
 		t.Error("identidade ilegivel nao pode virar um auto_apply=false silencioso")
+	}
+}
+
+// stuck is a round whose build takes as long as it likes.
+type stuck struct {
+	slow
+	building chan struct{}
+}
+
+func (s *stuck) Following() ([]deploy.Followed, error) {
+	close(s.started)
+	<-s.building
+	return nil, nil
+}
+
+// looks is the deploy of this machine, with no Docker to ask.
+type looks struct{ *deploy.Deployer }
+
+func (looks) LookAt(context.Context, string) (*deploy.Look, error) {
+	return &deploy.Look{Entries: []deploy.Entry{{Name: "demo"}}}, nil
+}
+
+// Following the apps stops for as long as a build takes, and what tells how they
+// are cannot get old because of it.
+func TestCatalogIsFreshDuringALongBuild(t *testing.T) {
+	root := t.TempDir()
+	list := filepath.Join(root, "apps.yml")
+	if err := os.WriteFile(list, []byte("domain: example.test\napps: {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var clock atomic.Int64 // minutes
+	now := func() time.Time { return time.Unix(0, 0).Add(time.Duration(clock.Load()) * time.Minute) }
+	tick := make(chan time.Time)
+	m := &stuck{slow{started: make(chan struct{})}, make(chan struct{})}
+	f := &follow.Follower{Machine: m, AppsFile: list, Now: now, Log: discardLogger()}
+	k := &keeper.Keeper{Machine: looks{&deploy.Deployer{Root: root}}, AppsFile: list, Now: now, Log: discardLogger()}
+	err := alongside(context.Background(), []func(context.Context){
+		func(ctx context.Context) { f.Run(ctx, follow.Every) },
+		func(ctx context.Context) { k.Run(ctx, tick) },
+	}, func(context.Context) error {
+		defer close(m.building)
+		<-m.started
+		for range 12 {
+			tick <- now() // is only taken once the turn before is over
+			b, err := os.ReadFile(filepath.Join(root, "catalog", "catalog.json"))
+			if err != nil {
+				return err
+			}
+			var c deploy.Catalog
+			if err := json.Unmarshal(b, &c); err != nil {
+				return err
+			}
+			if age := now().Sub(c.UpdatedAt); age > 2*time.Minute || len(c.Apps) != 1 {
+				t.Errorf("at minute %d the catalog is %s old: %s", clock.Load(), age, b)
+			}
+			clock.Add(1)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Error(err)
 	}
 }

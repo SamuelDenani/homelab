@@ -24,6 +24,11 @@
 - `homelab route` mostra o endereço de cada app, e por que um não tem. `homelab route <app>` confere de novo agora, e `homelab route <app> --off` tira o endereço até você pedir de novo.
 - O compose do app recebe o próprio endereço em `HOMELAB_WEB_HOST`, ou nada se ele não tem um. Não precisa estar no cadastro.
 - Com `web.port`, o service precisa publicar essa porta em `127.0.0.1`, com número fixo. O `homelab check` cobra.
+- `homelab status` diz como está cada app, com a versão, o endereço e o motivo quando algo falhou. Funciona com o serviço parado.
+- `homelab logs <app> [<service>] [--follow]` mostra o log do app. Sem o service, vêm todos, com o nome na frente.
+- `homelab remove <app>` diz o que sairia e o que ficaria. Com `--yes`, desliga o `follow` e tira o endereço, os containers, as redes e as imagens. Os volumes, as cópias e a pasta ficam, e `homelab deploy <app>` sobe de novo com os mesmos dados.
+- O daemon com `--list` escreve a cada minuto como está cada app em `catalog/catalog.json`. Um app com `allow: { catalog: true }` na lista lê essa pasta com `"${HOMELAB_CATALOG:-./vazia}:/catalog:ro"` no compose, onde `./vazia` é uma pasta do repo, para subir também sem o homelab.
+- Na mesma volta, o daemon reinicia o container de app que fica `unhealthy`, e os que dividem a rede dele. Espera cada vez mais entre uma tentativa e outra, até 30 minutos, não mexe durante um deploy e nunca liga o que está parado.
 - `homelab resume <app>` libera de novo o deploy de um app parado.
 - Os apps, o estado e a lista ficam em `/var/lib/homelab`. `HOMELAB_ROOT` troca essa pasta, para uma máquina onde ninguém criou a padrão, que pede `sudo`.
 - `./install.sh --root <pasta> --credential <arquivo.cred> --list <dono/nome> --list-path <arquivo>` instala o daemon como serviço do systemd, do commit em que este clone está. Pede a senha do `sudo` uma vez, não muda app nenhum, e desfaz tudo se o serviço não responder. O token do Bitwarden chega cifrado, por `systemd-creds` com o nome `bws-access-token`.
@@ -31,7 +36,8 @@
 - `homelab version` diz o commit do comando e o do serviço, e se o serviço leu a credencial.
 - `homelab self-update` leva o serviço para a `main` deste repo, se o CI dela passou, sem `sudo`. Se o novo não responder em 1 minuto, o anterior volta. Recusa enquanto um app está sendo mexido.
 - `homelab self-update <commit>` faz o mesmo com um commit da `main`, e `homelab self-update --previous` volta para o binário anterior, sem construir. Ficam os 3 últimos, e nada se atualiza sozinho.
+- Antes de trocar, o `self-update` pede ao outro binário que confira a lista de apps da máquina. Se ele não a lê, nada muda.
 - Um estado de app escrito por um `homelab` mais novo é recusado pelo antigo, sem ser mexido.
-- Reinicia contêiner doente e expõe estado e logs num socket unix, usado pela CLI `homelab`.
+- Os serviços do `compose.yml` também têm o contêiner doente reiniciado, e o `status` e o `logs` os mostram, por um socket unix.
 - Ainda não há login na frente das rotas: serviço com `auth: session` (o padrão) responde erro, então use `homelab.auth: none`.
 - O desenho de setembro ficou no histórico do git.

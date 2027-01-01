@@ -30,6 +30,7 @@ func usage() string {
   homelab follow --once [--list <dono/nome> --list-path <arquivo>]  faz uma rodada so e sai
   homelab route [--apps <arquivo>]        lista o endereco de cada app, e por que um nao tem
   homelab route <app> [--off]             confere o endereco do app de novo e escreve se faltar, ou tira e deixa fora
+  homelab remove <app> [--yes] [--apps <arquivo>]  diz o que sairia e o que ficaria, e com --yes tira o app desta maquina
   homelab snapshots <app>                 lista as copias dos dados de um app
   homelab restore <app> <copia> [--yes] [--apps <arquivo>]  volta os dados de uma copia, sem mudar a versao
   homelab daemon [--list <dono/nome> --list-path <arquivo>]  roda o control plane (systemd), e com --list segue os apps ligados
@@ -38,8 +39,8 @@ func usage() string {
   homelab self-update --previous          volta o servico para o homelab de antes
   homelab validate                        valida a config sem aplicar nada
   homelab apply                           forca um ciclo completo
-  homelab status                          estado de cada servico
-  homelab logs <servico> [--follow]       tail do log de um servico
+  homelab status                          como esta cada app, e depois cada servico do compose.yml
+  homelab logs <app> [<service>] [--follow]  o log de um app, ou de um servico do compose.yml
 
 Flags globais:
   --dev    inclui o overlay compose.dev.yml e permite ` + "`build:`" + `
@@ -113,6 +114,8 @@ func dispatch(args []string) error {
 		return runSnapshots(rest[1:])
 	case "restore":
 		return runRestore(rest[1:])
+	case "remove":
+		return runRemove(rest[1:])
 	case "daemon":
 		from, extra, err := parseListSource(rest[1:])
 		if err != nil {

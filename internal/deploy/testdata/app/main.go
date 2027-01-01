@@ -15,6 +15,9 @@ import (
 )
 
 func main() {
+	if os.Args[1] == "serve" || os.Args[1] == "web" {
+		_ = os.Remove("/data/sick")
+	}
 	switch os.Args[1] {
 	case "serve": // leaves in the volume the version that first ran
 		if _, err := os.Stat("/data/first"); err != nil {
@@ -39,6 +42,13 @@ func main() {
 		if b, _ := os.ReadFile("/version"); strings.Contains(string(b), "broken") {
 			os.Exit(1)
 		}
+		if _, err := os.Stat("/data/sick"); err == nil { // until it starts again
+			os.Exit(1)
+		}
+	case "reach":
+		conn, err := net.Dial("tcp", os.Args[2])
+		must(err)
+		conn.Close()
 	case "seed": // files that a careless copy would bring back wrong
 		must(os.Remove("/data/from-image"))
 		must(os.WriteFile("/data/private", []byte("p"), 0o600))
