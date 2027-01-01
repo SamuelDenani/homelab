@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -36,6 +37,8 @@ type Machine interface {
 	Unfollow(key string) error
 	Reports() ([]deploy.Report, error)
 	SetIssue(key string, issue *deploy.Issue) error
+	Unrouted(ctx context.Context, appsFile string) ([]string, error)
+	Route(ctx context.Context, key, appsFile string) error
 }
 
 type Follower struct {
@@ -89,13 +92,16 @@ func (f *Follower) safely(ctx context.Context) {
 	f.Round(ctx)
 }
 
-// Round looks once at the list and at each app that is turned on, one at a time.
-// What there is to tell about them comes last, so that it never holds a deploy.
+// Round looks once at the list and at each app that is turned on, one at a time,
+// and then at the address of every app that is up, followed or not. What there is to tell about them comes last, so that it never holds a deploy.
 func (f *Follower) Round(ctx context.Context) {
 	if f.waits == nil {
 		f.waits, f.said = map[string]wait{}, map[string]string{}
 	}
 	f.deploys(ctx)
+	if ctx.Err() == nil {
+		f.routes(ctx)
+	}
 	if f.Repo != "" && ctx.Err() == nil {
 		f.reports(ctx)
 	}
@@ -162,6 +168,47 @@ func (f *Follower) goBack(ctx context.Context) {
 		}
 		delete(f.waits, key)
 		f.Log.Info("a troca que tinha parado no meio foi desfeita", "app", key)
+	}
+}
+
+// routeOf goes before the key of an app for what is about its address, which has
+// a wait of its own.
+const routeOf = "route of "
+
+// routes fixes each address that is not what it should be. Most rounds find
+// none, and do not get near Caddy.
+func (f *Follower) routes(ctx context.Context) {
+	wrong, err := f.Machine.Unrouted(ctx, f.AppsFile)
+	if err != nil {
+		if ctx.Err() == nil {
+			f.warn(routeOf, "os enderecos dos apps nao foram conferidos", err.Error())
+		}
+		return
+	}
+	delete(f.said, routeOf)
+	for key := range f.waits {
+		if app, ok := strings.CutPrefix(key, routeOf); ok && !slices.Contains(wrong, app) {
+			delete(f.waits, key)
+			delete(f.said, key)
+		}
+	}
+	for _, key := range wrong {
+		if ctx.Err() != nil {
+			return
+		}
+		if f.waiting(routeOf + key) {
+			continue
+		}
+		var busy *deploy.Busy
+		switch err := f.Machine.Route(ctx, key, f.AppsFile); {
+		case errors.As(err, &busy), ctx.Err() != nil: // the next round looks again
+		case err != nil:
+			f.later(routeOf + key)
+			f.warn(routeOf+key, "o app esta no ar, mas o endereco dele nao", err.Error())
+		default:
+			delete(f.waits, routeOf+key)
+			delete(f.said, routeOf+key)
+		}
 	}
 }
 
@@ -257,7 +304,7 @@ func (f *Follower) warn(key, message, reason string, more ...any) {
 	f.said[key] = text
 	args := []any{"motivo", reason}
 	if key != listKey {
-		args = append(args, "app", strings.TrimPrefix(key, issueOf))
+		args = append(args, "app", strings.TrimPrefix(strings.TrimPrefix(key, issueOf), routeOf))
 	}
 	f.Log.Warn(message, append(args, more...)...)
 }

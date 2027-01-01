@@ -35,6 +35,7 @@ type State struct {
 	// checked them, and did not make it fail.
 	Unanswered []Unanswered `json:"unanswered,omitempty"`
 	Follow     *Follow      `json:"follow,omitempty"`
+	Route      *Route       `json:"route,omitempty"`
 }
 
 // Version is all it takes to put a version back up.
@@ -50,7 +51,15 @@ type Version struct {
 	Override    string            `json:"override"`
 	Fingerprint string            `json:"fingerprint"`
 	Hosts       Hosts             `json:"hosts"`
+	Web         *Web              `json:"web,omitempty"` // missing in what an older homelab put up
 	DeployedAt  time.Time         `json:"deployed_at"`
+}
+
+// Web is who answers for Hosts.Web, with one of Port and Socket.
+type Web struct {
+	Service string `json:"service"`
+	Port    int    `json:"port,omitempty"` // in the container
+	Socket  string `json:"socket,omitempty"`
 }
 
 type Hosts struct {

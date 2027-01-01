@@ -24,7 +24,16 @@ import (
 type List struct {
 	Domain          string
 	SecretsProjects map[string]SecretsProject
+	Gateway         *Gateway // nil when nothing here gives an app its address
 	Apps            map[string]App
+}
+
+// Gateway is the container of the Caddy that opens the apps, by what Compose
+// calls it, and the port where it answers on the loopback.
+type Gateway struct {
+	Project string
+	Service string
+	Port    int
 }
 
 // SecretsProject is a place in the secret manager that apps read from.
@@ -81,7 +90,7 @@ func Load(file string) (*List, []manifest.Problem) {
 		r.add("apps", "o arquivo precisa ter um documento so")
 	}
 
-	top, ok := r.block("lista", "", doc, "domain", "secrets_projects", "apps")
+	top, ok := r.block("lista", "", doc, "domain", "secrets_projects", "gateway", "apps")
 	if !ok {
 		return list, r.problems
 	}
@@ -91,6 +100,9 @@ func Load(file string) (*List, []manifest.Problem) {
 	}
 	if v, ok := top["secrets_projects"]; ok {
 		r.secretsProjects(v, list.SecretsProjects)
+	}
+	if v, ok := top["gateway"]; ok {
+		list.Gateway = r.gateway(v)
 	}
 	entries, ok := top["apps"]
 	if !ok {
@@ -121,6 +133,31 @@ type reader struct{ problems []manifest.Problem }
 
 func (r *reader) add(field, format string, a ...any) {
 	r.problems = append(r.problems, manifest.Problem{Field: field, Message: fmt.Sprintf(format, a...)})
+}
+
+func (r *reader) gateway(v any) *Gateway {
+	block, ok := r.block("gateway", "gateway.", v, "project", "service", "port")
+	if !ok {
+		return nil
+	}
+	g := &Gateway{Project: r.composeName(block, "project"), Service: r.composeName(block, "service")}
+	switch port, ok := block["port"].(int); {
+	case block["port"] == nil:
+		r.add("gateway.port", "obrigatorio")
+	case !ok || port < 1 || port > 65535:
+		r.add("gateway.port", "precisa ser um numero de 1 a 65535")
+	default:
+		g.Port = port
+	}
+	return g
+}
+
+func (r *reader) composeName(block map[string]any, key string) string {
+	s := r.required(block, "gateway.", key)
+	if s != "" && !plainKey.MatchString(s) {
+		r.add("gateway."+key, "precisa ser o nome que o Compose usa: letras, numeros, ponto, hifen e _")
+	}
+	return s
 }
 
 func (r *reader) secretsProjects(v any, out map[string]SecretsProject) {

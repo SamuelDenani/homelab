@@ -526,7 +526,8 @@ func TestTwoAtTheSameTime(t *testing.T) {
 func TestHostOfAnotherApp(t *testing.T) {
 	w := newWorld(t)
 	web := func(w *world) string {
-		return strings.Replace(w.compose(""), "title: Demo", "title: Demo, web: { service: app, port: 80, host: demo }", 1)
+		ports := fmt.Sprintf("build: .\n    ports: [\"127.0.0.1:%d:80\"]", freePort(t))
+		return strings.NewReplacer("title: Demo", "title: Demo, web: { service: app, port: 80, host: demo }", "build: .", ports).Replace(w.compose(""))
 	}
 	w.commit(map[string]string{"compose.yaml": web(w), "conf/text": "one"})
 	w.must(w.deploy())

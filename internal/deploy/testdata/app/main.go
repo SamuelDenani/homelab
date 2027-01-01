@@ -3,7 +3,10 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"io/fs"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,6 +22,15 @@ func main() {
 			_ = os.WriteFile("/data/first", b, 0o644)
 		}
 		time.Sleep(time.Hour)
+	case "web": // on a port, or on a socket: tells the version and who is asking, and echoes what an upgrade sends
+		network := "tcp"
+		if strings.HasPrefix(os.Args[2], "/") {
+			network = "unix"
+			_ = os.Remove(os.Args[2])
+		}
+		l, err := net.Listen(network, os.Args[2])
+		must(err)
+		must(http.Serve(l, http.HandlerFunc(web)))
 	case "crash":
 		time.Sleep(100 * time.Millisecond)
 		os.Exit(3)
@@ -61,6 +73,19 @@ func main() {
 		}
 		fmt.Print(string(b))
 	}
+}
+
+func web(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Upgrade") == "" {
+		version, _ := os.ReadFile("/version")
+		fmt.Fprintf(w, "%s host=%s login=%s other=%s", version, r.Host, r.Header.Get("Tailscale-User-Login"), r.Header.Get("Tailscale-User-Name"))
+		return
+	}
+	conn, buffered, err := http.NewResponseController(w).Hijack()
+	must(err)
+	defer conn.Close()
+	_, _ = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+	_, _ = io.Copy(conn, buffered)
 }
 
 func must(err error) {

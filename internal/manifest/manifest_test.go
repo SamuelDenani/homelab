@@ -35,6 +35,7 @@ services:
       DEMO_EXTRA_TOKEN: ${DEMO_EXTRA_TOKEN:-}
       LOG_LEVEL: ${LOG_LEVEL:-info}
     volumes: [data:/data]
+    ports: ["127.0.0.1:18080:8080"]
     healthcheck: { test: ["CMD", "true"] }
 
 volumes:
@@ -165,6 +166,8 @@ func TestProblems(t *testing.T) {
 		health = `healthcheck: { test: ["CMD", "true"] }`
 		label  = "precisa ser um rotulo so: minusculas, numeros e hifen no meio, ate 63 caracteres, sem ponto"
 		port   = "web.port: precisa ser um numero de 1 a 65535"
+
+		unpublished = `web.port: o service "app" precisa publicar a porta 8080 em 127.0.0.1, com numero fixo, como 127.0.0.1:8080:8080`
 	)
 	unlisted := func(name string) string {
 		return `variaveis: "` + name + `" e usada sem valor padrao e nao esta em secrets, optional_secrets, config nem optional_config`
@@ -210,6 +213,17 @@ func TestProblems(t *testing.T) {
 		{"port as text", []string{"port: 8080", `port: "8080"`}, []string{port}},
 		{"socket with a path", []string{"port: 8080", "socket: run/app.sock"},
 			[]string{"web.socket: precisa ser um nome de arquivo, sem caminho"}},
+		{"port that is not published", []string{"    ports: [\"127.0.0.1:18080:8080\"]\n", ""}, []string{unpublished}},
+		{"another port published", []string{":18080:8080", ":18080:80"}, []string{unpublished}},
+		{"port published in udp", []string{":18080:8080", ":18080:8080/udp"}, []string{unpublished}},
+		{"port published in the IPv6 loopback", []string{"127.0.0.1:", "[::1]:"}, []string{unpublished}},
+		{"port published by another service", []string{"    ports: [\"127.0.0.1:18080:8080\"]\n", "", "\nvolumes:\n", "  job:\n    image: x\n    ports: [\"127.0.0.1:18080:8080\"]\n\nvolumes:\n"}, []string{unpublished}},
+		{"port published twice, once well", []string{"[\"127.0.0.1:18080:8080\"]", "[\"127.0.0.1:18081:81\", \"127.0.0.1:18080:8080\"]"}, nil},
+		{"random port", []string{"127.0.0.1:18080:8080", "127.0.0.1::8080"},
+			[]string{"services.app.ports: a porta 8080 do container precisa de uma porta fixa no host, porque a sorteada nunca e liberada", unpublished}},
+		{"its own address", []string{"info}", "info}\n      HOSTS: ${HOMELAB_WEB_HOST}\n      MORE: ${HOMELAB_WEB_HOST:-}"}, nil},
+		{"its own address in a list", []string{"optional_config: [DEMO_LOCALE]", "optional_config: [DEMO_LOCALE, HOMELAB_WEB_HOST]", "info}", "info}\n      HOSTS: ${HOMELAB_WEB_HOST}"},
+			[]string{`optional_config: "HOMELAB_WEB_HOST" e reservado, porque muda o proprio docker compose ou e do homelab`}},
 		{"no web host", []string{", host: demo }", " }"},
 			[]string{"web.host: obrigatorio"}},
 		{"web host with a dot", []string{"host: demo }", "host: demo.example.test }"},

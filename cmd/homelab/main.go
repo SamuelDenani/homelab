@@ -28,6 +28,8 @@ func usage() string {
   homelab follow [--apps <arquivo>]       lista os apps, e quais sobem a main sozinhos
   homelab follow <app> [--off]            liga, ou desliga, subir a main sozinha quando o CI fica verde
   homelab follow --once [--list <dono/nome> --list-path <arquivo>]  faz uma rodada so e sai
+  homelab route [--apps <arquivo>]        lista o endereco de cada app, e por que um nao tem
+  homelab route <app> [--off]             confere o endereco do app de novo e escreve se faltar, ou tira e deixa fora
   homelab snapshots <app>                 lista as copias dos dados de um app
   homelab restore <app> <copia> [--yes] [--apps <arquivo>]  volta os dados de uma copia, sem mudar a versao
   homelab daemon [--list <dono/nome> --list-path <arquivo>]  roda o control plane (systemd), e com --list segue os apps ligados
@@ -122,6 +124,8 @@ func dispatch(args []string) error {
 		return runDaemon(dev, from)
 	case "follow":
 		return runFollow(rest[1:])
+	case "route":
+		return runRoute(rest[1:])
 	case "version":
 		return runVersion()
 	case "self-update":

@@ -12,7 +12,8 @@ import (
 )
 
 const (
-	hostIDVariable   = "HOMELAB_HOST_ID"  // provided by the homelab itself
+	hostIDVariable   = "HOMELAB_HOST_ID"  // provided by the homelab itself, like the next one
+	webHostVariable  = "HOMELAB_WEB_HOST" // the whole address of the app, or nothing without one
 	profilesVariable = "COMPOSE_PROFILES" // read by Compose, never by the file
 )
 
@@ -136,7 +137,7 @@ func (r *report) validate(p *project) (*Manifest, map[string]string) {
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(p.Used)) {
-		if _, ok := listed[name]; ok || name == hostIDVariable {
+		if _, ok := listed[name]; ok || name == hostIDVariable || name == webHostVariable {
 			continue
 		}
 		if !p.Used[name] {

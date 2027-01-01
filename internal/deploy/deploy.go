@@ -27,6 +27,7 @@ import (
 	"homelab/internal/hostconfig"
 	"homelab/internal/manifest"
 	"homelab/internal/paths"
+	"homelab/internal/route"
 	"homelab/internal/secrets"
 )
 
@@ -40,6 +41,7 @@ type Deployer struct {
 	Settle   time.Duration                   // how long a version that came up is watched
 	Checks   Checks                          // how the addresses in `checks` are asked for
 	Free     func(dir string) (int64, error) // bytes left on the disk of dir; nil asks the system
+	Routes   route.Settings                  // how the addresses that the gateway opens are proven
 }
 
 func New(out io.Writer) (*Deployer, error) {
@@ -61,6 +63,7 @@ func New(out io.Writer) (*Deployer, error) {
 		Out:      out,
 		Settle:   10 * time.Second,
 		Checks:   defaultChecks(),
+		Routes:   route.DefaultSettings(),
 	}, nil
 }
 
@@ -68,9 +71,11 @@ func New(out io.Writer) (*Deployer, error) {
 type app struct {
 	*Deployer
 	key     string
-	listed  apps.App // what the app list says of it today
-	list    string   // which list that was
-	dir     string   // apps/<key>
+	listed  apps.App      // what the app list says of it today
+	list    string        // which list that was
+	domain  string        // of that list
+	gateway *apps.Gateway // of that list, or nil
+	dir     string        // apps/<key>
 	state   *State
 	known   bool              // the state file exists
 	swapped bool              // this command got as far as the swap
@@ -103,7 +108,7 @@ func (d *Deployer) openListed(key, appsFile string) (*app, error) {
 	if err != nil {
 		return nil, err
 	}
-	a.listed, a.list = listed, id
+	a.listed, a.list, a.domain, a.gateway = listed, id, list.Domain, list.Gateway
 	return a, nil
 }
 
@@ -259,7 +264,7 @@ func (a *app) deployCommit(ctx context.Context, commit string, pinned bool) erro
 		// Only a setting, or something the app does not use, changed. Counting
 		// it as a version would push out the one to go back to.
 		v := &a.state.Versions[a.state.Current]
-		v.Commit, v.Config = commit, r.Config
+		v.Commit, v.Config, v.Web = commit, r.Config, r.Web
 	} else {
 		// What is newer than the current version was left behind by a rollback.
 		older := before[min(a.state.Current, len(before)):]
@@ -273,6 +278,7 @@ func (a *app) deployCommit(ctx context.Context, commit string, pinned bool) erro
 	}
 	a.prune()
 	a.say("versao %s no ar", short(commit))
+	a.routeAfterSwap(ctx)
 	return nil
 }
 
@@ -323,6 +329,7 @@ func (d *Deployer) Rollback(ctx context.Context, key, appsFile string) error {
 	}
 	a.prune()
 	a.say("versao %s no ar. O app fica nela ate voce rodar: homelab resume %s", short(v.Commit), key)
+	a.routeAfterSwap(ctx)
 	return nil
 }
 
@@ -383,7 +390,7 @@ func (a *app) check(ctx context.Context, commit string) (*release, error) {
 	}
 	v := Version{Commit: commit, Compose: rel, Images: map[string]string{}}
 	if m.Web != nil {
-		v.Hosts.Web = m.Web.Host
+		v.Hosts.Web, v.Web = m.Web.Host, webOf(m)
 	}
 	if m.Front != nil {
 		v.Hosts.Front = m.Front.Host
@@ -444,7 +451,7 @@ func (a *app) warn(r *release) {
 	for _, part := range []struct {
 		name  string
 		asked bool
-	}{{"web", m.Web != nil}, {"front", m.Front != nil}} {
+	}{{"web", m.Web != nil && a.gateway == nil}, {"front", m.Front != nil}} {
 		if part.asked {
 			parts = append(parts, part.name)
 		}
