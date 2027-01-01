@@ -315,7 +315,8 @@ ok 'self-update para um commit'
 cp "$root/apps.yml" "$work/list-of-today"
 echo 'from_the_future: true' >>"$root/apps.yml"
 if without_root homelab self-update --previous; then bad 'voltou para um homelab que nao le a lista'; fi
-grep -q 'from_the_future: campo desconhecido' "$work/out" && grep -q 'nada mudou' "$work/out" || bad 'nao disse por que nao trocou'
+grep -q 'from_the_future: campo desconhecido' "$work/out" || bad 'nao disse por que nao trocou'
+grep -q 'nada mudou' "$work/out" || bad 'nao disse que nada mudou'
 runs "$B" || bad 'o servico mudou'
 cp "$work/list-of-today" "$root/apps.yml"
 ok 'self-update para um homelab que nao le a lista daqui: recusa, e nada muda'
